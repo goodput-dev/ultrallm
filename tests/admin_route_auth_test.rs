@@ -11,10 +11,18 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use ultrallm::proxy::config::{PoolConfig, ProxyConfig};
 use ultrallm::proxy::server::ProxyServer;
 
-const MASTER_KEY: &str = "sk-test-master-0123456789abcdef0123456789";
+/// Random per-run secret so no credential is hard-coded in the test.
+fn random_secret(prefix: &str) -> String {
+    format!(
+        "{prefix}-{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
 
 struct TestServer {
     base: String,
+    master_key: String,
     client: Client,
     user_key: String,
     other_user_key: String,
@@ -24,6 +32,7 @@ struct TestServer {
 
 impl TestServer {
     async fn start() -> Self {
+        let master_key = random_secret("sk-test-master");
         let mut config = ProxyConfig::default_dev();
         if let Some(db) = config.ultrallm_database.as_mut() {
             db.url = "sqlite::memory:".to_string();
@@ -36,7 +45,7 @@ impl TestServer {
             });
         }
         if let Some(auth) = config.ultrallm_auth.as_mut() {
-            auth.master_key = Some(MASTER_KEY.to_string());
+            auth.master_key = Some(master_key.clone());
         }
 
         let server = ProxyServer::new(config).await.expect("server init");
@@ -46,7 +55,7 @@ impl TestServer {
             .register(
                 "admin@example.com".into(),
                 "admin".into(),
-                "admin-password-123".into(),
+                random_secret("pw"),
                 true,
             )
             .await
@@ -55,7 +64,7 @@ impl TestServer {
             .register(
                 "user@example.com".into(),
                 "user".into(),
-                "user-password-123".into(),
+                random_secret("pw"),
                 false,
             )
             .await
@@ -64,7 +73,7 @@ impl TestServer {
             .register(
                 "other@example.com".into(),
                 "other".into(),
-                "other-password-123".into(),
+                random_secret("pw"),
                 false,
             )
             .await
@@ -97,6 +106,7 @@ impl TestServer {
 
         Self {
             base: format!("http://{addr}"),
+            master_key,
             client: Client::new(),
             user_key,
             other_user_key,
@@ -156,7 +166,7 @@ fn management_routes(admin_user_id: &str) -> Vec<(Method, &'static str, Option<V
             Some(json!({
                 "email": "new@example.com",
                 "username": "newuser",
-                "password": "new-password-123",
+                "password": random_secret("pw"),
                 "is_admin": true
             })),
         ),
@@ -211,7 +221,7 @@ async fn admin_credentials_can_use_compat_routes() {
     let srv = TestServer::start().await;
 
     let (status, body) = srv
-        .send(Method::GET, "/key/info", Some(MASTER_KEY), None)
+        .send(Method::GET, "/key/info", Some(&srv.master_key), None)
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
@@ -219,7 +229,7 @@ async fn admin_credentials_can_use_compat_routes() {
         .send(
             Method::POST,
             "/key/generate",
-            Some(MASTER_KEY),
+            Some(&srv.master_key),
             Some(json!({
                 "user_id": srv.admin_user_id,
                 "key_name": "ops",
@@ -233,18 +243,18 @@ async fn admin_credentials_can_use_compat_routes() {
         .send(
             Method::POST,
             "/user/new",
-            Some(MASTER_KEY),
+            Some(&srv.master_key),
             Some(json!({
                 "email": "made-by-admin@example.com",
                 "username": "made-by-admin",
-                "password": "made-by-admin-123"
+                "password": random_secret("pw")
             })),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
 
     let (status, _) = srv
-        .send(Method::GET, "/v1/feedback", Some(MASTER_KEY), None)
+        .send(Method::GET, "/v1/feedback", Some(&srv.master_key), None)
         .await;
     assert_eq!(status, StatusCode::OK);
 }
@@ -260,7 +270,7 @@ async fn public_registration_still_works_and_cannot_self_promote() {
             Some(json!({
                 "email": "self@example.com",
                 "username": "self",
-                "password": "self-password-123",
+                "password": random_secret("pw"),
                 "is_admin": true
             })),
         )
