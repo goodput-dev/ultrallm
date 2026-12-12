@@ -2,6 +2,7 @@
 
 pub mod completions;
 pub mod embeddings;
+pub mod inbound;
 pub mod models;
 pub mod moderations;
 pub mod rerank;

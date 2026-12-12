@@ -221,6 +221,11 @@ impl ProxyServer {
             .route("/v1/embeddings", post(routes::llm::embeddings))
             .route("/v1/rerank", post(routes::llm::rerank))
             .route("/v1/models", get(routes::llm::list_models))
+            // OpenAI Responses API and Anthropic Messages API, translated to and from
+            // chat completions for any deployment (see routes/llm/inbound.rs)
+            .route("/v1/responses", post(routes::llm::inbound::responses))
+            .route("/responses", post(routes::llm::inbound::responses))
+            .route("/v1/messages", post(routes::llm::inbound::messages))
             .route("/v1/moderations", post(routes::llm::moderations))
             // Image generation endpoints (OpenAI compatible)
             .route(
@@ -395,6 +400,25 @@ impl ProxyServer {
             .route_layer(middleware::from_fn(authenticated_guard_middleware))
             .with_state(state.clone());
 
+        // The Responses API is stateless: stored-response routes need valid credentials
+        // and always answer 404 (nothing is stored).
+        let responses_state_router = Router::new()
+            .route(
+                "/v1/responses/{response_id}",
+                get(routes::llm::inbound::stored_response)
+                    .delete(routes::llm::inbound::stored_response),
+            )
+            .route(
+                "/v1/responses/{response_id}/input_items",
+                get(routes::llm::inbound::stored_response),
+            )
+            .route(
+                "/v1/responses/{response_id}/cancel",
+                post(routes::llm::inbound::stored_response),
+            )
+            .route_layer(middleware::from_fn(authenticated_guard_middleware))
+            .with_state(state.clone());
+
         let feedback_admin_router = Router::new()
             .route("/v1/feedback", get(routes::feedback::list_feedback))
             .route("/v1/feedback/{id}", get(routes::feedback::get_feedback))
@@ -456,6 +480,7 @@ impl ProxyServer {
             .merge(admin_router)
             .merge(spend_router)
             .merge(feedback_router)
+            .merge(responses_state_router)
             .merge(feedback_admin_router)
             .merge(org_team_router)
             .merge(litellm_compat_admin_router)
