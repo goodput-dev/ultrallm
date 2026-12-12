@@ -32,7 +32,7 @@ The release workflows produce signed SLSA provenance from GitHub-hosted runners 
 ## OpenSSF Best Practices (passing tier): current answers
 
 - **Basics:** README, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, licenses (MIT core, BSL-1.1 for `src/enterprise/`; see [../LICENSING.md](../LICENSING.md)).
-- **Change control:** public Git history on GitHub, `CHANGELOG.md`. There are no tagged releases yet.
+- **Change control:** public Git history on GitHub, `CHANGELOG.md`. Releases are tagged `v*` and published on GitHub Releases, starting with v0.1.0.
 - **Reporting:** GitHub issues for bugs. Private vulnerability reports go through GitHub Security Advisories ([../SECURITY.md](../SECURITY.md)).
 - **Quality:** `cargo test --all-features --workspace`, `cargo fmt --check` and `cargo clippy --all-targets --all-features -D warnings` run in CI on pushes and on PRs to `main`.
 - **Security:** dependency advisories via `cargo-deny`. Release signing and SBOM are implemented but have not been exercised by a release. `ultrallm doctor` checks configuration ([HARDENING.md](HARDENING.md)).

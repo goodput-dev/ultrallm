@@ -4,23 +4,34 @@
 
 The release workflows sign every artifact with cosign (keyless, recorded in the Rekor transparency log), publish a CycloneDX SBOM, and attach a SLSA build-provenance attestation. With these you can check that a binary or image was built by this repository's CI and has not been altered since.
 
-**No tagged release or container image has been published yet.** Everything below describes what `.github/workflows/release.yml` and `docker.yml` produce when a `v*` tag is pushed. The verification commands apply once releases exist. Until then, build from source.
+Releases start at [v0.1.0](https://github.com/goodput-dev/ultrallm/releases/tag/v0.1.0). Everything below is what `.github/workflows/release.yml` and `docker.yml` produce when a `v*` tag is pushed.
 
 ## What a release contains
 
-`release.yml` builds `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin` and `aarch64-apple-darwin` with the default features (no `enterprise`, no `fips`), then publishes:
+`release.yml` builds each target on a native runner (no `enterprise`, no `fips`):
+
+| Target | Features |
+|---|---|
+| `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | default (`full`); links `libxmlsec1` dynamically |
+| `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | `full` minus `sso-saml` and `local-embeddings`, plus `vendored-openssl`; fully static |
+| `aarch64-apple-darwin` | `full` minus `sso-saml` |
+| `x86_64-apple-darwin` | `full` minus `sso-saml` and `local-embeddings` |
+
+`sso-saml` only adds the `samael` crate (and with it `libxmlsec1`); the SAML handler itself is part of every server build. It then publishes:
 
 | Artifact | Purpose |
 |---|---|
-| `ultrallm-<tag>-<target>.tar.gz` | the binary |
-| `SHA256SUMS.txt` | checksums of the tarballs |
+| `ultrallm-<tag>-<target>.tar.gz` | the binary, `LICENSE` and `README.md` |
+| `ultrallm-<tag>-<target>.tar.gz.sha256` | checksum of one tarball (what `install.sh` checks) |
+| `SHA256SUMS.txt` | checksums of all tarballs |
+| `install.sh` | the installer, as on `main` at release time |
 | `ultrallm-<tag>.cdx.json` | one CycloneDX SBOM for the source tree (Syft, via `anchore/sbom-action`) |
 | `<file>.sig` + `<file>.pem` | cosign keyless signature and certificate for each tarball, `SHA256SUMS.txt` and the SBOM |
 | SLSA attestation | build provenance for the tarballs (`actions/attest-build-provenance`), stored in GitHub's attestation store |
 
-`docker.yml` builds `ghcr.io/goodput-dev/ultrallm` from the default `Dockerfile` for `linux/amd64` and `linux/arm64`, with BuildKit provenance (`mode=max`) and SBOM attestations. It then signs the image digest with cosign and pushes a SLSA attestation to the registry. `Dockerfile.distroless` is not built or published by CI.
+`docker.yml` builds `ghcr.io/goodput-dev/ultrallm` from the default `Dockerfile` on native `linux/amd64` and `linux/arm64` runners, pushes both by digest and merges them into one multi-arch tag (`<version>`, `<major>.<minor>`, `v<version>` and, for non-prerelease tags, `latest`). It then signs the manifest digest with cosign and pushes a SLSA attestation to the registry. `Dockerfile.distroless` is not built or published by CI.
 
-## Verify a binary (once releases exist)
+## Verify a binary
 
 ```bash
 ultrallm verify        # prints build version, arch, edition and these commands

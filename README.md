@@ -9,7 +9,7 @@
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/goodput-dev/ultrallm/badge)](https://scorecard.dev/viewer/?uri=github.com/goodput-dev/ultrallm)
 [![Docs](https://img.shields.io/badge/docs-ultrallm.goodput.dev-c6ef3a.svg)](https://ultrallm.goodput.dev)
 
-[Website](https://ultrallm.goodput.dev) · [Docs](docs/README.md) · [Quickstart](#quickstart-in-60-seconds) · [Part of Goodput OSS](https://github.com/goodput-dev)
+[Website](https://ultrallm.goodput.dev) · [Docs](docs/README.md) · [Install](#install) · [Quickstart](#quickstart-in-60-seconds) · [Part of Goodput OSS](https://github.com/goodput-dev)
 
 </div>
 
@@ -19,7 +19,7 @@
 
 ultrallm is an open-source alternative to LiteLLM's proxy. Point any OpenAI client at it, keep your `model_list` config, and get one place to issue keys, cap spend and see every request, without a Python dependency tree in production.
 
-ultrallm is early: it builds from source, and no tagged release exists yet. This README lists only what works today; [Known limitations](#known-limitations) and the [roadmap](ROADMAP.md) cover the rest.
+ultrallm is early: v0.1.0 is the first release. This README lists only what works today; [Known limitations](#known-limitations) and the [roadmap](ROADMAP.md) cover the rest.
 
 ## Why ultrallm
 
@@ -29,14 +29,28 @@ ultrallm is early: it builds from source, and no tagged release exists yet. This
 - **Catch insecure settings before you deploy.** `ultrallm doctor` checks secrets, TLS, CORS and private-address `api_base` values and exits non-zero on any failure, so it can gate CI; config loading refuses short or placeholder secrets.
 - **One binary to run and audit.** A single Rust binary with SQLite or PostgreSQL; an `--offline` mode that refuses to start if the config would send data to cloud callbacks, bucket logging or cloud secret managers.
 
-## Quickstart in 60 seconds
-
-Build from source (Rust stable; on Debian or Ubuntu first `apt-get install libxmlsec1-dev pkg-config clang libclang-dev`):
+## Install
 
 ```bash
-git clone https://github.com/goodput-dev/ultrallm && cd ultrallm
-cargo build --release
+curl -fsSL https://raw.githubusercontent.com/goodput-dev/ultrallm/main/install.sh | sh
 ```
+
+The script detects your OS and CPU, downloads the matching archive from the [latest release](https://github.com/goodput-dev/ultrallm/releases/latest), checks its SHA-256 and installs `ultrallm` to `~/.local/bin` (set `INSTALL_DIR` to change it, or `ULTRALLM_VERSION=v0.1.0` to pin a version). On Linux it installs the static musl build by default. That build has no SAML SSO or local embeddings; `ULTRALLM_LIBC=gnu` installs the full build, which needs `libxmlsec1-openssl`.
+
+Other ways to install:
+
+| Method | Command |
+|--------|---------|
+| Homebrew (macOS, Linux) | `brew install goodput-dev/tap/ultrallm` |
+| Docker (amd64, arm64; full build) | `docker pull ghcr.io/goodput-dev/ultrallm:latest` |
+| Release archives | [GitHub Releases](https://github.com/goodput-dev/ultrallm/releases): Linux x86_64/aarch64 (gnu and musl), macOS arm64/x86_64, each with a `.sha256`, cosign signatures and an SBOM |
+| From source | `cargo install --locked --git https://github.com/goodput-dev/ultrallm ultrallm` (Debian/Ubuntu: `apt-get install libxmlsec1-dev pkg-config clang libclang-dev` first) |
+
+ultrallm isn't on crates.io, PyPI or npm yet.
+
+## Quickstart in 60 seconds
+
+Install the binary as above (or build a checkout with `cargo build --release` and use `./target/release/ultrallm`).
 
 Try it offline with [simllm](https://github.com/goodput-dev/simllm) as the upstream, so you need no provider key. In another terminal, from a simllm checkout: `cargo build --release --bins && ./target/release/simllm serve --config examples/demo/simllm.yaml` (it listens on `:8080`). Then:
 
@@ -54,7 +68,7 @@ general_settings:
 EOF
 
 export OPENAI_API_KEY=sk-anything MASTER_KEY="sk-$(openssl rand -hex 24)" JWT_SECRET="$(openssl rand -hex 32)"
-RUST_LOG=info ./target/release/ultrallm server --config config.yaml     # listens on 0.0.0.0:4000
+RUST_LOG=info ultrallm server --config config.yaml     # listens on 0.0.0.0:4000
 ```
 
 ```bash
@@ -79,7 +93,7 @@ client.chat.completions.create(model="gpt-4o-mini", messages=[{"role": "user", "
 Without a `database` section the gateway uses an in-memory SQLite database; set `database: {db_type: sqlite, url: "sqlite://ultrallm.db?mode=rwc"}` or a PostgreSQL URL to keep keys and logs, and keep `JWT_SECRET` stable across restarts (API keys are hashed with a secret derived from it). Before you deploy, run the hardening check against the same config:
 
 ```bash
-./target/release/ultrallm doctor --config config.yaml
+ultrallm doctor --config config.yaml
 ```
 
 <p align="center">
@@ -140,7 +154,7 @@ Everything here is in the default build and was checked against the code. Items 
 | **Guardrails** | built-in PII, prompt-injection, toxicity and length checks on chat input, on by default ([docs/GUARDRAILS.md](docs/GUARDRAILS.md)) |
 | **Observability** | Prometheus `/metrics` for HTTP requests; Langfuse, Datadog and Sentry callbacks; webhooks; feedback and episode API ([docs/TELEMETRY.md](docs/TELEMETRY.md)) |
 | **Extensibility** | Rhai plugins with request-lifecycle hooks ([docs/PLUGIN_SYSTEM.md](docs/PLUGIN_SYSTEM.md)); an `embedded` feature that exposes the providers and OpenAI, Anthropic and Responses endpoints as an axum `Router` for your own program |
-| **Trust** | `ultrallm doctor` (*verified*); `--offline` egress guard ([docs/AIRGAP.md](docs/AIRGAP.md)); a release workflow that signs artifacts with cosign and attaches a CycloneDX SBOM and build provenance once releases are tagged ([docs/PROVENANCE.md](docs/PROVENANCE.md)); restrictive CORS and security headers by default |
+| **Trust** | `ultrallm doctor` (*verified*); `--offline` egress guard ([docs/AIRGAP.md](docs/AIRGAP.md)); release archives and images signed with cosign, with a CycloneDX SBOM and build provenance ([docs/PROVENANCE.md](docs/PROVENANCE.md)); restrictive CORS and security headers by default |
 | **Enterprise build (BSL-1.1)** | hash-chained, Ed25519-signed audit records for chat completions, checked with `GET /admin/audit/verify` ([docs/AUDIT_LINEAGE.md](docs/AUDIT_LINEAGE.md)); a FIPS build via aws-lc-rs with `--fips` failing closed on a non-FIPS binary ([docs/FIPS.md](docs/FIPS.md)) |
 
 ## Known limitations
