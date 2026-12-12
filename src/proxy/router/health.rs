@@ -339,7 +339,7 @@ impl HealthChecker {
                 interval.tick().await;
 
                 for model in &models {
-                    let deployment_id = &model.model_name;
+                    let deployment_id = &super::ModelRouter::deployment_id_of(model);
 
                     // Get the API base for health check
                     let api_base = match &model.litellm_params.api_base {

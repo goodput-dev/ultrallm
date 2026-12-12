@@ -85,6 +85,7 @@ impl From<&ModelDeployment> for ultrallm::proxy::config::ModelConfig {
                 ..Default::default()
             },
             model_info: Some(ultrallm::proxy::config::ModelInfo {
+                id: None,
                 max_tokens: None,
                 input_cost_per_token: None,
                 output_cost_per_token: None,
