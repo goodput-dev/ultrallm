@@ -518,3 +518,138 @@ async fn litellm_management_api_flow() {
         .await;
     assert_eq!(status, StatusCode::OK, "{users}");
 }
+
+/// The governance repository against PostgreSQL (CI's `DATABASE_URL`); skipped elsewhere.
+#[tokio::test]
+async fn governance_repository_on_postgres() {
+    use ultrallm::proxy::database::{CreateApiKey, CreateUser, DatabaseAdapterFactory};
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    if !url.starts_with("postgres") {
+        return;
+    }
+    let db = DatabaseAdapterFactory::create(&url, None)
+        .await
+        .expect("connect");
+    db.initialize().await.expect("migrations");
+    let tag = Uuid::new_v4().simple().to_string();
+    let user = db
+        .users()
+        .create(CreateUser {
+            email: format!("{tag}@example.com"),
+            username: tag.clone(),
+            password: random_secret("pw"),
+            is_admin: Some(false),
+        })
+        .await
+        .expect("user");
+    let org = db
+        .organizations()
+        .create(
+            CreateOrganization {
+                name: format!("org-{tag}"),
+                slug: Some(format!("org-{tag}")),
+                description: None,
+                metadata: None,
+            },
+            user.id,
+        )
+        .await
+        .expect("org");
+    let team = db
+        .teams()
+        .create(
+            CreateTeam {
+                name: "team".into(),
+                description: None,
+                metadata: None,
+            },
+            org.id,
+            user.id,
+        )
+        .await
+        .expect("team");
+    let key = db
+        .api_keys()
+        .create(
+            CreateApiKey {
+                user_id: user.id,
+                key_name: "k".into(),
+                permissions: vec!["chat_completions".into()],
+                rate_limit_rpm: None,
+                rate_limit_tpm: None,
+                expires_at: None,
+                allowed_models: None,
+                budget_limit: None,
+                budget_period: None,
+            },
+            format!("hash-{tag}"),
+        )
+        .await
+        .expect("key");
+    let gov = db.governance();
+    gov.assign_key(key.id, Some(team.id), None)
+        .await
+        .expect("assign");
+    gov.update_limits(
+        EntityKind::Team,
+        team.id,
+        LimitsUpdate {
+            max_budget: Some(Some(5.0)),
+            rpm_limit: Some(Some(10)),
+            models: Some(vec!["gpt-4o".into()]),
+            model_rpm_limit: Some([("gpt-4o".to_string(), 3)].into()),
+            blocked: Some(false),
+            budget_duration: Some(Some("30d".into())),
+            budget_reset_at: Some(Some(chrono::Utc::now())),
+            alias: Some("renamed".into()),
+            metadata: Some(json!({"a": 1})),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("update team");
+    gov.update_limits(
+        EntityKind::User,
+        user.id,
+        LimitsUpdate {
+            tpm_limit: Some(Some(100)),
+            user_role: Some("internal_user".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("update user");
+    gov.add_spend(Some(key.id), None, 0.5).await.expect("spend");
+
+    let t = gov
+        .get_limits(EntityKind::Team, team.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(t.max_budget, Some(5.0));
+    assert_eq!(t.rpm_limit, Some(10));
+    assert_eq!(t.models, vec!["gpt-4o".to_string()]);
+    assert_eq!(t.model_rpm_limit.get("gpt-4o"), Some(&3));
+    assert_eq!(t.organization_id, Some(org.id));
+    assert!((t.spend - 0.5).abs() < 1e-9);
+    let k = gov
+        .get_limits(EntityKind::Key, key.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(k.team_id, Some(team.id));
+    assert!((k.spend - 0.5).abs() < 1e-9);
+    for kind in [EntityKind::Organization, EntityKind::User] {
+        let id = if kind == EntityKind::User {
+            user.id
+        } else {
+            org.id
+        };
+        let l = gov.get_limits(kind, id).await.unwrap().unwrap();
+        assert!((l.spend - 0.5).abs() < 1e-9, "{kind:?}");
+    }
+    assert!(!gov.spend_by(EntityKind::Team, 10).await.unwrap().is_empty());
+    gov.total_spend().await.expect("total spend");
+}
