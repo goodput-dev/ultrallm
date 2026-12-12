@@ -191,11 +191,12 @@ async fn lowest_cost_routes_to_cheaper_deployment() {
     )
     .await;
     let client = Client::new();
-    for _ in 0..3 {
+    for i in 0..3 {
+        // Distinct prompts so the response cache does not answer repeats.
         let resp = client
             .post(format!("{base}/v1/chat/completions"))
             .bearer_auth(&key)
-            .json(&json!({"model": "chat", "messages": [{"role": "user", "content": "hi"}]}))
+            .json(&json!({"model": "chat", "messages": [{"role": "user", "content": format!("hi {i}")}]}))
             .send()
             .await
             .unwrap();
