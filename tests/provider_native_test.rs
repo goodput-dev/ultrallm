@@ -30,10 +30,6 @@ async fn stream_text(proxy: &Proxy, body: &Value) -> (u16, String) {
     (status, text)
 }
 
-fn body_of(r: &Request) -> Value {
-    serde_json::from_slice(&r.body).unwrap()
-}
-
 // ---------------------------------------------------------------------------
 // Anthropic (Messages API)
 // ---------------------------------------------------------------------------
@@ -492,10 +488,8 @@ fn assert_sigv4(r: &Request, akid: &str, secret: &str, region: &str) {
         .and_utc();
     let host = format!("{}:{}", r.url.host_str().unwrap(), r.url.port().unwrap());
     let mut signed = vec![];
-    for name in ["content-type"] {
-        if let Some(v) = h(name) {
-            signed.push((name.to_string(), v));
-        }
+    if let Some(v) = h("content-type") {
+        signed.push(("content-type".to_string(), v));
     }
     let out = sign(
         &SignableRequest {
