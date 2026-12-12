@@ -31,6 +31,10 @@ pub struct ChatCompletionRequest {
     pub episode_id: Option<Uuid>,
     /// User identifier for conditional routing (UltraLLM extension)
     pub user: Option<String>,
+    /// LiteLLM per-request cache controls: `{"no-cache", "no-store", "ttl", "s-maxage",
+    /// "namespace", "use-cache"}`. Never sent upstream.
+    #[serde(default)]
+    pub cache: Option<Value>,
 }
 
 impl ChatCompletionRequest {

@@ -73,12 +73,10 @@ pub struct RequestContext {
     pub cache_key: Option<String>,
     /// Whether response came from cache
     pub cache_hit: bool,
-    /// Skip cache read (Cache-Control: no-cache)
-    pub cache_control_no_cache: bool,
-    /// Skip cache write (Cache-Control: no-store)
-    pub cache_control_no_store: bool,
-    /// Custom TTL override (x-cache-ttl header, in seconds)
-    pub cache_control_ttl: Option<u64>,
+    /// Per-request cache controls (headers, then the body's `cache` object)
+    pub cache_control: crate::proxy::cache::CacheControl,
+    /// Result of the cache lookup, used to store the response afterwards
+    pub cache_lookup: Option<crate::proxy::cache::CacheLookup>,
 
     // === Callbacks ===
     /// Callback context for observability
@@ -145,9 +143,10 @@ impl RequestContext {
             status_code: 200,
             cache_key: None,
             cache_hit: false,
-            cache_control_no_cache: no_cache,
-            cache_control_no_store: no_store,
-            cache_control_ttl: custom_ttl,
+            cache_control: crate::proxy::cache::CacheControl::from_header_parts(
+                no_cache, no_store, custom_ttl,
+            ),
+            cache_lookup: None,
             callback_context: None,
             callback_request_data: None,
             #[cfg(feature = "plugins")]
@@ -196,7 +195,7 @@ impl RequestContext {
 /// - `x-cache-ttl` or `x-litellm-cache-ttl` - Custom TTL in seconds
 ///
 /// Returns (no_cache, no_store, custom_ttl)
-fn parse_cache_control_headers(headers: &HeaderMap) -> (bool, bool, Option<u64>) {
+pub(crate) fn parse_cache_control_headers(headers: &HeaderMap) -> (bool, bool, Option<u64>) {
     let mut no_cache = false;
     let mut no_store = false;
     let mut custom_ttl: Option<u64> = None;

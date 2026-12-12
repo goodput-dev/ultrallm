@@ -38,10 +38,11 @@ pub struct OpenTelemetryConfig {
     pub service_name: Option<String>,
 }
 
-/// Caching configuration
+/// ultrallm's own `caching:` section. LiteLLM's `litellm_settings.cache` /
+/// `cache_params` are also read (see `crate::proxy::cache::settings`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachingConfig {
-    /// Cache type (redis, memory, database)
+    /// Cache type: `memory`, `redis` or `disk` (`none` / `disabled` turn caching off)
     pub cache_type: String,
 
     /// Redis configuration if using Redis cache
@@ -50,8 +51,30 @@ pub struct CachingConfig {
     /// Default TTL for cached responses
     pub default_ttl: Option<u64>,
 
-    /// Enable semantic caching
+    /// Match similar (not only identical) requests. Needs `embedding_model`.
+    /// Supported with `memory` (in-process) and `redis` (Redis Stack / RediSearch).
     pub semantic_caching: Option<bool>,
+
+    /// Model group (a `model_name` in `model_list`) used to embed prompts for
+    /// semantic caching
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_model: Option<String>,
+
+    /// Cosine similarity a cached prompt needs to be served (0.0 - 1.0, default 0.8)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similarity_threshold: Option<f64>,
+
+    /// Prefix for every cache key
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+
+    /// Entry cap for the in-memory backends (default 1000)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_entries: Option<usize>,
+
+    /// Directory for the `disk` backend
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_cache_dir: Option<String>,
 }
 
 /// Redis cache configuration
@@ -162,33 +185,139 @@ pub struct LiteLLMSettings {
     pub redact_user_api_key_info: Option<bool>,
 }
 
-/// Cache parameters for LiteLLM settings
+/// `litellm_settings.cache_params`, as documented at
+/// <https://docs.litellm.ai/docs/proxy/caching>. Keys ultrallm does not act on are
+/// collected in `other` and reported at startup.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CacheParams {
-    /// Cache type: "redis", "redis-semantic", "s3", "memory"
+    /// `local`, `redis`, `redis-semantic`, `qdrant-semantic`, `s3` or `disk`
     #[serde(rename = "type")]
     pub cache_type: Option<String>,
 
-    /// Cache TTL in seconds
+    /// `default_on` (default) or `default_off` (cache only when the request sends
+    /// `cache: {"use-cache": true}`)
+    pub mode: Option<String>,
+
+    /// TTL in seconds for stored responses
+    #[serde(default, deserialize_with = "de_opt_u64")]
     pub ttl: Option<u64>,
 
-    /// Redis/cache host
+    /// TTL for the `local` backend (overrides `ttl`)
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub default_in_memory_ttl: Option<u64>,
+
+    /// TTL for the Redis backends (overrides `ttl`)
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub default_in_redis_ttl: Option<u64>,
+
+    /// Redis host
     pub host: Option<String>,
 
-    /// Redis/cache port
-    pub port: Option<u16>,
+    /// Redis port (a number or a numeric string)
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub port: Option<u64>,
 
     /// Redis password
     pub password: Option<String>,
 
+    /// Redis username (ACL)
+    pub username: Option<String>,
+
+    /// Full Redis URL (`redis://` or `rediss://`); used instead of host/port
+    #[serde(alias = "redis_url")]
+    pub url: Option<String>,
+
+    /// Use TLS (`rediss://`) when building the URL from host/port
+    pub ssl: Option<bool>,
+
     /// Namespace for cache keys
     pub namespace: Option<String>,
+
+    /// Call types to cache (LiteLLM names, e.g. `acompletion`)
+    pub supported_call_types: Option<Vec<String>>,
+
+    /// `key` (default) or `team`: which caller identity partitions the exact cache
+    pub exact_cache_scope: Option<String>,
+
+    /// Skip the cache for requests with more than this many messages
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub max_messages: Option<u64>,
 
     /// Similarity threshold for semantic caching (0.0 - 1.0)
     pub similarity_threshold: Option<f64>,
 
-    /// Embedding model for semantic caching
+    /// Embedding model group for `redis-semantic`
     pub redis_semantic_cache_embedding_model: Option<String>,
+
+    /// RediSearch index name for `redis-semantic`
+    pub redis_semantic_cache_index_name: Option<String>,
+
+    /// Qdrant REST URL for `qdrant-semantic` (e.g. `http://localhost:6333`)
+    pub qdrant_api_base: Option<String>,
+
+    /// Qdrant API key
+    pub qdrant_api_key: Option<String>,
+
+    /// Qdrant collection for `qdrant-semantic`
+    pub qdrant_collection_name: Option<String>,
+
+    /// Embedding model group for `qdrant-semantic`
+    pub qdrant_semantic_cache_embedding_model: Option<String>,
+
+    /// Vector size of the Qdrant collection (default: the embedding's length)
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub qdrant_semantic_cache_vector_size: Option<u64>,
+
+    /// S3 bucket for `s3`
+    pub s3_bucket_name: Option<String>,
+
+    /// S3 region (default `us-east-1`)
+    pub s3_region_name: Option<String>,
+
+    /// S3-compatible endpoint (MinIO, R2, ...); path-style addressing is used
+    pub s3_endpoint_url: Option<String>,
+
+    /// S3 access key id (default: `AWS_ACCESS_KEY_ID`)
+    pub s3_aws_access_key_id: Option<String>,
+
+    /// S3 secret key (default: `AWS_SECRET_ACCESS_KEY`)
+    pub s3_aws_secret_access_key: Option<String>,
+
+    /// S3 session token (default: `AWS_SESSION_TOKEN`)
+    pub s3_aws_session_token: Option<String>,
+
+    /// Key prefix inside the bucket
+    pub s3_path: Option<String>,
+
+    /// Directory for the `disk` backend
+    pub disk_cache_dir: Option<String>,
+
+    /// Every other key (reported as ignored at startup)
+    #[serde(flatten)]
+    pub other: HashMap<String, serde_json::Value>,
+}
+
+/// Accept an unsigned integer given as a number or a numeric string
+/// (`port: os.environ/REDIS_PORT` resolves to either).
+fn de_opt_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    match Option::<serde_json::Value>::deserialize(deserializer)? {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+            .map(Some)
+            .ok_or_else(|| D::Error::custom(format!("expected a non-negative number, got {n}"))),
+        Some(serde_json::Value::String(s)) => s
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| D::Error::custom(format!("expected a number, got {s:?}"))),
+        Some(other) => Err(D::Error::custom(format!("expected a number, got {other}"))),
+    }
 }
 
 /// General settings (LiteLLM proxy compatibility)

@@ -295,6 +295,20 @@ impl StreamingChatHandler {
         model: String,
         request_id: String,
     ) -> Result<Response> {
+        self.create_streaming_response_with_collector(response, model, request_id, None)
+            .await
+    }
+
+    /// Like [`Self::create_streaming_response`]; when `collector` is given, every chunk
+    /// of a stream that ends normally (upstream finished, client still connected) is sent
+    /// to it once the stream is done, e.g. to store the completion in the cache.
+    pub async fn create_streaming_response_with_collector(
+        &self,
+        response: reqwest::Response,
+        model: String,
+        request_id: String,
+        collector: Option<tokio::sync::oneshot::Sender<Vec<Value>>>,
+    ) -> Result<Response> {
         let (tx, rx) = mpsc::channel(self.buffer_size);
         let provider_type = self.provider_type.clone();
 
@@ -305,6 +319,7 @@ impl StreamingChatHandler {
                 model,
                 request_id,
                 provider_type,
+                collector,
             )
             .await
             {
@@ -325,11 +340,16 @@ impl StreamingChatHandler {
         model: String,
         _request_id: String,
         provider_type: String,
+        collector: Option<tokio::sync::oneshot::Sender<Vec<Value>>>,
     ) -> Result<()> {
         let mut stream = chunks::chunk_stream(&provider_type, response, &model);
+        let mut collected: Option<Vec<Value>> = collector.as_ref().map(|_| Vec::new());
         while let Some(item) = stream.next().await {
             match item {
                 Ok(chunk) => {
+                    if let Some(c) = collected.as_mut() {
+                        c.push(chunk.clone());
+                    }
                     if tx.send(StreamingEvent::Chunk(chunk)).await.is_err() {
                         return Ok(()); // client went away
                     }
@@ -341,9 +361,23 @@ impl StreamingChatHandler {
                 }
             }
         }
-        let _ = tx.send(StreamingEvent::Done).await;
+        if tx.send(StreamingEvent::Done).await.is_ok() {
+            if let (Some(sender), Some(chunks)) = (collector, collected) {
+                let _ = sender.send(chunks);
+            }
+        }
         Ok(())
     }
+}
+
+/// An SSE response that replays ready-made `chat.completion.chunk` values and ends with
+/// `[DONE]` (used to serve cache hits to streaming requests).
+pub fn sse_from_chunks(chunks: Vec<Value>) -> Response {
+    let events = chunks
+        .into_iter()
+        .map(|c| Ok::<_, anyhow::Error>(StreamingEvent::Chunk(c)))
+        .chain(std::iter::once(Ok(StreamingEvent::Done)));
+    create_sse_response(Box::pin(futures_util::stream::iter(events)))
 }
 
 /// Convert a regular response to streaming format (fallback for non-streaming providers)
