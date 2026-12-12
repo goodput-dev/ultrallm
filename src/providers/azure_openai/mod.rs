@@ -14,10 +14,11 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 
 use crate::providers::helpers::{
-    openai_chat_body, openai_embedding_body, send_checked, send_json, RequestOptions,
+    openai_audio_form, openai_chat_body, openai_embedding_body, openai_model_body, send_checked,
+    send_json, send_raw, RequestOptions,
 };
 use crate::providers::registry::ProviderConfig;
-use crate::providers::{http_client, ProviderTrait};
+use crate::providers::{http_client, AudioFile, ProviderTrait, RawResponse};
 
 /// API version used when neither the deployment nor AZURE_API_VERSION sets
 /// one (LiteLLM's `AZURE_DEFAULT_API_VERSION`, litellm/__init__.py, 2026-12).
@@ -173,6 +174,42 @@ impl ProviderTrait for AzureOpenAIProvider {
     async fn embedding(&self, input: Value, params: HashMap<String, Value>) -> Result<Value> {
         let body = openai_embedding_body(&self.deployment_name, input, &params);
         send_json(self.post("embeddings", &body), &self.opts, "azure_openai").await
+    }
+
+    async fn image_generation(&self, params: HashMap<String, Value>) -> Result<Value> {
+        let body = openai_model_body(&self.deployment_name, &params);
+        send_json(
+            self.post("images/generations", &body),
+            &self.opts,
+            "azure_openai",
+        )
+        .await
+    }
+
+    async fn audio_speech(&self, params: HashMap<String, Value>) -> Result<RawResponse> {
+        let body = openai_model_body(&self.deployment_name, &params);
+        send_raw(self.post("audio/speech", &body), &self.opts, "azure_openai").await
+    }
+
+    async fn audio_transcription(
+        &self,
+        translate: bool,
+        file: AudioFile,
+        fields: Vec<(String, String)>,
+    ) -> Result<RawResponse> {
+        let op = if translate {
+            "audio/translations"
+        } else {
+            "audio/transcriptions"
+        };
+        let form = openai_audio_form(&self.deployment_name, file, fields)?;
+        send_raw(
+            self.authorize(self.client.post(self.url(op)))
+                .multipart(form),
+            &self.opts,
+            "azure_openai",
+        )
+        .await
     }
 
     async fn list_models(&self) -> Result<Value> {

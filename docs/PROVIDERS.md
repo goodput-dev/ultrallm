@@ -84,6 +84,25 @@ test of its own.
 Other registered providers (perplexity, deepinfra, nvidia_nim, cerebras,
 sambanova, voyage, jina, ...) are not covered by these tests.
 
+## Images and audio
+
+`/v1/images/generations`, `/v1/audio/speech`, `/v1/audio/transcriptions` and
+`/v1/audio/translations` resolve `model` against the `model_list` (like
+chat) and call the deployment's provider through the router, so retries,
+fallbacks and per-deployment keys apply. Every OpenAI parameter the client
+sends is forwarded and the deployment sets the model. Speech returns the
+upstream audio bytes and content type; transcriptions return the upstream
+body as is (JSON, text, SRT or VTT). Upstream errors keep their status and
+error code (for example `content_policy_violation`).
+
+Supported providers: OpenAI (and any `openai/` + `api_base` server), Azure
+OpenAI (`/openai/deployments/{deployment}/images/generations`,
+`audio/speech`, `audio/transcriptions`, `audio/translations`) and the
+OpenAI-compatible providers (Groq, Together, Fireworks, ...). Tested in
+`tests/provider_media_test.rs`: OpenAI and Azure images, OpenAI speech,
+OpenAI / Groq transcriptions (multipart) and Azure translations. Other
+providers answer `501` for these endpoints.
+
 ## Known gaps
 
 - Vertex AI: no metadata-server / workload-identity credentials (use a key
@@ -95,6 +114,8 @@ sambanova, voyage, jina, ...) are not covered by these tests.
 - Ollama: `ollama/` uses `/api/chat` like `ollama_chat/` (LiteLLM uses
   `/api/generate` for `ollama/`).
 - `drop_params` is not implemented.
+- Images / audio: no Bedrock, Vertex (Imagen), Gemini, Deepgram or ElevenLabs
+  routing; image edits and variations are not implemented.
 
 ## Error classification (for routing)
 

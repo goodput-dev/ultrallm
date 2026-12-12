@@ -8,10 +8,14 @@ use axum::{
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::time::Instant;
 use utoipa::ToSchema;
 
+use super::llm::resolve_requested_model_name;
+use super::llm::types::is_forwardable_param;
 use super::ErrorResponse;
+use crate::providers::error::ProviderError;
 use crate::proxy::{auth::Permission, server::AppState};
 
 /// Image generation request (OpenAI format)
@@ -124,7 +128,7 @@ async fn extract_user_context(
 pub async fn image_generations(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<ImageGenerationRequest>,
+    Json(raw): Json<Value>,
 ) -> impl IntoResponse {
     let start_time = Instant::now();
 
@@ -153,184 +157,73 @@ pub async fn image_generations(
         return (StatusCode::FORBIDDEN, Json(error)).into_response();
     }
 
-    // Validate request
+    let request: ImageGenerationRequest = match serde_json::from_value(raw.clone()) {
+        Ok(r) => r,
+        Err(err) => {
+            let error = ErrorResponse::new("invalid_request", "BAD_REQUEST", err.to_string());
+            return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+        }
+    };
     if request.prompt.is_empty() {
         let error = ErrorResponse::new("invalid_request", "BAD_REQUEST", "Prompt cannot be empty");
         return (StatusCode::BAD_REQUEST, Json(error)).into_response();
     }
 
-    // Get model (with default from config if not specified)
-    let model = request.get_model(&state);
-
-    // Validate model - check if it's an image generation model
-    let supported_models = ["dall-e-2", "dall-e-3", "openai/dall-e-2", "openai/dall-e-3"];
-    let model_name = model.trim_start_matches("openai/");
-
-    if !supported_models
-        .iter()
-        .any(|m| m.contains(model_name) || model_name.contains(m.trim_start_matches("openai/")))
-    {
+    // The model group from the model_list (with default from config if not specified)
+    let requested = request.get_model(&state);
+    let Some(model_name) = resolve_requested_model_name(&state, &requested) else {
         let error = ErrorResponse::new(
             "model_not_found",
             "BAD_REQUEST",
-            format!("Model '{}' is not supported for image generation. Supported models: dall-e-2, dall-e-3", model),
+            format!("Model '{}' not found in model_list", requested),
         );
         return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-    }
-
-    // Validate size based on model
-    if let Some(ref size) = request.size {
-        let valid_sizes = if model_name.contains("dall-e-3") {
-            vec!["1024x1024", "1792x1024", "1024x1792"]
-        } else {
-            vec!["256x256", "512x512", "1024x1024"]
-        };
-
-        if !valid_sizes.contains(&size.as_str()) {
-            let error = ErrorResponse::new(
-                "invalid_size",
-                "BAD_REQUEST",
-                format!(
-                    "Invalid size '{}'. Valid sizes for {}: {:?}",
-                    size, model_name, valid_sizes
-                ),
-            );
-            return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-        }
-    }
-
-    // Validate n for dall-e-3
-    if model_name.contains("dall-e-3") && request.n != 1 {
-        let error = ErrorResponse::new(
-            "invalid_request",
-            "BAD_REQUEST",
-            "dall-e-3 only supports n=1",
-        );
-        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-    }
-
-    // Build the request to OpenAI
-    let api_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
-    if api_key.is_empty() {
-        let error = ErrorResponse::new(
-            "configuration_error",
-            "INTERNAL_SERVER_ERROR",
-            "OpenAI API key not configured",
-        );
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
-    }
-
-    let client = reqwest::Client::new();
-
-    let mut body = serde_json::json!({
-        "model": model_name,
-        "prompt": request.prompt,
-        "n": request.n,
-    });
-
-    if let Some(size) = &request.size {
-        body["size"] = serde_json::Value::String(size.clone());
-    }
-    if let Some(quality) = &request.quality {
-        body["quality"] = serde_json::Value::String(quality.clone());
-    }
-    if let Some(style) = &request.style {
-        body["style"] = serde_json::Value::String(style.clone());
-    }
-    if let Some(response_format) = &request.response_format {
-        body["response_format"] = serde_json::Value::String(response_format.clone());
-    }
-    if let Some(user) = &request.user {
-        body["user"] = serde_json::Value::String(user.clone());
-    }
-
-    let response = client
-        .post("https://api.openai.com/v1/images/generations")
-        .header("Authorization", format!("Bearer {}", api_key))
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await;
-
-    let response = match response {
-        Ok(resp) => resp,
-        Err(err) => {
-            tracing::error!("Failed to call OpenAI image generation API: {}", err);
-            let error = ErrorResponse::new(
-                "provider_error",
-                "INTERNAL_SERVER_ERROR",
-                format!("Failed to generate image: {}", err),
-            );
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
-        }
     };
 
-    let status = response.status();
-    let response_body: Value = match response.json().await {
-        Ok(body) => body,
-        Err(err) => {
-            tracing::error!("Failed to parse OpenAI response: {}", err);
-            let error = ErrorResponse::new(
-                "parse_error",
-                "INTERNAL_SERVER_ERROR",
-                format!("Failed to parse response: {}", err),
-            );
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
-        }
-    };
-
-    if !status.is_success() {
-        let error_message = response_body
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(|m| m.as_str())
-            .unwrap_or("Unknown error");
-
-        let error = ErrorResponse::new("generation_error", status.as_str(), error_message);
-        return (
-            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            Json(error),
-        )
-            .into_response();
-    }
-
-    let elapsed = start_time.elapsed();
-    tracing::info!(
-        "Image generation completed in {:?} for model {} by user {:?}",
-        elapsed,
-        model,
-        user_context.user_id
-    );
-
-    // Parse and return the response
-    let created = response_body
-        .get("created")
-        .and_then(|c| c.as_i64())
-        .unwrap_or_else(|| Utc::now().timestamp());
-
-    let data: Vec<ImageData> = response_body
-        .get("data")
-        .and_then(|d| d.as_array())
-        .map(|arr| {
-            arr.iter()
-                .map(|item| ImageData {
-                    url: item.get("url").and_then(|u| u.as_str()).map(String::from),
-                    b64_json: item
-                        .get("b64_json")
-                        .and_then(|b| b.as_str())
-                        .map(String::from),
-                    revised_prompt: item
-                        .get("revised_prompt")
-                        .and_then(|r| r.as_str())
-                        .map(String::from),
-                })
+    // Every OpenAI parameter the client sent goes upstream; the deployment
+    // sets the model.
+    let params: HashMap<String, Value> = raw
+        .as_object()
+        .map(|o| {
+            o.iter()
+                .filter(|(k, v)| k.as_str() != "model" && is_forwardable_param(k, v))
+                .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         })
         .unwrap_or_default();
 
-    let image_response = ImageGenerationResponse { created, data };
+    let result = state
+        .router
+        .execute_with_retries(&model_name, None, |provider| {
+            let params = params.clone();
+            async move { provider.image_generation(params).await }
+        })
+        .await;
 
-    (StatusCode::OK, Json(image_response)).into_response()
+    match result {
+        Ok((mut body, route)) => {
+            if body.get("created").is_none() {
+                body["created"] = Value::from(Utc::now().timestamp());
+            }
+            tracing::info!(
+                "Image generation completed in {:?} for model {} via {} by user {:?}",
+                start_time.elapsed(),
+                model_name,
+                route.provider.get_provider_name(),
+                user_context.user_id
+            );
+            (StatusCode::OK, Json(body)).into_response()
+        }
+        Err(err) => {
+            tracing::warn!("Image generation failed for {}: {:#}", model_name, err);
+            let (status, body) = ProviderError::http_parts(&err);
+            (
+                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+                Json(body),
+            )
+                .into_response()
+        }
+    }
 }
 
 /// Image edit request (OpenAI format) - for future implementation

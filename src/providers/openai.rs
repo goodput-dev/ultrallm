@@ -8,11 +8,11 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 
 use super::helpers::{
-    bearer, join_url, openai_chat_body, openai_embedding_body, parse_model_id, send_checked,
-    send_json, RequestOptions,
+    bearer, join_url, openai_audio_form, openai_chat_body, openai_embedding_body,
+    openai_model_body, parse_model_id, send_checked, send_json, send_raw, RequestOptions,
 };
 use super::registry::ProviderConfig;
-use super::{http_client, ProviderTrait};
+use super::{http_client, AudioFile, ProviderTrait, RawResponse};
 
 /// Default OpenAI API base.
 pub const OPENAI_API_BASE: &str = "https://api.openai.com/v1";
@@ -138,6 +138,40 @@ impl ProviderTrait for OpenAIProvider {
         let model = self.model_for(&params)?;
         let body = openai_embedding_body(&model, input, &params);
         send_json(self.post("embeddings", &body), &self.opts, "openai").await
+    }
+
+    async fn image_generation(&self, params: HashMap<String, Value>) -> Result<Value> {
+        let body = openai_model_body(&self.model, &params);
+        send_json(self.post("images/generations", &body), &self.opts, "openai").await
+    }
+
+    async fn audio_speech(&self, params: HashMap<String, Value>) -> Result<RawResponse> {
+        let body = openai_model_body(&self.model, &params);
+        send_raw(self.post("audio/speech", &body), &self.opts, "openai").await
+    }
+
+    async fn audio_transcription(
+        &self,
+        translate: bool,
+        file: AudioFile,
+        fields: Vec<(String, String)>,
+    ) -> Result<RawResponse> {
+        let op = if translate {
+            "audio/translations"
+        } else {
+            "audio/transcriptions"
+        };
+        let form = openai_audio_form(&self.model, file, fields)?;
+        send_raw(
+            bearer(
+                self.client.post(join_url(&self.api_base, op)),
+                &self.api_key,
+            )
+            .multipart(form),
+            &self.opts,
+            "openai",
+        )
+        .await
     }
 
     async fn list_models(&self) -> Result<Value> {

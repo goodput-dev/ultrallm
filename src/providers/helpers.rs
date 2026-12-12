@@ -377,3 +377,68 @@ mod tests {
         assert_eq!(req.stream, Some(true));
     }
 }
+
+/// An OpenAI JSON body for images / speech: the client's params with the
+/// deployment's model.
+pub fn openai_model_body(model: &str, params: &HashMap<String, Value>) -> Value {
+    let mut body: serde_json::Map<String, Value> = params
+        .iter()
+        .filter(|(k, v)| k.as_str() != "model" && !v.is_null())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if !model.is_empty() {
+        body.insert("model".into(), Value::String(model.to_string()));
+    } else if let Some(m) = params.get("model") {
+        body.insert("model".into(), m.clone());
+    }
+    Value::Object(body)
+}
+
+/// An OpenAI multipart form for transcriptions / translations.
+pub fn openai_audio_form(
+    model: &str,
+    file: super::AudioFile,
+    fields: Vec<(String, String)>,
+) -> anyhow::Result<reqwest::multipart::Form> {
+    let mut part = reqwest::multipart::Part::bytes(file.bytes).file_name(file.filename);
+    if let Some(ct) = file.content_type.as_deref() {
+        part = part.mime_str(ct)?;
+    }
+    let mut form = reqwest::multipart::Form::new().part("file", part);
+    let mut has_model = false;
+    for (k, v) in fields {
+        if k == "model" {
+            if model.is_empty() {
+                has_model = true;
+                form = form.text(k, v);
+            }
+            continue;
+        }
+        form = form.text(k, v);
+    }
+    if !has_model {
+        form = form.text("model", model.to_string());
+    }
+    Ok(form)
+}
+
+/// Send a request and return the body as-is with its content type.
+pub async fn send_raw(
+    builder: reqwest::RequestBuilder,
+    opts: &RequestOptions,
+    provider_name: &str,
+) -> anyhow::Result<super::RawResponse> {
+    let response = send_checked(builder, opts, provider_name, false).await?;
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let body = response
+        .bytes()
+        .await
+        .map_err(|e| ProviderError::from_reqwest(provider_name, e))?
+        .to_vec();
+    Ok(super::RawResponse { content_type, body })
+}
