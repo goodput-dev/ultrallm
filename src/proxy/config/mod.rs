@@ -6,6 +6,7 @@
 pub mod auth;
 pub mod database;
 pub mod features;
+pub mod litellm_compat;
 pub mod model;
 pub mod security;
 pub mod server;
@@ -67,6 +68,11 @@ pub struct ProxyConfig {
     /// Secrets management configuration
     pub secrets: Option<SecretsConfig>,
 
+    /// LiteLLM `environment_variables:`; exported into the process environment when the
+    /// config is loaded (before `os.environ/` references are resolved).
+    #[serde(default)]
+    pub environment_variables: Option<HashMap<String, serde_json::Value>>,
+
     // ==========================================================================
     // UltraLLM-Specific Sections (extended functionality)
     // All UltraLLM sections are OPTIONAL with sensible defaults.
@@ -116,21 +122,26 @@ pub struct ProxyConfig {
 }
 
 impl ProxyConfig {
-    /// Load configuration from YAML file with environment variable substitution
+    /// Load a config file (LiteLLM format or ultrallm's extended format). See
+    /// [`litellm_compat`] for `include:`, `environment_variables:`, `os.environ/` and the
+    /// LiteLLM shapes that are accepted.
     pub async fn from_file(path: &str) -> Result<Self> {
-        let content = tokio::fs::read_to_string(path).await?;
-        let expanded_content = Self::expand_env_vars(&content)?;
-        let mut config: ProxyConfig = serde_saphyr::from_str(&expanded_content)?;
-        // Resolve fills defaults and applies overrides
-        config.resolve()?;
-        config.validate()?;
-        Ok(config)
+        let content = tokio::fs::read_to_string(path)
+            .await
+            .map_err(|e| anyhow::anyhow!("cannot read config file {path}: {e}"))?;
+        let base_dir = std::path::Path::new(path).parent();
+        Self::from_tree(litellm_compat::load_tree(&content, base_dir)?)
     }
 
-    /// Load configuration from YAML string with environment variable substitution
+    /// Load configuration from a YAML string (relative `include:` paths resolve against the
+    /// current directory).
     pub fn from_yaml(yaml: &str) -> Result<Self> {
-        let expanded_content = Self::expand_env_vars(yaml)?;
-        let mut config: ProxyConfig = serde_saphyr::from_str(&expanded_content)?;
+        Self::from_tree(litellm_compat::load_tree(yaml, None)?)
+    }
+
+    fn from_tree(tree: serde_json::Value) -> Result<Self> {
+        let mut config: ProxyConfig =
+            serde_json::from_value(tree).map_err(|e| anyhow::anyhow!("invalid config: {e}"))?;
         // Resolve fills defaults and applies overrides
         config.resolve()?;
         config.validate()?;
@@ -253,86 +264,6 @@ impl ProxyConfig {
 
         config.validate()?;
         Ok(config)
-    }
-
-    /// Expand environment variables in supported formats:
-    /// - LiteLLM format: os.environ/VAR_NAME
-    /// - Shell format: ${VAR_NAME}
-    /// - Shell format with default: ${VAR_NAME:-default}
-    fn expand_env_vars(content: &str) -> Result<String> {
-        fn replace_captures<F>(content: &str, re: &regex::Regex, mut f: F) -> Result<String>
-        where
-            F: FnMut(&regex::Captures) -> Result<String>,
-        {
-            let mut out = String::with_capacity(content.len());
-            let mut last = 0;
-            for caps in re.captures_iter(content) {
-                let mat = caps.get(0).ok_or_else(|| {
-                    anyhow::anyhow!("Invalid capture group while expanding env vars")
-                })?;
-                out.push_str(&content[last..mat.start()]);
-                out.push_str(&f(&caps)?);
-                last = mat.end();
-            }
-            out.push_str(&content[last..]);
-            Ok(out)
-        }
-
-        // Compile once for all lines.
-        let litellm_re = regex::Regex::new(r"os\.environ/([A-Za-z_][A-Za-z0-9_]*)")?;
-        let shell_re = regex::Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")?;
-
-        // Apply substitution line-by-line so fully-commented YAML lines are
-        // left untouched (common in sample configs).
-        let mut expanded_lines = Vec::new();
-        for line in content.lines() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with('#') {
-                expanded_lines.push(line.to_string());
-                continue;
-            }
-
-            let expanded_litellm = replace_captures(line, &litellm_re, |caps| {
-                let var_name = caps
-                    .get(1)
-                    .ok_or_else(|| anyhow::anyhow!("Missing environment variable name"))?
-                    .as_str();
-                std::env::var(var_name).map_err(|_| {
-                    anyhow::anyhow!(
-                        "Environment variable {} not found (referenced as os.environ/{})",
-                        var_name,
-                        var_name
-                    )
-                })
-            })?;
-
-            let expanded_shell = replace_captures(&expanded_litellm, &shell_re, |caps| {
-                let var_name = caps
-                    .get(1)
-                    .ok_or_else(|| anyhow::anyhow!("Missing environment variable name"))?
-                    .as_str();
-                let default = caps.get(2).map(|m| m.as_str());
-
-                match std::env::var(var_name) {
-                    Ok(value) => Ok(value),
-                    Err(_) => {
-                        if let Some(default_value) = default {
-                            Ok(default_value.to_string())
-                        } else {
-                            Err(anyhow::anyhow!(
-                                "Environment variable {} not found (referenced as ${{{}}})",
-                                var_name,
-                                var_name
-                            ))
-                        }
-                    }
-                }
-            })?;
-
-            expanded_lines.push(expanded_shell);
-        }
-
-        Ok(expanded_lines.join("\n"))
     }
 
     /// Apply environment variable overrides to configuration
@@ -628,8 +559,6 @@ impl ProxyConfig {
                 num_retries: Some(2),
                 success_callback: None,
                 failure_callback: None,
-                default_fallbacks: None,
-                context_window_fallbacks: None,
                 cache: Some(false),
                 cache_params: None,
                 force_ipv4: None,
@@ -666,14 +595,12 @@ impl ProxyConfig {
             router_settings: Some(RouterSettings {
                 routing_strategy: Some("simple-shuffle".to_string()),
                 fallbacks: None,
-                retry_policy: Some(RetryPolicy {
-                    max_retries: 3,
-                    backoff_factor: Some(2.0),
-                    max_backoff: Some(60),
-                }),
+                default_fallbacks: None,
+                retry_policy: None,
                 timeout: Some(120),
                 num_retries: Some(2),
                 model_group_alias: None,
+                hidden_model_group_aliases: None,
                 cooldown_time: Some(30),
                 allowed_fails: Some(3),
                 allowed_fails_policy: None,
@@ -693,6 +620,7 @@ impl ProxyConfig {
             callbacks: None,
             bucket_logging: None,
             secrets: None,
+            environment_variables: None,
 
             // UltraLLM-specific sections (using new ultrallm_ prefixed names)
             ultrallm_database: Some(DatabaseConfig {

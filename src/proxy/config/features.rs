@@ -163,12 +163,6 @@ pub struct LiteLLMSettings {
     /// Failure callback destinations (e.g., ["sentry"])
     pub failure_callback: Option<Vec<String>>,
 
-    /// Default fallback models: [["primary", ["fallback1", "fallback2"]]]
-    pub default_fallbacks: Option<Vec<(String, Vec<String>)>>,
-
-    /// Context window fallback models
-    pub context_window_fallbacks: Option<HashMap<String, Vec<String>>>,
-
     /// Enable caching
     pub cache: Option<bool>,
 
