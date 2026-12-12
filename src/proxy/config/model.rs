@@ -96,8 +96,15 @@ pub struct RouterSettings {
     /// Routing strategy: "simple-shuffle", "least-busy", "usage-based-routing", "latency-based-routing"
     pub routing_strategy: Option<String>,
 
-    /// Fallback models if primary fails
-    pub fallbacks: Option<Vec<String>>,
+    /// Per-model fallbacks: `{model_name: [fallback model_names]}`. LiteLLM's list of
+    /// one-key maps is normalised into this by the config loader.
+    #[serde(default)]
+    pub fallbacks: Option<HashMap<String, Vec<String>>>,
+
+    /// Fallbacks for any model without its own entry in `fallbacks`
+    /// (LiteLLM: `litellm_settings.default_fallbacks`).
+    #[serde(default)]
+    pub default_fallbacks: Option<Vec<String>>,
 
     /// Enable automatic retries
     pub retry_policy: Option<RetryPolicy>,
@@ -110,6 +117,11 @@ pub struct RouterSettings {
 
     /// Model group aliasing (route requests from one model to another)
     pub model_group_alias: Option<HashMap<String, String>>,
+
+    /// Aliases that resolve but are not listed by `/v1/models` (LiteLLM:
+    /// `model_group_alias: {alias: {model: ..., hidden: true}}`).
+    #[serde(default)]
+    pub hidden_model_group_aliases: Option<Vec<String>>,
 
     /// Cooldown time in seconds for failed deployments
     pub cooldown_time: Option<u64>,
@@ -235,23 +247,45 @@ pub struct HybridEmbeddingConfigYaml {
     pub local_weight: Option<f32>,
 }
 
-/// Per-error-type failure policy
+/// Failures of each error type a deployment may have in a minute before it is cooled
+/// down. Accepts LiteLLM's names (`RateLimitErrorAllowedFails`, ...).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AllowedFailsPolicy {
-    /// Retries for rate limit errors
-    pub rate_limit_error: Option<u32>,
-    /// Retries for timeout errors
-    pub timeout_error: Option<u32>,
-    /// Retries for API errors
-    pub api_error: Option<u32>,
-    /// Retries for authentication errors
+    #[serde(alias = "BadRequestErrorAllowedFails")]
+    pub bad_request_error: Option<u32>,
+    #[serde(alias = "AuthenticationErrorAllowedFails")]
     pub auth_error: Option<u32>,
+    #[serde(alias = "TimeoutErrorAllowedFails")]
+    pub timeout_error: Option<u32>,
+    #[serde(alias = "RateLimitErrorAllowedFails")]
+    pub rate_limit_error: Option<u32>,
+    #[serde(alias = "ContentPolicyViolationErrorAllowedFails")]
+    pub content_policy_error: Option<u32>,
+    #[serde(alias = "InternalServerErrorAllowedFails")]
+    pub api_error: Option<u32>,
 }
 
-/// Retry policy configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Retry policy. Accepts both ultrallm's form (`max_retries`, `backoff_factor`,
+/// `max_backoff`) and LiteLLM's per-exception retry counts (`RateLimitErrorRetries`, ...).
+/// A per-exception count, when set, replaces `num_retries` for that kind of error.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RetryPolicy {
-    pub max_retries: u32,
+    /// Total attempts per model (ultrallm form); prefer `router_settings.num_retries`.
+    pub max_retries: Option<u32>,
+    /// Exponential backoff base in seconds (default 1.0 -> 0.5s, 1s, 2s, ...).
     pub backoff_factor: Option<f64>,
+    /// Upper bound for one backoff sleep, in seconds.
     pub max_backoff: Option<u64>,
+    #[serde(rename = "BadRequestErrorRetries")]
+    pub bad_request_error_retries: Option<u32>,
+    #[serde(rename = "AuthenticationErrorRetries")]
+    pub authentication_error_retries: Option<u32>,
+    #[serde(rename = "TimeoutErrorRetries")]
+    pub timeout_error_retries: Option<u32>,
+    #[serde(rename = "RateLimitErrorRetries")]
+    pub rate_limit_error_retries: Option<u32>,
+    #[serde(rename = "ContentPolicyViolationErrorRetries")]
+    pub content_policy_violation_error_retries: Option<u32>,
+    #[serde(rename = "InternalServerErrorRetries")]
+    pub internal_server_error_retries: Option<u32>,
 }
