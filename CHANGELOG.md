@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The LiteLLM-compatible `/key/*`, `/user/*` and `/cache/delete` routes now require admin
+  credentials, like their `/admin/*` equivalents. `POST /user/new` creates a user as an admin
+  (same body as `POST /admin/users`) instead of acting as self-registration.
+- Feedback and episode writes require credentials; non-admin callers can only modify their own
+  episodes. Reading feedback (`GET /v1/feedback*`) requires admin credentials.
+
 ### Added
 - **Trust Edition (Phase 0)** — the Day-2 trust layer that makes UltraLLM provable, not just fast:
   - **Tamper-evident audit lineage** (enterprise): append-only, hash-chained, Ed25519-signed

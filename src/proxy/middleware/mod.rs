@@ -206,6 +206,14 @@ pub async fn admin_guard_middleware(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
+/// Ensure request carries valid credentials (any user, API key or the master key)
+pub async fn authenticated_guard_middleware(request: Request, next: Next) -> Response {
+    if let Err(response) = enforce_permissions(&request, &[]) {
+        return response;
+    }
+    next.run(request).await
+}
+
 /// Ensure request has metrics permissions
 pub async fn metrics_guard_middleware(request: Request, next: Next) -> Response {
     if let Err(response) = enforce_permissions(&request, &[Permission::Metrics]) {

@@ -11,6 +11,15 @@ database, in the `feedback` and `episodes` tables.
 > with `POST /v1/episodes`), or send it with no ID and put your own request identifier in
 > `metadata`.
 
+## Access
+
+- `POST /v1/feedback` and the `/v1/episodes` routes need valid credentials (an API key, a
+  user token or the master key); without them they return `401`.
+- A non-admin caller can only add to or end episodes it created; other episodes return `403`.
+- The read routes (`GET /v1/feedback`, `GET /v1/feedback/{id}` and
+  `GET /v1/feedback/metrics/{metric_name}`) return feedback from every user, so they need the
+  master key or an admin user: `401` without credentials, `403` for non-admin keys.
+
 ## Submit feedback
 
 ```bash
