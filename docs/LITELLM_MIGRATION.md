@@ -98,9 +98,9 @@ Caveats:
 
 ## Endpoints
 
-The `/key/*`, `/user/*` and `/cache/delete` routes are management routes: like their
-`/admin/*` equivalents they need the master key or an admin user's credentials, and return
-`401` without credentials and `403` for non-admin keys.
+The `/key/*`, `/team/*`, `/organization/*`, `/user/*`, `/spend/*`, `/global/spend*` and
+`/cache/delete` routes are management routes: they need the master key or an admin user's
+credentials, and return `401` without credentials and `403` for non-admin keys.
 
 | Endpoint | Status |
 |----------|--------|
@@ -111,12 +111,17 @@ The `/key/*`, `/user/*` and `/cache/delete` routes are management routes: like t
 | `GET /health/liveliness`, `/health/readiness`, `/health/services`, `/health/deployments` | Supported |
 | `GET /cache/ping` | Supported |
 | `POST /cache/delete` | Admin only; currently a stub (see [CACHING](CACHING.md)) |
-| `POST /key/generate` | Takes the UltraLLM body (`key_name`, `permissions`, `user_id`, `max_budget`, `rate_limit_rpm`, `rate_limit_tpm`, `expires_at`), not LiteLLM's `models`/`duration` |
-| `GET /key/info` | Lists all keys (masked); it doesn't look up a single key |
-| `POST /key/update` | Only toggles `is_active`: `{"key": "<key-uuid>", "is_active": false}` |
-| `POST /key/delete`, `/user/update`, `/user/delete` | Currently broken. Use `DELETE /admin/api-keys/{id}` and `PUT`/`DELETE /admin/users/{id}` |
-| `POST /user/new` | Admin creates a user (same body as `POST /admin/users`, including `is_admin`) |
-| `GET /user/info` | Lists users |
+| `/key/generate`, `/key/update`, `/key/delete`, `/key/info`, `/key/list`, `/key/block`, `/key/unblock` | LiteLLM bodies and responses. `user_id` may be an ultrallm user id, an email or a username; a user is created when none matches |
+| `/team/new`, `/team/update`, `/team/delete`, `/team/info`, `/team/list`, `/team/member_add`, `/team/member_delete`, `/team/block`, `/team/unblock` | LiteLLM bodies. Ids are UUIDs chosen by ultrallm (a `team_id` in `/team/new` is ignored); teams without `organization_id` are put in a `default` organisation |
+| `/organization/new`, `/organization/update`, `/organization/delete`, `/organization/info`, `/organization/list` | LiteLLM bodies (enterprise-only in LiteLLM) |
+| `/user/new`, `/user/update`, `/user/delete`, `/user/info`, `/user/list` | LiteLLM bodies; `user_role: proxy_admin` makes an admin |
+| `/spend/keys`, `/spend/users`, `/global/spend`, `/global/spend/keys`, `/global/spend/teams` | Supported |
+
+Budgets and limits (`max_budget`, `budget_duration`, `tpm_limit`, `rpm_limit`,
+`max_parallel_requests`, `models`, `model_rpm_limit`, `model_tpm_limit`, `blocked`) work on
+keys, teams, organisations and users as in LiteLLM, with two differences: a spent budget
+returns `402` (LiteLLM: `422`), and counters are per gateway process (LiteLLM can share them
+through Redis). There is no default per-key rate limit.
 
 ## Callbacks and plugins
 
@@ -138,11 +143,8 @@ a plugin can't rewrite the request or response there. See
 
 - The OpenAI provider sends `gpt-4o-mini` upstream regardless of the configured model
   ([#5](https://github.com/goodput-dev/ultrallm/issues/5)).
-- Per-key `max_budget` is not enforced; only budgets created through `/admin/budgets` are.
-  `/spend/*` analytics return empty results
-  ([#6](https://github.com/goodput-dev/ultrallm/issues/6)).
-- The master key can't create orgs or teams, and creating a key with the master key
-  requires `user_id` ([#8](https://github.com/goodput-dev/ultrallm/issues/8)).
+- `/spend/logs`, `/key/regenerate`, `/team/model/*`, `/customer/*` and `/budget/*` are not
+  implemented.
 
 ## More
 
