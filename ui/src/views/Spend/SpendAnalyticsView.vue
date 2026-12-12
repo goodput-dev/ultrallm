@@ -140,29 +140,21 @@ function exportData() {
         <MetricCard
           title="Total Spend"
           :value="`$${totalSpend.toFixed(2)}`"
-          :change="12.5"
-          change-label="vs previous period"
           :icon="CurrencyDollarIcon"
         />
         <MetricCard
           title="Daily Average"
           :value="`$${avgDailySpend.toFixed(2)}`"
-          :change="8.3"
-          change-label="vs previous period"
           :icon="CalendarIcon"
         />
         <MetricCard
           title="Projected Monthly"
           :value="`$${projectedMonthly.toFixed(2)}`"
-          :change="-2.1"
-          change-label="trend"
           :icon="ArrowTrendingUpIcon"
         />
         <MetricCard
           title="Cost per Request"
-          :value="`$0.0${Math.floor(Math.random() * 9) + 1}`"
-          :change="5.2"
-          change-label="vs previous period"
+          value="—"
           :icon="CurrencyDollarIcon"
         />
       </div>
