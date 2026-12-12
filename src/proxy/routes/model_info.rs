@@ -357,7 +357,7 @@ mod tests {
             "pass",
             "abc",
         ] {
-            assert!(!s.contains(secret), "{secret} leaked in {s}");
+            assert!(!s.contains(secret), "a redacted value leaked");
         }
         assert_eq!(p["model"], "openai/gpt-4o");
         assert_eq!(p["api_base"], "https://example.com/v1");
