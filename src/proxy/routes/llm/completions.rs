@@ -329,7 +329,7 @@ pub async fn chat_completions(
 pub async fn completions(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<CompletionRequest>,
+    Json(mut request): Json<CompletionRequest>,
 ) -> impl IntoResponse {
     let start_time = Instant::now();
 
@@ -370,6 +370,35 @@ pub async fn completions(
             return (StatusCode::BAD_REQUEST, Json(error)).into_response();
         }
     };
+
+    // Guardrails: pre_call blocks or masks the prompt; during_call runs alongside the
+    // provider call.
+    let requested_guardrails = crate::proxy::guardrails::manager::requested_guardrails(
+        &serde_json::json!({"guardrails": request.guardrails, "metadata": request.metadata}),
+    );
+    let guardrail_context = crate::proxy::guardrails::GuardrailContext {
+        user_id: user_context.user_id.map(|u| u.to_string()),
+        api_key_id: user_context.api_key_id.map(|k| k.to_string()),
+        model: Some(model_name.clone()),
+        ..Default::default()
+    };
+    if let Err(blocked) = state
+        .guardrail_manager
+        .pre_call_prompt(
+            &requested_guardrails,
+            &mut request.prompt,
+            &guardrail_context,
+        )
+        .await
+    {
+        return blocked.into_response();
+    }
+    let prompt_texts = crate::proxy::guardrails::text::prompt_texts(&request.prompt);
+    let mut during_call = state.guardrail_manager.spawn_during_call(
+        &requested_guardrails,
+        prompt_texts.clone(),
+        &guardrail_context,
+    );
 
     // Convert request parameters
     let mut params = HashMap::new();
@@ -429,7 +458,26 @@ pub async fn completions(
         })
         .await
     {
-        Ok((response, route_result)) => {
+        Ok((mut response, route_result)) => {
+            if let Err(blocked) =
+                crate::proxy::guardrails::GuardrailManager::finish_during_call(during_call.take())
+                    .await
+            {
+                return blocked.into_response();
+            }
+            if let Err(blocked) = state
+                .guardrail_manager
+                .post_call_response(&requested_guardrails, &mut response, &guardrail_context)
+                .await
+            {
+                return blocked.into_response();
+            }
+            state.guardrail_manager.spawn_logging_only(
+                &requested_guardrails,
+                prompt_texts,
+                crate::proxy::guardrails::text::response_texts(&response),
+                &guardrail_context,
+            );
             let latency_ms = start_time.elapsed().as_millis() as i32;
             let provider_name = route_result.provider.get_provider_name().to_string();
 

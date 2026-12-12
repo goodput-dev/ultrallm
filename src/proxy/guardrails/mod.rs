@@ -1,201 +1,217 @@
-//! Guardrails Framework
+//! Guardrails, configured from the top-level `guardrails:` list (LiteLLM format).
 //!
-//! Provides safety checks for LLM requests and responses including:
-//! - PII detection (SSN, credit cards, emails, phones)
-//! - Prompt injection detection
-//! - Content moderation (toxicity, profanity)
-//! - JSON schema validation
-//! - Custom regex patterns
+//! Nothing runs unless it is configured. Each configured guardrail has a name, a type
+//! (`litellm_params.guardrail`), one or more modes (`pre_call`, `during_call`,
+//! `post_call`, `logging_only`) and `default_on`. A guardrail with `default_on: false`
+//! runs only when a request names it in `guardrails: [...]` (request body or
+//! `metadata.guardrails`). See docs/GUARDRAILS.md.
+//!
+//! Built-in types: `ultrallm_pii`, `ultrallm_prompt_injection`, `ultrallm_max_length`,
+//! `ultrallm_regex`, `ultrallm_json_schema`. Vendor types: `presidio`, `lakera_v2`
+//! (alias `lakera`), `openai_moderation`, `azure/text_moderations` (alias
+//! `azure_content_safety`).
 
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 
 pub mod builtin;
 pub mod external;
 pub mod manager;
+pub mod text;
 
 pub use builtin::*;
 pub use external::*;
-pub use manager::GuardrailManager;
+pub use manager::{GuardrailBlocked, GuardrailManager, GuardrailSummary};
 
-/// Result of a guardrail check
+/// Result of one guardrail check.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuardrailResult {
-    /// Whether the check passed
+    /// Whether the content passed.
     pub passed: bool,
-    /// Name of the guardrail
+    /// Name of the guardrail.
     pub guardrail_name: String,
-    /// Detailed message if check failed
+    /// Why it failed.
     pub message: Option<String>,
-    /// Matched patterns or detections
+    /// What was found.
     pub detections: Vec<Detection>,
-    /// Suggested action
+    /// What to do: `Allow` when passed, otherwise the guardrail's configured action.
     pub action: GuardrailAction,
-    /// Time taken for check in milliseconds
+    /// Time taken in milliseconds.
     pub latency_ms: u64,
 }
 
-/// Detection details from guardrail check
+impl GuardrailResult {
+    /// A passing result.
+    pub fn pass(name: &str, latency_ms: u64) -> Self {
+        Self {
+            passed: true,
+            guardrail_name: name.to_string(),
+            message: None,
+            detections: vec![],
+            action: GuardrailAction::Allow,
+            latency_ms,
+        }
+    }
+
+    /// A failing result with the given action.
+    pub fn fail(
+        name: &str,
+        action: GuardrailAction,
+        message: impl Into<String>,
+        detections: Vec<Detection>,
+        latency_ms: u64,
+    ) -> Self {
+        Self {
+            passed: false,
+            guardrail_name: name.to_string(),
+            message: Some(message.into()),
+            detections,
+            action,
+            latency_ms,
+        }
+    }
+}
+
+/// One finding.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Detection {
-    /// Type of detection (e.g., "ssn", "credit_card", "prompt_injection")
+    /// Type, e.g. `EMAIL_ADDRESS`, `prompt_injection`, `hate`.
     pub detection_type: String,
-    /// Matched text (may be redacted)
+    /// The matched text, masked for PII.
     pub matched_text: Option<String>,
-    /// Position in the text
+    /// Byte span in the checked text.
     pub position: Option<(usize, usize)>,
-    /// Confidence score (0.0 - 1.0)
+    /// Confidence or score (0.0 - 1.0).
     pub confidence: f64,
 }
 
-/// Action to take based on guardrail result
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum GuardrailAction {
-    /// Allow the request to proceed
-    Allow,
-    /// Block the request
-    Block,
-    /// Redact sensitive content and proceed
-    Redact,
-    /// Log and allow (shadow mode)
-    LogOnly,
-    /// Transform the content
-    Transform,
-}
-
-/// Guardrail configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GuardrailConfig {
-    /// Unique identifier
-    pub id: String,
-    /// Human-readable name
-    pub name: String,
-    /// Guardrail type
-    pub guardrail_type: GuardrailType,
-    /// Whether enabled
-    pub enabled: bool,
-    /// Action to take on detection
-    pub action: GuardrailAction,
-    /// Custom configuration parameters
-    #[serde(default)]
-    pub params: HashMap<String, serde_json::Value>,
-    /// Priority (higher = runs first)
-    #[serde(default)]
-    pub priority: i32,
-}
-
-/// Types of built-in guardrails
+/// What a failing guardrail does.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum GuardrailType {
-    /// PII detection
-    Pii,
-    /// Prompt injection detection
-    PromptInjection,
-    /// Toxicity detection
-    Toxicity,
-    /// Profanity filter
-    Profanity,
-    /// Regex pattern matching
-    Regex,
-    /// JSON schema validation
-    JsonSchema,
-    /// Maximum length check
-    MaxLength,
-    /// Language detection
-    Language,
-    /// Custom (external webhook)
-    Custom,
-    // External Guardrails
-    /// OpenAI Moderation API
-    OpenAiModeration,
-    /// Lakera AI - Prompt injection detection
-    Lakera,
-    /// Azure Content Safety
-    AzureContentSafety,
-    /// Presidio - PII detection with entity recognition
-    Presidio,
+pub enum GuardrailAction {
+    /// Let the content through.
+    Allow,
+    /// Reject the request (HTTP 400).
+    Block,
+    /// Mask the offending spans and continue (the masked text is what goes upstream).
+    #[serde(alias = "mask")]
+    Redact,
+    /// Record the verdict and continue.
+    #[serde(alias = "log", alias = "log_only")]
+    LogOnly,
 }
 
-/// Mode for when to run the guardrail
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+impl GuardrailAction {
+    /// Parses `block`, `mask`/`redact`, `log`/`log_only`/`logging_only`, `allow`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "block" => Some(Self::Block),
+            "mask" | "redact" => Some(Self::Redact),
+            "log" | "log_only" | "logging_only" => Some(Self::LogOnly),
+            "allow" => Some(Self::Allow),
+            _ => None,
+        }
+    }
+}
+
+/// When a guardrail runs (LiteLLM `mode`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum GuardrailMode {
-    /// Run before the LLM call
-    #[default]
+    /// On the input, before the provider call. Can block or mask.
     PreCall,
-    /// Run after the LLM call
-    PostCall,
-    /// Run during streaming
+    /// On the input, in parallel with the provider call. Can block (the provider
+    /// response is discarded), cannot mask.
     DuringCall,
+    /// On the (non-streaming) response. Can block or mask.
+    PostCall,
+    /// On input and output after the response is sent. Never blocks; logs the verdict.
+    LoggingOnly,
 }
 
-/// Trait for implementing guardrail checks
+impl GuardrailMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pre_call" => Some(Self::PreCall),
+            "during_call" => Some(Self::DuringCall),
+            "post_call" => Some(Self::PostCall),
+            "logging_only" => Some(Self::LoggingOnly),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PreCall => "pre_call",
+            Self::DuringCall => "during_call",
+            Self::PostCall => "post_call",
+            Self::LoggingOnly => "logging_only",
+        }
+    }
+}
+
+/// A guardrail implementation.
 #[async_trait]
 pub trait Guardrail: Send + Sync {
-    /// Get guardrail name
+    /// The configured name (`guardrail_name`).
     fn name(&self) -> &str;
 
-    /// Get guardrail type
-    fn guardrail_type(&self) -> GuardrailType;
+    /// The type (`litellm_params.guardrail`), e.g. `ultrallm_pii`, `presidio`.
+    fn kind(&self) -> &'static str;
 
-    /// Check input content before sending to LLM
+    /// Checks input text (prompts).
     async fn check_input(
         &self,
         content: &str,
         context: &GuardrailContext,
     ) -> Result<GuardrailResult>;
 
-    /// Check output content from LLM (optional)
+    /// Checks output text (responses). Defaults to the input check.
     async fn check_output(
         &self,
         content: &str,
         context: &GuardrailContext,
     ) -> Result<GuardrailResult> {
-        // Default: same as input check
         self.check_input(content, context).await
     }
 
-    /// Transform content if needed (for Redact/Transform actions)
-    async fn transform(&self, content: &str, _context: &GuardrailContext) -> Result<String> {
+    /// Masks offending spans in one piece of text. Called once per text segment when
+    /// a check returns [`GuardrailAction::Redact`]. The default returns the text as is.
+    async fn mask(&self, content: &str, _context: &GuardrailContext) -> Result<String> {
         Ok(content.to_string())
+    }
+
+    /// Whether [`Guardrail::mask`] does anything (used to validate `action: mask`).
+    fn supports_mask(&self) -> bool {
+        false
     }
 }
 
-/// Context passed to guardrails
+/// Context passed to guardrails.
 #[derive(Debug, Clone, Default)]
 pub struct GuardrailContext {
-    /// User ID if authenticated
     pub user_id: Option<String>,
-    /// API key ID
     pub api_key_id: Option<String>,
-    /// Request model
     pub model: Option<String>,
-    /// Request metadata
-    pub metadata: HashMap<String, serde_json::Value>,
-    /// Whether this is input or output check
+    pub metadata: HashMap<String, Value>,
+    /// Whether this is an output (response) check.
     pub is_output: bool,
 }
 
-/// Aggregated results from multiple guardrails
+/// Aggregated result of running several guardrails.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuardrailCheckResult {
-    /// Overall pass/fail
     pub passed: bool,
-    /// Combined action to take
     pub action: GuardrailAction,
-    /// Individual guardrail results
     pub results: Vec<GuardrailResult>,
-    /// Total latency
     pub total_latency_ms: u64,
-    /// Blocking guardrail name if failed
     pub blocked_by: Option<String>,
 }
 
 impl GuardrailCheckResult {
-    /// Create a passing result
     pub fn pass() -> Self {
         Self {
             passed: true,
@@ -203,24 +219,6 @@ impl GuardrailCheckResult {
             results: vec![],
             total_latency_ms: 0,
             blocked_by: None,
-        }
-    }
-
-    /// Create a blocking result
-    pub fn block(guardrail_name: String, message: String) -> Self {
-        Self {
-            passed: false,
-            action: GuardrailAction::Block,
-            results: vec![GuardrailResult {
-                passed: false,
-                guardrail_name: guardrail_name.clone(),
-                message: Some(message),
-                detections: vec![],
-                action: GuardrailAction::Block,
-                latency_ms: 0,
-            }],
-            total_latency_ms: 0,
-            blocked_by: Some(guardrail_name),
         }
     }
 }

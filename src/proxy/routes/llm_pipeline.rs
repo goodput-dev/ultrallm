@@ -42,7 +42,10 @@ pub async fn chat_completions_pipeline(
 
     // Build request context
     let params = build_request_params(&request);
-    let ctx = RequestContext::new(model_name, request.messages.clone(), params, false, headers);
+    let mut ctx = RequestContext::new(model_name, request.messages.clone(), params, false, headers);
+    ctx.requested_guardrails = crate::proxy::guardrails::manager::requested_guardrails(
+        &serde_json::json!({"guardrails": request.guardrails, "metadata": request.metadata}),
+    );
 
     // Execute pipeline
     let pipeline = PipelineBuilder::chat_completions();

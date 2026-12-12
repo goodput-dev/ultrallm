@@ -24,7 +24,7 @@ use crate::proxy::{
         CallbackContext, CallbackRequestData, CallbackResponseData, CallbackStatus, TokenUsage,
     },
     database::RequestLog,
-    guardrails::{GuardrailAction, GuardrailContext},
+    guardrails::{text as guardrail_text, GuardrailContext, GuardrailManager},
     routes::{ChatCompletionRequest, ErrorResponse},
     server::AppState,
 };
@@ -53,7 +53,10 @@ pub async fn chat_completions_integrated(
     // Extract fields to avoid borrow issues
     // Use get_model() to apply default model from config if not specified
     let model_name = request.get_model(&state);
-    let messages = request.messages.clone();
+    let mut messages = request.messages.clone();
+    let requested_guardrails = crate::proxy::guardrails::manager::requested_guardrails(
+        &serde_json::json!({"guardrails": request.guardrails, "metadata": request.metadata}),
+    );
 
     // 1. AUTHENTICATION
     let user_context = match extract_user_context(&state, &headers).await {
@@ -105,64 +108,50 @@ pub async fn chat_completions_integrated(
         );
     }
 
-    // 2.5 INPUT GUARDRAILS - Check content before processing
+    // 2.5 INPUT GUARDRAILS (pre_call: block or mask the messages sent upstream;
+    // during_call: started now, awaited before anything is returned)
+    let guardrail_context = GuardrailContext {
+        user_id: user_context.user_id.map(|u| u.to_string()),
+        api_key_id: user_context.api_key_id.map(|k| k.to_string()),
+        model: Some(model_name.clone()),
+        is_output: false,
+        ..Default::default()
+    };
+    if let Err(blocked) = state
+        .guardrail_manager
+        .pre_call_messages(&requested_guardrails, &mut messages, &guardrail_context)
+        .await
     {
-        let input_text = extract_input_text(&messages);
-        let guardrail_context = GuardrailContext {
-            user_id: user_context.user_id.map(|u| u.to_string()),
-            model: Some(model_name.clone()),
-            is_output: false,
-            ..Default::default()
-        };
-
-        let guardrail_result = state
-            .guardrail_manager
-            .check_input(&input_text, &guardrail_context)
-            .await;
-
-        if !guardrail_result.passed {
-            tracing::warn!(
-                "Request blocked by guardrail: request_id={}, blocked_by={:?}",
-                request_id,
-                guardrail_result.blocked_by
-            );
-
-            // Fire error hooks
-            let blocked_by = guardrail_result.blocked_by.clone().unwrap_or_default();
-            plugin_context.response = Some(PluginResponse {
-                data: serde_json::json!({
-                    "error": "content_policy_violation",
-                    "message": format!("Content blocked by: {}", blocked_by)
-                }),
-                status_code: StatusCode::BAD_REQUEST.as_u16(),
-                headers: std::collections::HashMap::new(),
-                latency_ms: start_time.elapsed().as_millis() as i64,
-            });
-            fire_plugin_hook(
-                &state.plugin_manager,
-                PluginHook::OnError,
-                plugin_context.clone(),
-            )
-            .await;
-            fire_plugin_hook(
-                &state.plugin_manager,
-                PluginHook::OnComplete,
-                plugin_context.clone(),
-            )
-            .await;
-
-            return create_error_response(
-                StatusCode::BAD_REQUEST,
-                "content_policy_violation",
-                &format!("Content blocked by: {}", blocked_by),
-            );
-        }
-
-        // Apply transformations if any (e.g., redaction)
-        if guardrail_result.action == GuardrailAction::Redact {
-            tracing::info!("Guardrail redaction applied: request_id={}", request_id);
-        }
+        tracing::warn!(
+            "Request blocked by guardrail: request_id={}, guardrail={}",
+            request_id,
+            blocked.guardrail
+        );
+        plugin_context.response = Some(PluginResponse {
+            data: blocked.body(),
+            status_code: blocked.status,
+            headers: std::collections::HashMap::new(),
+            latency_ms: start_time.elapsed().as_millis() as i64,
+        });
+        fire_plugin_hook(
+            &state.plugin_manager,
+            PluginHook::OnError,
+            plugin_context.clone(),
+        )
+        .await;
+        fire_plugin_hook(
+            &state.plugin_manager,
+            PluginHook::OnComplete,
+            plugin_context.clone(),
+        )
+        .await;
+        return blocked.into_response();
     }
+    let mut during_call = state.guardrail_manager.spawn_during_call(
+        &requested_guardrails,
+        guardrail_text::message_texts(&messages),
+        &guardrail_context,
+    );
 
     // 3. CACHE CHECK (if not streaming, using shared cache_manager)
     if !is_streaming {
@@ -398,6 +387,18 @@ pub async fn chat_completions_integrated(
 
         match streaming_attempt {
             Ok((response, route_result)) => {
+                // during_call guardrails must pass before any streamed byte is returned.
+                // post_call guardrails do not run on streaming responses.
+                if let Err(blocked) = GuardrailManager::finish_during_call(during_call.take()).await
+                {
+                    return blocked.into_response();
+                }
+                state.guardrail_manager.spawn_logging_only(
+                    &requested_guardrails,
+                    guardrail_text::message_texts(&messages),
+                    Vec::new(),
+                    &guardrail_context,
+                );
                 let provider_name = route_result.provider.get_provider_name().to_string();
                 let handler = StreamingChatHandler::new(provider_name.clone());
 
@@ -511,7 +512,10 @@ pub async fn chat_completions_integrated(
         .await;
 
     match response_result {
-        Ok((response, route_result)) => {
+        Ok((mut response, route_result)) => {
+            if let Err(blocked) = GuardrailManager::finish_during_call(during_call.take()).await {
+                return blocked.into_response();
+            }
             let latency_ms = start_time.elapsed().as_millis() as i32;
             let provider_name = route_result.provider.get_provider_name().to_string();
 
@@ -607,44 +611,30 @@ pub async fn chat_completions_integrated(
             )
             .await;
 
-            // 11.5 OUTPUT GUARDRAILS - Check response content
+            // 11.5 OUTPUT GUARDRAILS (post_call: block, or mask the returned text)
+            if let Err(blocked) = state
+                .guardrail_manager
+                .post_call_response(&requested_guardrails, &mut response, &guardrail_context)
+                .await
             {
-                let output_text = extract_output_text(&response);
-                let guardrail_context = GuardrailContext {
-                    user_id: user_context.user_id.map(|u| u.to_string()),
-                    model: Some(model_name.clone()),
-                    is_output: true,
-                    ..Default::default()
-                };
-
-                let guardrail_result = state
-                    .guardrail_manager
-                    .check_output(&output_text, &guardrail_context)
-                    .await;
-
-                if !guardrail_result.passed {
-                    tracing::warn!(
-                        "Response blocked by output guardrail: request_id={}, blocked_by={:?}",
-                        request_id,
-                        guardrail_result.blocked_by
-                    );
-
-                    // Fire callback on_error if configured
-                    if let Some(callback_manager) = &state.callback_manager {
-                        let mut ctx = callback_context.clone();
-                        ctx.provider = provider_name.clone();
-                        callback_manager
-                            .on_error(&ctx, "Output filtered by content policy")
-                            .await;
-                    }
-
-                    return create_error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "output_filtered",
-                        "Response filtered by content policy",
-                    );
+                tracing::warn!(
+                    "Response blocked by output guardrail: request_id={}, guardrail={}",
+                    request_id,
+                    blocked.guardrail
+                );
+                if let Some(callback_manager) = &state.callback_manager {
+                    let mut ctx = callback_context.clone();
+                    ctx.provider = provider_name.clone();
+                    callback_manager.on_error(&ctx, &blocked.message).await;
                 }
+                return blocked.into_response();
             }
+            state.guardrail_manager.spawn_logging_only(
+                &requested_guardrails,
+                guardrail_text::message_texts(&messages),
+                guardrail_text::response_texts(&response),
+                &guardrail_context,
+            );
 
             // 11.6 FIRE CALLBACK ON_REQUEST_END
             if let Some(callback_manager) = &state.callback_manager {
@@ -850,18 +840,6 @@ fn count_value_chars(value: &Value) -> u32 {
                 .sum::<u32>()
                 + 2
         }
-    }
-}
-
-/// Helper: Extract text content from messages for guardrail checking
-fn extract_input_text(messages: &Value) -> String {
-    if let Some(arr) = messages.as_array() {
-        arr.iter()
-            .filter_map(|msg| msg.get("content").and_then(|c| c.as_str()))
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        serde_json::to_string(messages).unwrap_or_default()
     }
 }
 

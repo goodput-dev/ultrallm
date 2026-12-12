@@ -31,6 +31,10 @@ pub struct ChatCompletionRequest {
     pub episode_id: Option<Uuid>,
     /// User identifier for conditional routing (UltraLLM extension)
     pub user: Option<String>,
+    /// Guardrails to run for this request, by `guardrail_name` (LiteLLM: a list of
+    /// names, or an object keyed by name). Not forwarded upstream.
+    #[serde(default)]
+    pub guardrails: Option<Value>,
 }
 
 impl ChatCompletionRequest {
@@ -210,6 +214,12 @@ pub struct CompletionRequest {
     pub suffix: Option<String>,
     /// A unique identifier representing your end-user
     pub user: Option<String>,
+    /// Guardrails to run for this request, by name (LiteLLM). Not forwarded upstream.
+    #[serde(default)]
+    pub guardrails: Option<Value>,
+    /// Request metadata; `metadata.guardrails` also selects guardrails.
+    #[serde(default)]
+    pub metadata: Option<Value>,
 }
 
 impl CompletionRequest {

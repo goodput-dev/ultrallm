@@ -371,6 +371,12 @@ impl ProxyServer {
             .route("/cache/ping", get(routes::cache::cache_ping))
             .with_state(state.clone());
 
+        // LiteLLM guardrail listing (any valid credential; no secrets returned).
+        let guardrails_router = Router::new()
+            .route("/guardrails/list", get(routes::guardrails::list_guardrails))
+            .route_layer(middleware::from_fn(authenticated_guard_middleware))
+            .with_state(state.clone());
+
         let spend_router = Router::new()
             .route("/spend/analytics", get(routes::spend::get_spend_analytics))
             .route("/spend/trend", get(routes::spend::get_cost_trend))
@@ -455,6 +461,7 @@ impl ProxyServer {
         app = app
             .merge(admin_router)
             .merge(spend_router)
+            .merge(guardrails_router)
             .merge(feedback_router)
             .merge(feedback_admin_router)
             .merge(org_team_router)

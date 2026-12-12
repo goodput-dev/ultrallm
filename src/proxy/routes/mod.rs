@@ -9,6 +9,7 @@ pub mod budgets;
 pub mod cache;
 pub mod feedback;
 pub mod files;
+pub mod guardrails;
 pub mod health;
 pub mod images;
 pub mod llm;

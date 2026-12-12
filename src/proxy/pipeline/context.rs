@@ -91,6 +91,13 @@ pub struct RequestContext {
     #[cfg(feature = "plugins")]
     pub plugin_context: Option<PluginContext>,
 
+    // === Guardrails ===
+    /// Guardrail names the request asked for (`guardrails` / `metadata.guardrails`).
+    pub requested_guardrails: Vec<String>,
+    /// `during_call` guardrails running alongside the provider call.
+    pub during_call_guardrails:
+        Option<tokio::task::JoinHandle<Result<(), crate::proxy::guardrails::GuardrailBlocked>>>,
+
     // === Metadata ===
     /// Timestamp when request was received
     pub created_at: DateTime<Utc>,
@@ -152,6 +159,8 @@ impl RequestContext {
             callback_request_data: None,
             #[cfg(feature = "plugins")]
             plugin_context: None,
+            requested_guardrails: Vec::new(),
+            during_call_guardrails: None,
             created_at: Utc::now(),
         }
     }
