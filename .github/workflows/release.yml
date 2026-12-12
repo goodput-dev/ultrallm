@@ -4,6 +4,11 @@ on:
   push:
     tags:
       - 'v*'
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'install.sh'
+  workflow_dispatch:
 
 # NOTE (SLSA hardening): third-party actions are tag-pinned for readability. For SLSA
 # L3 they should be pinned to full commit SHAs; track this in the provenance hardening
@@ -11,6 +16,15 @@ on:
 
 permissions:
   contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Archive version label: the tag on tag pushes, a fixed label on PR dry runs.
+  TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0-ci' }}
+  # Feature set for builds that must not link system libraries: everything except
+  # `sso-saml` (pulls libxmlsec1 via samael; the SAML code itself is in `server`) and
+  # `local-embeddings` (no prebuilt ONNX Runtime for musl or Intel macOS).
+  PORTABLE_FEATURES: server,embedded,cache-redis,cache-qdrant,sso-oidc,plugins
 
 jobs:
   build:
@@ -20,21 +34,27 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Full default build. Links libxmlsec1 dynamically.
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            archive: tar.gz
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-            archive: tar.gz
+            os: ubuntu-22.04
+            features: default
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-            archive: tar.gz
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
+            os: ubuntu-22.04-arm
+            features: default
+          # Static musl builds: no system libraries needed at runtime; no local embeddings.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            features: portable,vendored-openssl
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            features: portable,vendored-openssl
+          # macOS: without the samael/libxmlsec1 link, so no Homebrew libraries are needed.
           - target: aarch64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
+            os: macos-15
+            features: portable,local-embeddings
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            features: portable
 
     steps:
       - uses: actions/checkout@v7
@@ -44,41 +64,84 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Install cross-compilation tools
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
 
-      - name: Install musl tools
-        if: matrix.target == 'x86_64-unknown-linux-musl'
+      - name: Install system deps (gnu)
+        if: endsWith(matrix.target, 'linux-gnu')
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools
+          sudo apt-get install -y libxmlsec1-dev libxml2-dev libxslt1-dev pkg-config clang libclang-dev
+
+      - name: Install system deps (musl)
+        if: endsWith(matrix.target, 'linux-musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools pkg-config clang cmake perl make
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        shell: bash
+        run: |
+          case "${{ matrix.features }}" in
+            default) args=() ;;
+            *) feats="${{ matrix.features }}"; feats="${feats/portable/$PORTABLE_FEATURES}"
+               args=(--no-default-features --features "$feats") ;;
+          esac
+          echo "cargo build --release --locked --target ${{ matrix.target }} ${args[*]}"
+          cargo build --release --locked --target "${{ matrix.target }}" "${args[@]}"
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/ultrallm"
+          "$bin" --version
+          "$bin" --help >/dev/null
+          if [[ "${{ matrix.target }}" == *linux-musl ]]; then
+            file "$bin"
+            ! ldd "$bin" 2>/dev/null | grep -q '=>' || { echo "musl build is not static"; exit 1; }
+          fi
 
       - name: Package
         shell: bash
         run: |
-          cd target/${{ matrix.target }}/release
-          if [ "${{ matrix.archive }}" = "tar.gz" ]; then
-            tar czvf ../../../ultrallm-${{ github.ref_name }}-${{ matrix.target }}.tar.gz ultrallm
-          fi
-          cd -
+          name="ultrallm-$TAG-${{ matrix.target }}"
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/ultrallm" LICENSE README.md dist/
+          tar -C dist -czf "$name.tar.gz" ultrallm LICENSE README.md
+          if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          else shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"; fi
+          cat "$name.tar.gz.sha256"
+          echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Test install.sh against the local archive
+        shell: bash
+        run: |
+          # Serve the archive like a release download and run install.sh against it, so
+          # detection, checksum verification and extraction run on every target's OS.
+          mkdir -p "$RUNNER_TEMP/rel"
+          cp "$ASSET" "$ASSET.sha256" "$RUNNER_TEMP/rel/"
+          (cd "$RUNNER_TEMP/rel" && exec python3 -m http.server 18765 --bind 127.0.0.1) &
+          for _ in $(seq 30); do curl -fs http://127.0.0.1:18765/ >/dev/null && break; sleep 1; done
+          libc=gnu; [[ "${{ matrix.target }}" == *musl ]] && libc=musl
+          ULTRALLM_VERSION="$TAG" ULTRALLM_LIBC="$libc" INSTALL_DIR="$RUNNER_TEMP/bin" \
+            ULTRALLM_DOWNLOAD_URL=http://127.0.0.1:18765 sh install.sh
+          "$RUNNER_TEMP/bin/ultrallm" --version
+          kill %1 || true
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
           name: ultrallm-${{ matrix.target }}
-          path: ultrallm-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive }}
+          path: |
+            ${{ env.ASSET }}
+            ${{ env.ASSET }}.sha256
 
   release:
     name: Create signed, attested release
     needs: build
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write       # create the GitHub Release
@@ -91,16 +154,19 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           path: artifacts
+          merge-multiple: true
 
-      - name: Collect tarballs + generate checksums
+      - name: Generate SHA256SUMS
         shell: bash
+        working-directory: artifacts
         run: |
-          cd artifacts
-          find . -name "*.tar.gz" -exec mv {} . \;
           sha256sum *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          # Each per-asset .sha256 must agree with SHA256SUMS.
+          for f in *.tar.gz; do diff <(awk '{print $1}' "$f.sha256") <(sha256sum "$f" | awk '{print $1}'); done
+          cp ../install.sh .
 
-      # --- Supply-chain provenance (ROADMAP W2 / docs/PROVENANCE.md) ---
+      # --- Supply-chain provenance (docs/PROVENANCE.md) ---
 
       - name: Generate CycloneDX SBOM
         uses: anchore/sbom-action@v0
@@ -136,7 +202,9 @@ jobs:
         with:
           files: |
             artifacts/*.tar.gz
+            artifacts/*.sha256
             artifacts/SHA256SUMS.txt
+            artifacts/install.sh
             artifacts/*.cdx.json
             artifacts/*.sig
             artifacts/*.pem
@@ -144,9 +212,49 @@ jobs:
           draft: false
           prerelease: ${{ contains(github.ref, '-rc') || contains(github.ref, '-beta') || contains(github.ref, '-alpha') }}
           body: |
+            ### Install
+
+            ```sh
+            curl -fsSL https://raw.githubusercontent.com/goodput-dev/ultrallm/main/install.sh | sh
+            ```
+
+            Or with Homebrew: `brew install goodput-dev/tap/ultrallm`, or Docker:
+            `docker pull ghcr.io/goodput-dev/ultrallm:${{ github.ref_name }}`.
+
+            | Archive | Notes |
+            |---------|-------|
+            | `*-x86_64-unknown-linux-musl`, `*-aarch64-unknown-linux-musl` | Static, no runtime dependencies; no local (ONNX) embeddings. Default for install.sh on Linux |
+            | `*-x86_64-unknown-linux-gnu`, `*-aarch64-unknown-linux-gnu` | Full default build; needs `libxmlsec1-openssl` at runtime |
+            | `*-aarch64-apple-darwin` | Everything except the libxmlsec1 link; no extra libraries needed |
+            | `*-x86_64-apple-darwin` | As above, without local (ONNX) embeddings |
+
+            Each archive has a `.sha256` file; `SHA256SUMS.txt` lists them all.
+
             ### Supply-chain provenance
-            Every artifact in this release is cosign-signed (keyless, recorded in the
-            Rekor transparency log), ships a CycloneDX SBOM, and carries a SLSA
-            build-provenance attestation. Run `ultrallm verify` or see
+            Every archive is cosign-signed (keyless, recorded in the Rekor transparency
+            log), the release ships a CycloneDX SBOM, and the archives carry a SLSA
+            build-provenance attestation. See
             [docs/PROVENANCE.md](https://github.com/goodput-dev/ultrallm/blob/main/docs/PROVENANCE.md)
             for verification steps.
+
+  publish-crate:
+    name: Publish to crates.io
+    needs: release
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - name: Skip when CARGO_REGISTRY_TOKEN is not configured
+        if: env.CARGO_REGISTRY_TOKEN == ''
+        run: echo "::notice::CARGO_REGISTRY_TOKEN is not set; skipping crates.io publish."
+      - uses: actions/checkout@v7
+        if: env.CARGO_REGISTRY_TOKEN != ''
+      - name: Install system deps
+        if: env.CARGO_REGISTRY_TOKEN != ''
+        run: sudo apt-get update && sudo apt-get install -y libxmlsec1-dev pkg-config clang libclang-dev
+      - uses: dtolnay/rust-toolchain@stable
+        if: env.CARGO_REGISTRY_TOKEN != ''
+      - name: cargo publish
+        if: env.CARGO_REGISTRY_TOKEN != ''
+        run: cargo publish --locked -p ultrallm

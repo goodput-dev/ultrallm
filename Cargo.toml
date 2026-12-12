@@ -26,6 +26,8 @@ license = "MIT"
 repository = "https://github.com/goodput-dev/ultrallm"
 homepage = "https://github.com/goodput-dev/ultrallm"
 readme = "README.md"
+# Only what the crate needs to build: sources, SQL migrations, the pricing table, licences.
+include = ["/src/**/*", "/migrations/**/*.sql", "/data/pricing.json", "/README.md", "/LICENSE", "/LICENSE-BSL", "/LICENSING.md", "/CHANGELOG.md"]
 keywords = ["llm", "gateway", "proxy", "provenance", "audit"]
 categories = ["web-programming::http-server", "api-bindings"]
 
@@ -42,6 +44,8 @@ server = [
     "dep:sqlx", "dep:utoipa", "dep:utoipa-swagger-ui", "dep:utoipa-redoc", "dep:axum-server",
     "dep:clap", "dep:prometheus", "dep:opentelemetry", "dep:tracing-opentelemetry",
     "dep:jsonwebtoken", "dep:bcrypt", "dep:mimalloc", "axum/multipart", "dep:zip",
+    # SAML response verification (src/proxy/auth/sso/saml.rs) is always compiled.
+    "dep:x509-parser", "dep:sha1",
 ]
 
 # A gateway to embed in another program (a desktop app, an agent, a multi-tenant
@@ -59,7 +63,7 @@ local-embeddings = ["server", "dep:ort", "dep:tokenizers", "dep:hf-hub", "dep:nd
 # `openidconnect` crate was unused and pulled in a vulnerable legacy reqwest/rustls/rsa
 # stack, so it has been removed. The feature is retained as a no-op for compatibility.
 sso-oidc = ["server"]
-sso-saml = ["server", "dep:samael", "dep:x509-parser", "dep:sha1"]
+sso-saml = ["server", "dep:samael"]
 plugins = ["server", "dep:rhai"]
 
 # --- Open-core (BSL-1.1 licensed) ---
@@ -73,6 +77,10 @@ enterprise = ["server", "dep:ed25519-dalek"]
 # and Go). See docs/FIPS.md for the validated-module boundary. Build with:
 #   cargo build --release --features "full,enterprise,fips"
 fips = ["enterprise", "dep:aws-lc-rs", "dep:rustls"]
+
+# Build OpenSSL from source and link it statically (used by the static musl release
+# builds, where no system OpenSSL is available).
+vendored-openssl = ["dep:openssl", "openssl/vendored"]
 
 [dependencies]
 # Memory allocator
@@ -104,6 +112,8 @@ toml = "0.8"
 
 # HTTP client for provider integrations
 reqwest = { version = "0.12", features = ["json", "stream", "multipart"] }
+# Only to switch on OpenSSL's `vendored` build via the `vendored-openssl` feature.
+openssl = { version = "0.10", optional = true }
 
 # CLI argument parsing
 clap = { version = "4.0", features = ["derive", "env"], optional = true }

@@ -11,7 +11,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use ultrallm::proxy;
 
 #[derive(Parser)]
-#[command(name = "ultrallm")]
+#[command(name = "ultrallm", version)]
 #[command(about = "UltraLLM - A high-performance LLM proxy server")]
 struct Cli {
     #[command(subcommand)]
