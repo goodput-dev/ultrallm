@@ -6,6 +6,7 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use crate::proxy::database::RequestLog;
+use crate::proxy::observability::{Operation, RequestEvent};
 use crate::proxy::pipeline::{PipelineStage, RequestContext, StageResult};
 use crate::proxy::server::AppState;
 
@@ -125,6 +126,18 @@ impl PipelineStage for LoggingStage {
                 occurred_at: request_log.created_at,
             },
         );
+
+        // Request-completed callbacks and LLM metrics.
+        let mut event = RequestEvent::from_log(&request_log, Operation::Chat)
+            .with_user(ctx.user_context.as_ref())
+            .with_input(ctx.messages.clone())
+            .with_params(&ctx.params)
+            .with_deployment(ctx.deployment_id.clone());
+        if let Some(response) = &ctx.response {
+            event = event.with_response(response);
+        }
+        event.cache_hit = ctx.cache_hit;
+        state.observability.emit(event).await;
 
         let db = state.database.clone();
         tokio::spawn(async move {

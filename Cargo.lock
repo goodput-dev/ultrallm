@@ -4895,6 +4895,7 @@ dependencies = [
  "opentelemetry 0.31.0",
  "ort",
  "prometheus",
+ "prost",
  "qdrant-client",
  "rand 0.8.8",
  "redis",

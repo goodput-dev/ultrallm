@@ -160,6 +160,11 @@ pub struct LiteLLMSettings {
 
     /// Redact API key information from logs and callbacks
     pub redact_user_api_key_info: Option<bool>,
+
+    /// Callbacks that receive both successful and failed requests (LiteLLM's
+    /// `litellm_settings.callbacks`, e.g. ["otel", "prometheus"])
+    #[serde(default)]
+    pub callbacks: Option<Vec<String>>,
 }
 
 /// Cache parameters for LiteLLM settings

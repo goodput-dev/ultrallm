@@ -149,7 +149,7 @@ impl LangfuseCallback {
         let batch = LangfuseBatch {
             batch: events,
             metadata: LangfuseMetadata {
-                batch_size: 1,
+                batch_size: events.len(),
                 sdk_integration: "ultrallm".to_string(),
                 sdk_name: "ultrallm".to_string(),
                 sdk_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -316,6 +316,95 @@ impl CallbackProvider for LangfuseCallback {
             self.batch_size,
         )
         .await
+    }
+}
+
+/// Request-completed events from `litellm_settings` callbacks: one `trace-create` and one
+/// finished `generation-create` per request, as LiteLLM's Langfuse logger sends.
+#[async_trait]
+impl crate::proxy::observability::EventSink for LangfuseCallback {
+    fn name(&self) -> &str {
+        "langfuse"
+    }
+
+    async fn export(&self, ev: &crate::proxy::observability::RequestEvent) {
+        let ts = |t: std::time::SystemTime| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339();
+        let trace_id = ev.request_id.clone();
+        let name = format!("{} {}", ev.operation.semconv_name(), ev.requested_model);
+        let failed = ev.is_failure();
+        let mut metadata = serde_json::Map::new();
+        metadata.insert("requested_model".into(), json!(ev.requested_model));
+        metadata.insert("endpoint".into(), json!(ev.endpoint));
+        metadata.insert("status_code".into(), json!(ev.status_code));
+        if let Some(p) = &ev.provider {
+            metadata.insert("provider".into(), json!(p));
+        }
+        if let Some(d) = &ev.deployment_id {
+            metadata.insert("deployment_id".into(), json!(d));
+        }
+        if let Some(t) = &ev.team_id {
+            metadata.insert("team_id".into(), json!(t));
+        }
+        if let Some(a) = &ev.api_key_alias {
+            metadata.insert("api_key_alias".into(), json!(a));
+        }
+        if ev.cache_hit {
+            metadata.insert("cache_hit".into(), json!(true));
+        }
+
+        self.add_event(LangfuseEvent {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp: ts(ev.start_time),
+            event_type: "trace-create".to_string(),
+            body: json!({
+                "id": trace_id,
+                "timestamp": ts(ev.start_time),
+                "name": name,
+                "userId": ev.user_id,
+                "input": ev.input,
+                "output": ev.output,
+                "metadata": metadata,
+            }),
+        })
+        .await;
+
+        let usage = match (ev.input_tokens, ev.output_tokens) {
+            (None, None) => Value::Null,
+            (i, o) => json!({
+                "input": i.unwrap_or(0),
+                "output": o.unwrap_or(0),
+                "total": i.unwrap_or(0) + o.unwrap_or(0),
+                "unit": "TOKENS",
+            }),
+        };
+        let mut body = json!({
+            "id": uuid::Uuid::new_v4().to_string(),
+            "traceId": trace_id,
+            "name": name,
+            "startTime": ts(ev.start_time),
+            "endTime": ts(ev.end_time),
+            "model": ev.response_model.clone().unwrap_or_else(|| ev.requested_model.clone()),
+            "modelParameters": ev.request_params,
+            "input": ev.input,
+            "output": ev.output,
+            "usage": usage,
+            "level": if failed { "ERROR" } else { "DEFAULT" },
+            "statusMessage": ev.error,
+            "metadata": metadata,
+        });
+        if let Some(ttft) = ev.ttft {
+            body["completionStartTime"] = json!(ts(ev.start_time + ttft));
+        }
+        if let Some(cost) = ev.cost_usd {
+            body["costDetails"] = json!({ "total": cost });
+        }
+        self.add_event(LangfuseEvent {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp: ts(ev.end_time),
+            event_type: "generation-create".to_string(),
+            body,
+        })
+        .await;
     }
 }
 

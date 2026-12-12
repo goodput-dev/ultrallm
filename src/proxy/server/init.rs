@@ -233,6 +233,14 @@ impl ProxyServer {
             None
         };
 
+        // Request-completed observability: LLM Prometheus metrics plus the
+        // litellm_settings success/failure callbacks (otel, lmstore, langfuse).
+        let observability = Arc::new(crate::proxy::observability::ObservabilityHub::from_config(
+            &config,
+            metrics_service.registry(),
+            Some(database.clone()),
+        ));
+
         Ok(Self {
             config,
             database,
@@ -247,6 +255,7 @@ impl ProxyServer {
             guardrail_manager,
             callback_manager,
             cache_manager,
+            observability,
         })
     }
 }
