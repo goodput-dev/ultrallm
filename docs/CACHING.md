@@ -116,7 +116,8 @@ are logged as warnings and the request is served uncached.
 ## Cache keys
 
 The exact-match key is a SHA-256 over the requested model name (or its group in
-`router_settings.caching_groups`, given as a `model_name: group` map), the full
+`router_settings.caching_groups`, given as LiteLLM's list of model-name lists or as a
+`model_name: group` map), the full
 `messages` array and **every** request parameter except `stream`, `stream_options`,
 `metadata`, `litellm_metadata`, `cache`, `tags`, `timeout`, `request_timeout`,
 `stream_timeout`, `num_retries`, `max_retries` and `extra_headers`. So `tools`,

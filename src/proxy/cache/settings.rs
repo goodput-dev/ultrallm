@@ -749,6 +749,19 @@ mod tests {
     }
 
     #[test]
+    fn caching_groups_in_litellm_list_form() {
+        let c = config(&format!(
+            "{EMBED_MODEL}router_settings:\n  caching_groups: [[\"chat\", \"chat-azure\"]]\nlitellm_settings:\n  cache: true\n"
+        ));
+        let s = resolve(&c).unwrap().unwrap();
+        assert_eq!(s.caching_groups.get("chat").unwrap(), "chat,chat-azure");
+        assert_eq!(
+            s.caching_groups.get("chat-azure").unwrap(),
+            "chat,chat-azure"
+        );
+    }
+
+    #[test]
     fn litellm_settings_win_over_caching_section() {
         let s = resolve(&config(&format!(
             "{EMBED_MODEL}caching:\n  cache_type: disk\nlitellm_settings:\n  cache: true\n  cache_params:\n    type: local\n"

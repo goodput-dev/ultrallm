@@ -691,6 +691,7 @@ const ROUTER_SETTINGS: &[&str] = &[
     "hidden_model_group_aliases",
     "enable_tag_filtering",
     "health_check_interval",
+    "caching_groups",
 ];
 
 /// `general_settings` keys that change ultrallm's behaviour.
