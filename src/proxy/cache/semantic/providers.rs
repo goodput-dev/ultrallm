@@ -417,11 +417,18 @@ impl EmbeddingProviderFactory {
         model: Option<String>,
         base_url: Option<String>,
     ) -> Result<Arc<dyn EmbeddingProvider>> {
+        #[cfg(feature = "local-embeddings")]
         use crate::proxy::cache::local_embedding::{
             HybridEmbeddingProvider, LocalEmbeddingConfig, LocalEmbeddingProvider,
         };
 
         match provider_type.to_lowercase().as_str() {
+            #[cfg(not(feature = "local-embeddings"))]
+            "local" | "onnx" | "hybrid" => Err(anyhow::anyhow!(
+                "The '{}' embedding provider needs a build with the `local-embeddings` feature",
+                provider_type
+            )),
+            #[cfg(feature = "local-embeddings")]
             "local" | "onnx" => {
                 let config = LocalEmbeddingConfig {
                     model_name: model.unwrap_or_else(|| "all-MiniLM-L6-v2".to_string()),
@@ -430,6 +437,7 @@ impl EmbeddingProviderFactory {
                 let provider = LocalEmbeddingProvider::new(config).await?;
                 Ok(Arc::new(provider))
             }
+            #[cfg(feature = "local-embeddings")]
             "hybrid" => {
                 // Create local provider
                 let local_config = LocalEmbeddingConfig {

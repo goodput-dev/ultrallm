@@ -6,8 +6,8 @@
 # Environment variables:
 #   ULTRALLM_VERSION   Release tag to install, e.g. v0.1.0 (default: the latest release)
 #   INSTALL_DIR        Where to put the binary (default: ~/.local/bin)
-#   ULTRALLM_LIBC      Linux only: "musl" (default; static, no system libraries needed) or
-#                      "gnu" (the full build with SAML SSO and local embeddings; needs
+#   ULTRALLM_LIBC      Linux only: "musl" (default; static, no system libraries needed, no
+#                      local ONNX embeddings) or "gnu" (the full default build; needs
 #                      libxmlsec1-openssl at runtime)
 #   ULTRALLM_DOWNLOAD_URL  Base URL holding the release archives (default: the GitHub
 #                      release for the tag). For mirrors and testing.

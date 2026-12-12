@@ -21,8 +21,9 @@ env:
   CARGO_TERM_COLOR: always
   # Archive version label: the tag on tag pushes, a fixed label on PR dry runs.
   TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0-ci' }}
-  # Feature set for builds without SAML (no libxmlsec1 at runtime) and without local
-  # ONNX embeddings (no prebuilt ONNX Runtime for that target).
+  # Feature set for builds that must not link system libraries: everything except
+  # `sso-saml` (pulls libxmlsec1 via samael; the SAML code itself is in `server`) and
+  # `local-embeddings` (no prebuilt ONNX Runtime for musl or Intel macOS).
   PORTABLE_FEATURES: server,embedded,cache-redis,cache-qdrant,sso-oidc,plugins
 
 jobs:
@@ -33,21 +34,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Full default build (SAML SSO + local embeddings). Links libxmlsec1 dynamically.
+          # Full default build. Links libxmlsec1 dynamically.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
             features: default
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
             features: default
-          # Static musl builds: no system libraries needed at runtime.
+          # Static musl builds: no system libraries needed at runtime; no local embeddings.
           - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
             features: portable,vendored-openssl
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             features: portable,vendored-openssl
-          # macOS: no SAML (it would need Homebrew's libxmlsec1 at runtime).
+          # macOS: without the samael/libxmlsec1 link, so no Homebrew libraries are needed.
           - target: aarch64-apple-darwin
             os: macos-15
             features: portable,local-embeddings
@@ -222,10 +223,10 @@ jobs:
 
             | Archive | Notes |
             |---------|-------|
-            | `*-x86_64-unknown-linux-musl`, `*-aarch64-unknown-linux-musl` | Static; no SAML SSO or local embeddings. Default for install.sh on Linux |
+            | `*-x86_64-unknown-linux-musl`, `*-aarch64-unknown-linux-musl` | Static, no runtime dependencies; no local (ONNX) embeddings. Default for install.sh on Linux |
             | `*-x86_64-unknown-linux-gnu`, `*-aarch64-unknown-linux-gnu` | Full default build; needs `libxmlsec1-openssl` at runtime |
-            | `*-aarch64-apple-darwin` | No SAML SSO |
-            | `*-x86_64-apple-darwin` | No SAML SSO or local embeddings |
+            | `*-aarch64-apple-darwin` | Everything except the libxmlsec1 link; no extra libraries needed |
+            | `*-x86_64-apple-darwin` | As above, without local (ONNX) embeddings |
 
             Each archive has a `.sha256` file; `SHA256SUMS.txt` lists them all.
 
