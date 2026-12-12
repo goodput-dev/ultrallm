@@ -220,6 +220,9 @@ impl ProxyServer {
             .route("/v1/completions", post(routes::llm::completions))
             .route("/v1/embeddings", post(routes::llm::embeddings))
             .route("/v1/rerank", post(routes::llm::rerank))
+            // LiteLLM serves rerank at /rerank, /v1/rerank and /v2/rerank.
+            .route("/rerank", post(routes::llm::rerank))
+            .route("/v2/rerank", post(routes::llm::rerank))
             .route("/v1/models", get(routes::llm::list_models))
             .route("/v1/moderations", post(routes::llm::moderations))
             // Image generation endpoints (OpenAI compatible)
