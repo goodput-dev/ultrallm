@@ -538,9 +538,12 @@ impl FallbackRules {
                                 self.set(model.clone(), string_list(targets, what)?);
                             }
                         }
-                        other => return Err(anyhow!(
-                            "{what}: each entry must be a {{model: [fallbacks]}} map, got {other}"
-                        )),
+                        other => {
+                            let msg = format!(
+                                "{what}: each entry must be a {{model: [fallbacks]}} map, got {other}"
+                            );
+                            return Err(anyhow!(msg));
+                        }
                     }
                 }
                 Ok(())

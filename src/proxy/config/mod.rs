@@ -627,6 +627,7 @@ impl ProxyConfig {
             callbacks: None,
             bucket_logging: None,
             secrets: None,
+            environment_variables: None,
 
             // UltraLLM-specific sections (using new ultrallm_ prefixed names)
             ultrallm_database: Some(DatabaseConfig {
