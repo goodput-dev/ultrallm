@@ -7,9 +7,10 @@ without calling the provider. This page describes what the server does today; th
 
 ## What is cached
 
-- **Endpoint:** non-streaming `POST /v1/chat/completions` only. Streaming requests and
-  all other endpoints (`/v1/completions`, `/v1/messages`, `/v1/responses`, embeddings,
-  ...) bypass the cache.
+- **Endpoints:** non-streaming `POST /v1/chat/completions`, and non-streaming
+  `POST /v1/responses` and `POST /v1/messages` (which are translated to chat completions
+  first, so they share entries with identical chat requests). Streaming requests and all
+  other endpoints (`/v1/completions`, embeddings, ...) bypass the cache.
 - **Key:** SHA-256 over the requested model name, the full `messages` array and these
   parameters when present: `temperature`, `max_tokens`, `top_p`, `frequency_penalty`,
   `presence_penalty`, `stop`, `n`, `seed`. Keys look like `ultrallm:chat:<hex>`
