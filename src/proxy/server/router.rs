@@ -14,9 +14,9 @@ use utoipa_redoc::{Redoc, Servable};
 use utoipa_swagger_ui::SwaggerUi;
 
 use super::super::middleware::{
-    admin_guard_middleware, auth_middleware, correlation_id_middleware, metrics_guard_middleware,
-    metrics_middleware, rate_limit_middleware, route_permission_middleware,
-    security_headers_middleware,
+    admin_guard_middleware, auth_middleware, authenticated_guard_middleware,
+    correlation_id_middleware, metrics_guard_middleware, metrics_middleware, rate_limit_middleware,
+    route_permission_middleware, security_headers_middleware,
 };
 use super::super::routes;
 use super::{AppState, CoreServices, ExtensionServices, ProxyServer, RoutingServices};
@@ -339,17 +339,26 @@ impl ProxyServer {
         // LiteLLM-Compatible Endpoint Aliases
         // These routes map LiteLLM paths to UltraLLM handlers
         // =========================================
-        let litellm_compat_router = Router::new()
+        // Key, user and cache management are admin operations, exactly like their
+        // /admin/* counterparts, so they sit behind the same admin guard.
+        let litellm_compat_admin_router = Router::new()
             // Key management (LiteLLM: /key/*)
             .route("/key/generate", post(routes::admin::create_api_key))
             .route("/key/info", get(routes::admin::list_api_keys))
             .route("/key/update", post(routes::admin::update_api_key))
             .route("/key/delete", post(routes::admin::delete_api_key))
-            // User management (LiteLLM: /user/*)
-            .route("/user/new", post(routes::auth::register))
+            // User management (LiteLLM: /user/*). `/user/new` is an admin action in
+            // LiteLLM, so it maps to admin user creation, not self-registration.
+            .route("/user/new", post(routes::admin::create_user))
             .route("/user/info", get(routes::admin::list_users))
             .route("/user/update", post(routes::admin::update_user))
             .route("/user/delete", post(routes::admin::delete_user))
+            // Cache management (LiteLLM: /cache/delete)
+            .route("/cache/delete", post(routes::cache::cache_delete))
+            .route_layer(middleware::from_fn(admin_guard_middleware))
+            .with_state(state.clone());
+
+        let litellm_compat_router = Router::new()
             // Health endpoints (LiteLLM: /health/*)
             .route("/health/readiness", get(routes::health::readiness_check))
             .route("/health/liveliness", get(routes::health::liveliness_check))
@@ -358,9 +367,8 @@ impl ProxyServer {
                 "/health/deployments",
                 get(routes::health::deployments_health),
             )
-            // Cache management (LiteLLM: /cache/*)
+            // Cache health (LiteLLM: /cache/ping)
             .route("/cache/ping", get(routes::cache::cache_ping))
-            .route("/cache/delete", post(routes::cache::cache_delete))
             .with_state(state.clone());
 
         let spend_router = Router::new()
@@ -374,23 +382,27 @@ impl ProxyServer {
             .route_layer(middleware::from_fn(metrics_guard_middleware))
             .with_state(state.clone());
 
-        // Feedback API routes
+        // Feedback API routes. Writing feedback and managing your own episodes needs
+        // valid credentials; reading feedback across all users is an admin operation.
         let feedback_router = Router::new()
-            .route(
-                "/v1/feedback",
-                post(routes::feedback::submit_feedback).get(routes::feedback::list_feedback),
-            )
-            .route("/v1/feedback/{id}", get(routes::feedback::get_feedback))
-            .route(
-                "/v1/feedback/metrics/{metric_name}",
-                get(routes::feedback::get_metric_stats),
-            )
+            .route("/v1/feedback", post(routes::feedback::submit_feedback))
             .route("/v1/episodes", post(routes::feedback::create_episode))
             .route(
                 "/v1/episodes/{id}/inferences",
                 post(routes::feedback::add_to_episode),
             )
             .route("/v1/episodes/{id}/end", post(routes::feedback::end_episode))
+            .route_layer(middleware::from_fn(authenticated_guard_middleware))
+            .with_state(state.clone());
+
+        let feedback_admin_router = Router::new()
+            .route("/v1/feedback", get(routes::feedback::list_feedback))
+            .route("/v1/feedback/{id}", get(routes::feedback::get_feedback))
+            .route(
+                "/v1/feedback/metrics/{metric_name}",
+                get(routes::feedback::get_metric_stats),
+            )
+            .route_layer(middleware::from_fn(admin_guard_middleware))
             .with_state(state.clone());
 
         // Organization and Team management routes
@@ -444,7 +456,9 @@ impl ProxyServer {
             .merge(admin_router)
             .merge(spend_router)
             .merge(feedback_router)
+            .merge(feedback_admin_router)
             .merge(org_team_router)
+            .merge(litellm_compat_admin_router)
             .merge(litellm_compat_router);
 
         // Add pass-through routes if configured

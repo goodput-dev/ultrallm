@@ -251,12 +251,57 @@ pub async fn create_episode(
     }
 }
 
+/// Check that the caller may modify an episode: admins may modify any episode,
+/// everyone else only episodes they started.
+async fn authorize_episode_access(
+    state: &AppState,
+    auth_result: &AuthResult,
+    episode_id: Uuid,
+) -> Result<(), axum::response::Response> {
+    let context = super::require_permissions(auth_result, &[])
+        .map_err(|(status, body)| (status, body).into_response())?;
+    if context.is_admin {
+        return Ok(());
+    }
+
+    match state.feedback_service.get_episode(episode_id).await {
+        Ok(Some(episode)) => {
+            if episode.user_id.is_some() && episode.user_id == context.user_id {
+                Ok(())
+            } else {
+                let error = ErrorResponse::new(
+                    "insufficient_permissions",
+                    "FORBIDDEN",
+                    "Insufficient permissions for this operation",
+                );
+                Err((StatusCode::FORBIDDEN, Json(error)).into_response())
+            }
+        }
+        Ok(None) => {
+            let error = ErrorResponse::new("episode_not_found", "NOT_FOUND", "Episode not found");
+            Err((StatusCode::NOT_FOUND, Json(error)).into_response())
+        }
+        Err(err) => {
+            let error = ErrorResponse::new(
+                "get_episode_failed",
+                "INTERNAL_SERVER_ERROR",
+                err.to_string(),
+            );
+            Err((StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response())
+        }
+    }
+}
+
 /// Add inference to an episode
 pub async fn add_to_episode(
     State(state): State<AppState>,
+    Extension(auth_result): Extension<AuthResult>,
     Path(episode_id): Path<Uuid>,
     Json(request): Json<AddInferenceToEpisodeRequest>,
 ) -> impl IntoResponse {
+    if let Err(response) = authorize_episode_access(&state, &auth_result, episode_id).await {
+        return response;
+    }
     match state
         .feedback_service
         .add_to_episode(episode_id, request.inference_id)
@@ -282,8 +327,12 @@ pub async fn add_to_episode(
 /// End an episode
 pub async fn end_episode(
     State(state): State<AppState>,
+    Extension(auth_result): Extension<AuthResult>,
     Path(episode_id): Path<Uuid>,
 ) -> impl IntoResponse {
+    if let Err(response) = authorize_episode_access(&state, &auth_result, episode_id).await {
+        return response;
+    }
     match state.feedback_service.end_episode(episode_id).await {
         Ok(episode) => {
             let response = EpisodeResponse {

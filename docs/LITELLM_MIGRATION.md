@@ -88,6 +88,10 @@ Caveats:
 
 ## Endpoints
 
+The `/key/*`, `/user/*` and `/cache/delete` routes are management routes: like their
+`/admin/*` equivalents they need the master key or an admin user's credentials, and return
+`401` without credentials and `403` for non-admin keys.
+
 | Endpoint | Status |
 |----------|--------|
 | `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/moderations` | Supported |
@@ -95,12 +99,13 @@ Caveats:
 | `/v1/images/generations`, `/v1/audio/*`, `/v1/files`, `/v1/batches` | Supported |
 | `POST /v1/messages`, `POST /v1/responses` | Not on the server; embedded library only ([#8](https://github.com/goodput-dev/ultrallm/issues/8)) |
 | `GET /health/liveliness`, `/health/readiness`, `/health/services`, `/health/deployments` | Supported |
-| `GET /cache/ping`, `POST /cache/delete` | Supported |
+| `GET /cache/ping` | Supported |
+| `POST /cache/delete` | Admin only; currently a stub (see [CACHING](CACHING.md)) |
 | `POST /key/generate` | Takes the UltraLLM body (`key_name`, `permissions`, `user_id`, `max_budget`, `rate_limit_rpm`, `rate_limit_tpm`, `expires_at`), not LiteLLM's `models`/`duration` |
 | `GET /key/info` | Lists all keys (masked); it doesn't look up a single key |
 | `POST /key/update` | Only toggles `is_active`: `{"key": "<key-uuid>", "is_active": false}` |
 | `POST /key/delete`, `/user/update`, `/user/delete` | Currently broken. Use `DELETE /admin/api-keys/{id}` and `PUT`/`DELETE /admin/users/{id}` |
-| `POST /user/new` | Self-registration (same as `POST /auth/register`) |
+| `POST /user/new` | Admin creates a user (same body as `POST /admin/users`, including `is_admin`) |
 | `GET /user/info` | Lists users |
 
 ## Callbacks and plugins
