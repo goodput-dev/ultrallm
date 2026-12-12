@@ -1,0 +1,196 @@
+[workspace]
+members = [
+    ".",
+    "ultrallm-python",
+    "ultrallm-node",
+]
+resolver = "2"
+
+[workspace.dependencies]
+# Shared across workspace crates
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+thiserror = "2.0"
+async-trait = "0.1"
+futures-util = "0.3"
+tracing = "0.1"
+
+[package]
+name = "ultrallm"
+version = "0.1.0"
+edition = "2021"
+description = "The LLM gateway your security and compliance teams sign off on — a single, signed, dependency-light Rust proxy with tamper-evident audit lineage, supply-chain provenance, and FIPS."
+license = "MIT"
+repository = "https://github.com/goodput-dev/ultrallm"
+homepage = "https://github.com/goodput-dev/ultrallm"
+readme = "README.md"
+keywords = ["llm", "gateway", "proxy", "provenance", "audit"]
+categories = ["web-programming::http-server", "api-bindings"]
+
+[features]
+default = ["full"]
+
+# All features enabled (current behavior). Note: `enterprise`/`fips` are NOT in the
+# default build — the default edition is MIT-licensed core only.
+full = ["server", "embedded", "cache-redis", "cache-qdrant", "local-embeddings", "sso-oidc", "sso-saml", "plugins"]
+
+# The deployable proxy: database, admin API, OpenAPI docs, metrics, CLI. Everything the
+# `ultrallm` binary needs.
+server = [
+    "dep:sqlx", "dep:utoipa", "dep:utoipa-swagger-ui", "dep:utoipa-redoc", "dep:axum-server",
+    "dep:clap", "dep:prometheus", "dep:opentelemetry", "dep:tracing-opentelemetry",
+    "dep:jsonwebtoken", "dep:bcrypt", "dep:mimalloc", "axum/multipart", "dep:zip",
+]
+
+# A gateway to embed in another program (a desktop app, an agent, a multi-tenant
+# service): the providers, streaming and the inbound OpenAI / Anthropic / Responses
+# endpoints as an axum Router, with the host supplying auth, routing, credentials,
+# admission and usage sinks. No database, admin UI, SSO or ML runtime:
+#   ultrallm = { ..., default-features = false, features = ["embedded"] }
+embedded = []
+
+# Heavy optional dependencies — gate these to reduce binary size and compile time
+cache-redis = ["server", "dep:redis"]
+cache-qdrant = ["server", "dep:qdrant-client"]
+local-embeddings = ["server", "dep:ort", "dep:tokenizers", "dep:hf-hub", "dep:ndarray"]
+# OIDC is implemented directly over reqwest (see src/proxy/auth/sso/oidc.rs); the
+# `openidconnect` crate was unused and pulled in a vulnerable legacy reqwest/rustls/rsa
+# stack, so it has been removed. The feature is retained as a no-op for compatibility.
+sso-oidc = ["server"]
+sso-saml = ["server", "dep:samael", "dep:x509-parser", "dep:sha1"]
+plugins = ["server", "dep:rhai"]
+
+# --- Open-core (BSL-1.1 licensed) ---
+# `enterprise` compiles the BSL-licensed src/enterprise/ module (tamper-evident audit
+# lineage signer, offline license). See LICENSING.md. Build the enterprise edition with:
+#   cargo build --release --features "full,enterprise"
+enterprise = ["server", "dep:ed25519-dalek"]
+
+# `fips` builds against the aws-lc-rs FIPS-140-3 validated module and installs it as the
+# rustls crypto provider. Requires the aws-lc FIPS build toolchain (cmake, a C compiler,
+# and Go). See docs/FIPS.md for the validated-module boundary. Build with:
+#   cargo build --release --features "full,enterprise,fips"
+fips = ["enterprise", "dep:aws-lc-rs", "dep:rustls"]
+
+[dependencies]
+# Memory allocator
+mimalloc = { version = "0.1", default-features = false, optional = true }
+# Web framework
+axum = { version = "0.8" }
+tokio.workspace = true
+tower = "0.4"
+tower-http = { version = "0.7", features = ["cors", "trace"] }
+axum-server = { version = "0.7", features = ["tls-rustls"], optional = true }
+
+# OpenAPI/Swagger documentation
+utoipa = { version = "6.0", features = ["axum_extras", "uuid", "chrono"], optional = true }
+utoipa-swagger-ui = { version = "10.0", features = ["axum"], optional = true }
+# utoipa-swagger-ui 10 (with utoipa 6) compiles on current Rust; its build script
+# uses zip >= 9, so the direct zip dep unifies on one version. Bumped to >= 9.0.5
+# to close the Dependabot alerts on zip (critical parser differential fixed in
+# 9.0.5; symlink-target handling and AES HMAC bypass fixed in 9.0.0).
+zip = { version = "9.0.5", default-features = false, optional = true }
+utoipa-redoc = { version = "7.0", features = ["axum"], optional = true }
+
+# Configuration parsing
+serde.workspace = true
+# serde-saphyr: maintained, pure-Rust YAML (replaces serde_yaml, whose unsafe-libyaml
+# backend is unmaintained — RUSTSEC-2024-0449). Only `from_str` deserialization is used.
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
+serde_json.workspace = true
+toml = "0.8"
+
+# HTTP client for provider integrations
+reqwest = { version = "0.12", features = ["json", "stream", "multipart"] }
+
+# CLI argument parsing
+clap = { version = "4.0", features = ["derive", "env"], optional = true }
+
+# Database
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "chrono", "uuid", "migrate"], optional = true }
+
+# Streaming
+tokio-stream = "0.1"
+futures-util.workspace = true
+
+# Authentication & Security
+# >=10.3 fixes GHSA-h395-gr6q-cpjc (type-confusion auth bypass); 12 moves to the p256/p384
+# 0.14 + ed25519-dalek 3 stack (closes RUSTSEC-2026-0387 crypto-bigint and RUSTSEC-2026-0620
+# curve25519-dalek). Requires an explicit crypto provider; rust_crypto for now (switching to aws_lc_rs under `fips` is the documented
+# FIPS follow-up in docs/FIPS.md).
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"], optional = true }
+bcrypt = { version = "0.15", optional = true }
+sha2 = "0.10"
+sha1 = { version = "0.10", optional = true }  # For SAML IdPs that still use SHA1
+# samael needs the xmlsec1 system lib (libxmlsec1-dev) at build time — provisioned in
+# CI (.github/workflows/ci.yml) and both Dockerfiles. Local sso-saml builds require it too.
+samael = { version = "0.0.22", optional = true }
+subtle = "2.5"  # Constant-time comparison for security
+ed25519-dalek = { version = "3", optional = true }  # Audit-lineage receipts + offline license (enterprise)
+# FIPS-validated crypto module (enabled only by the `fips` feature). aws-lc-rs is already
+# in the tree via rustls; the `fips` feature here builds its validated module.
+aws-lc-rs = { version = "1.17", optional = true, features = ["fips"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["aws_lc_rs"] }
+ipnet = "2.9"  # CIDR notation for trusted proxy validation
+x509-parser = { version = "0.16", optional = true }  # Certificate parsing for SAML
+
+# Monitoring & Observability
+prometheus = { version = "0.14", optional = true }
+opentelemetry = { version = "0.31", optional = true }
+tracing-opentelemetry = { version = "0.33", optional = true }
+
+# Caching (optional heavy deps)
+redis = { version = "1.2", features = ["aio", "connection-manager", "tokio-comp"], optional = true }
+qdrant-client = { version = "1.12", optional = true }
+
+# Logging
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Concurrent collections
+dashmap = "6.0"
+
+# Utilities
+anyhow.workspace = true
+thiserror.workspace = true
+lazy_static = "1.4"
+flate2 = "1.0"
+async-trait.workspace = true
+uuid = { version = "1.0", features = ["v4", "v5", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+rand = "0.8"
+base64 = "0.22"
+bytes = "1.11"
+hex = "0.4"
+url = "2.5"
+urlencoding = "2.1"
+hmac = "0.12"
+regex = "1.10"
+
+# Plugin system (optional)
+rhai = { version = "1.19", features = ["sync", "serde", "metadata"], optional = true }
+
+# Local ML inference for semantic routing (optional, heavy deps)
+ort = { version = "=2.0.0-rc.11", optional = true }
+tokenizers = { version = "0.20", optional = true }
+hf-hub = { version = "0.5", optional = true }
+ndarray = { version = "0.17", optional = true }
+dirs = "6.0"
+
+[[bin]]
+name = "ultrallm"
+path = "src/main.rs"
+required-features = ["server"]
+
+[dev-dependencies]
+tempfile = "3.10"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2

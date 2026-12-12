@@ -1,0 +1,62 @@
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '41 4 * * 2'
+
+permissions: read-all
+
+jobs:
+  analyze:
+    name: Analyze (rust)
+    runs-on: ubuntu-latest
+    permissions:
+      # Required by codeql-action in private repos: it reads the workflow run
+      # (GET /actions/runs/{id}) before uploading. Without it the analyze step
+      # fails with "Resource not accessible by integration".
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v7
+
+      # Code-scanning uploads on a private repo need GitHub Advanced Security
+      # (Code Security). Probe for it so the analysis always runs, and results are
+      # uploaded to the Security tab when available, or kept as a workflow
+      # artifact otherwise. Making the repo public or enabling GHAS flips this
+      # automatically.
+      - name: Detect code-scanning availability
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if out=$(gh api "repos/${GITHUB_REPOSITORY}/code-scanning/analyses?per_page=1" 2>&1) \
+             || ! grep -q "Advanced Security must be enabled" <<<"$out"; then
+            echo "upload=always" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Code scanning unavailable (GitHub Advanced Security not enabled); SARIF will be stored as a workflow artifact."
+            echo "upload=never" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: rust
+          build-mode: none
+
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:rust"
+          upload: ${{ steps.gate.outputs.upload }}
+          output: sarif-results
+
+      - name: Store SARIF as artifact
+        if: always() && steps.gate.outputs.upload == 'never'
+        uses: actions/upload-artifact@v7
+        with:
+          name: codeql-rust-sarif
+          path: sarif-results
+          if-no-files-found: warn

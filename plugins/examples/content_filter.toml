@@ -1,0 +1,8 @@
+[metadata]
+name = "content_filter"
+version = "1.0.0"
+description = "Filters requests for prohibited content and enforces length limits"
+author = "UltraLLM"
+hooks = ["on_request", "on_error"]
+priority = 200  # Run early in the pipeline
+enabled = true

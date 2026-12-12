@@ -1,0 +1,13 @@
+# Request Logger Plugin Metadata
+
+[metadata]
+name = "request_logger"
+version = "1.0.0"
+description = "Logs detailed information about all incoming requests and responses"
+author = "UltraLLM"
+hooks = ["on_request", "on_response"]
+priority = 0
+enabled = true
+
+[config]
+# No additional configuration needed

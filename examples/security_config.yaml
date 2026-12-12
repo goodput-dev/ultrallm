@@ -1,0 +1,42 @@
+# UltraLLM security / trust configuration example.
+# Shows the Day-2 trust controls: tamper-evident audit lineage, air-gap, and FIPS.
+# See docs/AUDIT_LINEAGE.md, docs/AIRGAP.md, docs/FIPS.md, docs/HARDENING.md.
+
+model_list:
+  - model_name: "gpt-4"
+    litellm_params:
+      model: "openai/gpt-4"
+      api_key: "${OPENAI_API_KEY}"
+      # In air-gapped deploys, point api_base only at in-boundary endpoints.
+      # api_base: "https://llm.internal.example.mil/v1"
+
+server:
+  host: "0.0.0.0"
+  port: 4000
+  # Terminate TLS here (or at a trusted in-boundary LB).
+  # ssl:
+  #   cert_file: /etc/ultrallm/tls/cert.pem
+  #   key_file: /etc/ultrallm/tls/key.pem
+
+auth:
+  jwt_secret: "${JWT_SECRET}"      # set a strong random value (ultrallm doctor checks this)
+  master_key: "${MASTER_KEY}"
+
+# --- Day-2 trust controls (UltraLLM) ---
+security:
+  # Air-gapped mode: refuse startup if any egress-implying config is present.
+  offline: true
+
+  # Require the FIPS-140-3 validated build (binary must be built --features fips).
+  fips: false
+
+  # Tamper-evident audit lineage (enterprise build + a valid license granting "audit").
+  audit:
+    enabled: true
+    signing_key_file: "/etc/ultrallm/audit-ed25519.seed"   # 32-byte seed (hex or base64)
+    retention_days: 0    # 0 = keep forever (compliance default)
+
+# Notes:
+# - Enterprise edition: cargo build --release --features "full,enterprise"  (add ",fips" for FIPS).
+# - Provide the offline license via ULTRALLM_LICENSE or ULTRALLM_LICENSE_FILE (verified offline).
+# - Validate this file before deploy:  ultrallm doctor --config examples/security_config.yaml

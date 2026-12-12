@@ -1,0 +1,166 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system deps (xmlsec1 for sso-saml/samael)
+        run: sudo apt-get update && sudo apt-get install -y libxmlsec1-dev pkg-config clang libclang-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ultrallm
+          POSTGRES_PASSWORD: ultrallm_test
+          POSTGRES_DB: ultrallm_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system deps (xmlsec1 for sso-saml/samael)
+        run: sudo apt-get update && sudo apt-get install -y libxmlsec1-dev pkg-config clang libclang-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --all-features --workspace
+        env:
+          DATABASE_URL: postgres://ultrallm:ultrallm_test@localhost:5432/ultrallm_test
+          REDIS_URL: redis://localhost:6379
+
+  security:
+    name: Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system deps (xmlsec1 for sso-saml/samael)
+        run: sudo apt-get update && sudo apt-get install -y libxmlsec1-dev pkg-config clang libclang-dev
+
+      # cargo-deny is the single supply-chain gate: RUSTSEC advisories + license
+      # allow-list + banned crates + source provenance (config + justified ignores in
+      # deny.toml). It supersedes a standalone cargo-audit step.
+      - name: cargo-deny (advisories, licenses, bans, sources)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system deps (xmlsec1 for sso-saml/samael)
+        run: sudo apt-get update && sudo apt-get install -y libxmlsec1-dev pkg-config clang libclang-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ultrallm-linux-x86_64
+          path: target/release/ultrallm
+          retention-days: 7
+
+  # Coverage job (optional, runs on main only)
+  coverage:
+    name: Code Coverage
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ultrallm
+          POSTGRES_PASSWORD: ultrallm_test
+          POSTGRES_DB: ultrallm_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system deps (xmlsec1 for sso-saml/samael)
+        run: sudo apt-get update && sudo apt-get install -y libxmlsec1-dev pkg-config clang libclang-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-tarpaulin
+        run: cargo install cargo-tarpaulin --locked
+
+      - name: Generate coverage report
+        run: cargo tarpaulin --out xml --all-features
+        env:
+          DATABASE_URL: postgres://ultrallm:ultrallm_test@localhost:5432/ultrallm_test
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: cobertura.xml
+          fail_ci_if_error: false

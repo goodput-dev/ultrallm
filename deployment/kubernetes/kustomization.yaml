@@ -1,0 +1,50 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: ultrallm
+
+resources:
+  - namespace.yaml
+  - serviceaccount.yaml
+  - configmap.yaml
+  - secret.yaml
+  - deployment.yaml
+  - service.yaml
+  - ingress.yaml
+  - hpa.yaml
+  - networkpolicy.yaml
+  # Optional: Include if deploying PostgreSQL and Redis in K8s
+  # - postgres.yaml
+  # - redis.yaml
+
+# Common labels applied to all resources
+commonLabels:
+  app.kubernetes.io/name: ultrallm
+  app.kubernetes.io/instance: ultrallm
+  app.kubernetes.io/version: "0.1.0"
+  app.kubernetes.io/component: llm-proxy
+  app.kubernetes.io/part-of: ultrallm
+  app.kubernetes.io/managed-by: kustomize
+
+# Image configuration
+images:
+  - name: ultrallm
+    newName: your-registry.example.com/ultrallm
+    newTag: latest
+
+# ConfigMap generator for environment-specific configs
+# configMapGenerator:
+#   - name: ultrallm-config
+#     files:
+#       - config.yaml
+
+# Secret generator (use with care, prefer external secret management)
+# secretGenerator:
+#   - name: ultrallm-secrets
+#     envs:
+#       - secrets.env
+
+# Patches for environment-specific customizations
+# patches:
+#   - path: overlays/production/replica-count.yaml
+#   - path: overlays/production/resources.yaml

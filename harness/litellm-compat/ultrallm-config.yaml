@@ -1,0 +1,15 @@
+# UltraLLM config for the drop-in compatibility harness.
+# Identical model + same mock upstream as the LiteLLM side (LiteLLM-compatible format).
+model_list:
+  - model_name: gpt-4o-mini
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_base: http://mock-upstream:8080/v1
+      api_key: sk-mock
+
+general_settings:
+  master_key: sk-harness-master-key-1234567890
+
+server:
+  host: "0.0.0.0"
+  port: 4000

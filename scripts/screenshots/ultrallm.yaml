@@ -1,0 +1,28 @@
+# UltraLLM config used by the README captures. The upstream is simllm, a synthetic
+# OpenAI-compatible provider, so the captures are offline and need no API keys.
+# SIMLLM_URL, MASTER_KEY, JWT_SECRET and DATABASE_URL are set by scripts/screenshots/lib.sh.
+model_list:
+  - model_name: gpt-4o-mini
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_base: ${SIMLLM_URL}
+      api_key: sk-simllm
+  - model_name: gpt-4
+    litellm_params:
+      model: openai/gpt-4
+      api_base: ${SIMLLM_URL}
+      api_key: sk-simllm
+
+general_settings:
+  master_key: ${MASTER_KEY}
+
+router_settings:
+  routing_strategy: simple-shuffle
+
+database:
+  db_type: sqlite
+  url: ${DATABASE_URL}
+
+auth:
+  jwt_secret: ${JWT_SECRET}
+  master_key: ${MASTER_KEY}

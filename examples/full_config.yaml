@@ -1,0 +1,222 @@
+# UltraLLM Full Configuration (LiteLLM-compatible)
+#
+# SECURITY WARNING: All secrets MUST be provided via environment variables
+# Never commit actual secrets to version control
+#
+# Required environment variables:
+#   JWT_SECRET          - At least 32 random characters (generate with: openssl rand -base64 32)
+#   MASTER_KEY          - Admin master key (generate with: echo "sk-$(openssl rand -base64 24)")
+#   OPENAI_API_KEY      - Your OpenAI API key
+#   ANTHROPIC_API_KEY   - Your Anthropic API key
+#   GROQ_API_KEY        - Your Groq API key (optional)
+
+# =============================================================================
+# Model List
+# =============================================================================
+model_list:
+  - model_name: "gpt-3.5-turbo"
+    litellm_params:
+      model: "openai/gpt-3.5-turbo"
+      api_key: ${OPENAI_API_KEY}
+    model_info:
+      max_tokens: 4096
+      input_cost_per_token: 0.0015
+      output_cost_per_token: 0.002
+      supports_streaming: true
+      supports_function_calling: true
+      supports_vision: false
+    rpm: 1000
+    tpm: 10000
+
+  - model_name: "claude-3-5-sonnet"
+    litellm_params:
+      model: "anthropic/claude-3-5-sonnet-20241022"
+      api_key: ${ANTHROPIC_API_KEY}
+    model_info:
+      max_tokens: 8192
+      input_cost_per_token: 0.003
+      output_cost_per_token: 0.015
+      supports_streaming: true
+      supports_function_calling: true
+      supports_vision: true
+    rpm: 500
+    tpm: 50000
+
+  - model_name: "llama-3.1-8b"
+    litellm_params:
+      model: "groq/llama-3.1-8b-instant"
+      api_key: ${GROQ_API_KEY}
+    model_info:
+      max_tokens: 8192
+      input_cost_per_token: 0.0001
+      output_cost_per_token: 0.0001
+      supports_streaming: true
+      supports_function_calling: false
+      supports_vision: false
+    rpm: 2000
+    tpm: 100000
+
+# =============================================================================
+# LiteLLM Settings
+# =============================================================================
+litellm_settings:
+  request_timeout: 600
+  set_verbose: false
+  drop_params: true
+  num_retries: 2
+  # Privacy settings
+  turn_off_message_logging: false    # Redact message content from logs
+  redact_user_api_key_info: false    # Redact user/API key from logs
+  # Network settings
+  force_ipv4: false                  # Force IPv4 for provider connections
+
+# =============================================================================
+# General Settings
+# =============================================================================
+general_settings:
+  master_key: ${MASTER_KEY}
+  max_parallel_requests: 100
+  # Default models when not specified in request
+  completion_model: "gpt-3.5-turbo"
+  embedding_model: "text-embedding-3-small"
+  moderation_model: "text-moderation-stable"
+  image_generation_model: "dall-e-3"
+  # Request/response size limits
+  max_request_size_mb: 100
+  max_response_size_mb: 100
+  # Background health monitoring
+  background_health_checks: true
+  health_check_interval: 60          # seconds
+  # Spend tracking
+  disable_spend_logs: false
+  disable_spend_updates: false
+
+# =============================================================================
+# Router Settings
+# =============================================================================
+router_settings:
+  routing_strategy: "simple-shuffle"
+  retry_policy:
+    max_retries: 3
+    backoff_factor: 2.0
+    max_backoff: 60
+  timeout: 120
+  cooldown_time: 30
+  allowed_fails: 3
+  # Tag-based routing
+  enable_tag_filtering: false
+  # HTTP client settings
+  client_ttl: 300                    # Connection pool TTL (seconds)
+
+# =============================================================================
+# UltraLLM-Specific Settings
+# =============================================================================
+database:
+  db_type: "sqlite"
+  url: ${DATABASE_URL:-sqlite:./proxy.db}
+  pool:
+    max_connections: 10
+    min_connections: 1
+    connect_timeout: 30
+    idle_timeout: 300
+
+server:
+  host: "127.0.0.1"
+  port: 4000
+  enable_cors: true
+  timeout: 300
+  # SECURITY: Disable API docs in production
+  enable_swagger: ${ENABLE_SWAGGER:-false}
+  enable_redoc: ${ENABLE_REDOC:-false}
+
+auth:
+  jwt_secret: ${JWT_SECRET}
+  token_expiry: 3600
+  enable_api_keys: true
+  master_key: ${MASTER_KEY}
+
+metrics:
+  prometheus:
+    enabled: true
+    endpoint: "/metrics"
+    namespace: "ultrallm"
+
+caching:
+  cache_type: "memory"
+  default_ttl: 300
+  semantic_caching: false
+
+rate_limiting:
+  global_rpm: 10000
+  global_tpm: 100000
+  per_user:
+    rpm: 100
+    tpm: 1000
+  storage: "memory"
+
+# =============================================================================
+# Callbacks (Observability Integrations)
+# =============================================================================
+callbacks:
+  # Langfuse - LLM tracing and analytics
+  langfuse:
+    enabled: false
+    # public_key: ${LANGFUSE_PUBLIC_KEY}
+    # secret_key: ${LANGFUSE_SECRET_KEY}
+    # host: "https://cloud.langfuse.com"
+    # batch_size: 100
+    # flush_interval_ms: 5000
+
+  # LangSmith - LangChain's observability platform
+  langsmith:
+    enabled: false
+    # api_key: ${LANGSMITH_API_KEY}
+    # api_url: "https://api.smith.langchain.com"
+    # project_name: "ultrallm-prod"
+    # batch_size: 100
+    # flush_interval_ms: 5000
+
+  # Datadog APM
+  datadog:
+    enabled: false
+    # api_key: ${DD_API_KEY}
+    # site: "datadoghq.com"
+    # service_name: "ultrallm"
+    # env: "production"
+    # batch_size: 100
+
+  # Sentry error tracking
+  sentry:
+    enabled: false
+    # dsn: ${SENTRY_DSN}
+    # environment: "production"
+    # release: "1.0.0"
+    # sample_rate: 1.0
+
+# =============================================================================
+# Bucket Logging (Enterprise Audit Logs)
+# =============================================================================
+bucket_logging:
+  enabled: false
+  provider: s3  # s3 or gcs
+
+  # S3-specific configuration
+  s3:
+    bucket: ultrallm-audit-logs
+    region: us-east-1
+    prefix: request-logs
+    # access_key_id: ${AWS_ACCESS_KEY_ID}
+    # secret_access_key: ${AWS_SECRET_ACCESS_KEY}
+    # endpoint_url: null  # For MinIO/LocalStack
+
+  # GCS-specific configuration (alternative to S3)
+  # gcs:
+  #   bucket: ultrallm-audit-logs
+  #   project_id: ${GCP_PROJECT_ID}
+  #   prefix: request-logs
+  #   credentials_file: ${GOOGLE_APPLICATION_CREDENTIALS}
+
+  # Batching settings
+  batch_size: 1000
+  flush_interval_ms: 30000
+  compression: gzip  # gzip or none

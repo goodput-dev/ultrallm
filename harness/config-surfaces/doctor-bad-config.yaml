@@ -1,0 +1,72 @@
+# Comprehensive config exercising UltraLLM's major configuration surfaces.
+# All keys verified against examples/full_config.yaml + the config structs.
+# The master key is set via general_settings (LiteLLM-compatible path) on purpose.
+
+model_list:
+  - model_name: "primary"
+    litellm_params:
+      model: "openai/primary"
+      api_base: "http://mock-upstream:8080/v1"
+      api_key: "sk-mock"
+    model_info:
+      input_cost_per_token: 0.0015
+      output_cost_per_token: 0.002
+    rpm: 1000
+  - model_name: "cheap"
+    litellm_params:
+      model: "openai/cheap"
+      api_base: "http://mock-upstream:8080/v1"
+      api_key: "sk-mock"
+    model_info:
+      input_cost_per_token: 0.0001
+      output_cost_per_token: 0.0001
+  - model_name: "embed"
+    litellm_params:
+      model: "openai/embed"
+      api_base: "http://mock-upstream:8080/v1"
+      api_key: "sk-mock"
+
+router_settings:
+  routing_strategy: "simple-shuffle"
+  retry_policy:
+    max_retries: 2
+    backoff_factor: 2.0
+  timeout: 60
+  cooldown_time: 30
+  allowed_fails: 3
+
+# LiteLLM-compatible master key path (exercises the server/init.rs fix).
+general_settings:
+  master_key: "sk-cfgsurfaces-master-key-0123456789ab"
+
+database:
+  db_type: "sqlite"
+  url: "sqlite:./surfaces.db"
+
+server:
+  host: "0.0.0.0"
+  port: 4000
+  enable_cors: true
+  cors_allowed_origins: ["*"]   # intentional FAIL for ultrallm doctor
+
+auth:
+  enable_api_keys: true
+
+metrics:
+  prometheus:
+    enabled: true
+    endpoint: "/metrics"
+    namespace: "ultrallm"
+
+caching:
+  cache_type: "memory"
+  default_ttl: 300
+  semantic_caching: false
+
+rate_limiting:
+  global_rpm: 10000
+  global_tpm: 100000
+  per_user:
+    rpm: 100
+    tpm: 1000
+  storage: "memory"

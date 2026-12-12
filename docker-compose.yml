@@ -1,0 +1,142 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:16-alpine
+    container_name: ultrallm-postgres
+    environment:
+      POSTGRES_DB: ultrallm
+      POSTGRES_USER: ultrallm
+      POSTGRES_PASSWORD: ultrallm_dev_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./migrations/postgres:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ultrallm"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - ultrallm-network
+
+  # Redis Cache
+  redis:
+    image: redis:7-alpine
+    container_name: ultrallm-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - ultrallm-network
+
+  # UltraLLM Proxy Server
+  ultrallm:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ultrallm-server
+    ports:
+      - "4000:4000"
+    environment:
+      # Database configuration
+      DATABASE_URL: postgresql://ultrallm:ultrallm_dev_password@postgres:5432/ultrallm
+
+      # Redis configuration
+      REDIS_URL: redis://redis:6379
+
+      # JWT Secret
+      JWT_SECRET: ${JWT_SECRET:-dev-secret-change-in-production}
+
+      # Master API Key
+      MASTER_KEY: ${MASTER_KEY:-sk-master-key-for-admin}
+
+      # Provider API Keys (set these in .env file)
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
+      COHERE_API_KEY: ${COHERE_API_KEY:-}
+
+      # Server configuration
+      RUST_LOG: ${RUST_LOG:-info}
+      SERVER_HOST: 0.0.0.0
+      SERVER_PORT: 4000
+    volumes:
+      - ./examples/working_config.yaml:/app/config.yaml:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["server", "--config", "/app/config.yaml"]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    networks:
+      - ultrallm-network
+    restart: unless-stopped
+
+  # Prometheus for metrics
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: ultrallm-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deployment/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
+      - '--web.console.templates=/usr/share/prometheus/consoles'
+    networks:
+      - ultrallm-network
+    restart: unless-stopped
+
+  # Grafana for dashboards
+  grafana:
+    image: grafana/grafana:latest
+    container_name: ultrallm-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_INSTALL_PLUGINS: grafana-piechart-panel
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./deployment/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./deployment/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+    depends_on:
+      - prometheus
+    networks:
+      - ultrallm-network
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  prometheus_data:
+    driver: local
+  grafana_data:
+    driver: local
+
+networks:
+  ultrallm-network:
+    driver: bridge

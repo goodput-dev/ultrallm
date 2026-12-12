@@ -1,0 +1,104 @@
+site_name: UltraLLM
+site_description: High-performance LLM proxy server built in Rust
+site_url: https://ultrallm.dev
+repo_url: https://github.com/ultrallm/ultrallm
+repo_name: ultrallm/ultrallm
+
+theme:
+  name: material
+  palette:
+    - scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.tabs
+    - navigation.sections
+    - navigation.expand
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+  icon:
+    repo: fontawesome/brands/github
+
+plugins:
+  - search
+  - tags
+
+markdown_extensions:
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - admonition
+  - pymdownx.details
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/ultrallm/ultrallm
+
+nav:
+  - Home: index.md
+  - Getting Started:
+    - Introduction: getting-started/introduction.md
+    - Installation: getting-started/installation.md
+    - Quick Start: getting-started/quickstart.md
+    - Migrate from LiteLLM: guides/migration.md
+  - Trust & Security:
+    - Overview: security/index.md
+    - Audit Lineage: security/audit-lineage.md
+    - Supply-Chain Provenance: security/provenance.md
+    - FIPS-140-3: security/fips.md
+    - Air-Gapped Operation: security/air-gap.md
+    - Hardening: security/hardening.md
+    - Editions & Licensing: security/editions.md
+  - Configuration:
+    - Overview: configuration/overview.md
+    - Model Configuration: configuration/models.md
+    - Router Settings: configuration/routing.md
+    - Authentication: configuration/authentication.md
+  - Features:
+    - Cost Tracking: features/cost-tracking.md
+    - Caching: features/caching.md
+    - Semantic Routing: features/semantic-routing.md
+    - Guardrails: features/guardrails.md
+    - Virtual Keys: features/virtual-keys.md
+    - Feedback API: features/feedback.md
+    - Callbacks: features/callbacks.md
+    - Telemetry: features/telemetry.md
+  - Plugins:
+    - Overview: features/plugins.md
+    - Quick Start: plugins/quickstart.md
+  - Deployment:
+    - Docker: deployment/docker.md
+    - Kubernetes: deployment/kubernetes.md
+    - Production Guide: deployment/production.md
+  - API Reference:
+    - Chat Completions: api-reference/chat-completions.md
+    - Embeddings: api-reference/embeddings.md
+    - Models: api-reference/models.md
+    - Admin API: api-reference/admin.md
+  - Guides:
+    - Provider Setup: guides/providers.md
+    - LiteLLM Compatibility: litellm-compatibility.md

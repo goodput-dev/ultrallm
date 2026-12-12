@@ -1,0 +1,22 @@
+# Config-surfaces harness — boots UltraLLM (reusing the already-built image) with a
+# comprehensive config + a mock upstream, so surfaces_test.py can probe each surface.
+# Build the image first if needed: `docker build -t litellm-compat-ultrallm ../..`
+services:
+  mock-upstream:
+    image: python:3.12-slim
+    working_dir: /mock
+    volumes:
+      - ./mock_upstream.py:/mock/mock_upstream.py:ro
+    command: ["python", "/mock/mock_upstream.py"]
+    expose: ["8080"]
+
+  ultrallm:
+    image: litellm-compat-ultrallm:latest
+    depends_on: [mock-upstream]
+    volumes:
+      - ./ultrallm-config.yaml:/home/ultrallm/config.yaml:ro
+    command: ["server", "--config", "/home/ultrallm/config.yaml"]
+    environment:
+      JWT_SECRET: "dGhpcy1pcy1hLWhhcm5lc3Mtb25seS1zZWNyZXQhISE="  # test harness only; never reuse
+    ports:
+      - "4000:4000"

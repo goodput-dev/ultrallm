@@ -1,0 +1,36 @@
+[package]
+name = "ultrallm-node"
+version = "0.1.0"
+edition = "2021"
+description = "Node.js/TypeScript bindings for UltraLLM - High-performance LLM provider access"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# napi-rs for Node.js bindings
+napi = { version = "3", default-features = false, features = ["async", "tokio_rt", "napi9"] }
+napi-derive = "3"
+
+# Async runtime
+tokio = { workspace = true, features = ["full", "sync"] }
+
+# Serialization
+serde.workspace = true
+serde_json.workspace = true
+
+# Error handling
+anyhow.workspace = true
+thiserror.workspace = true
+
+# Utilities
+async-trait.workspace = true
+futures-util.workspace = true
+tracing.workspace = true
+
+# Reference main crate
+ultrallm = { path = ".." }
+
+[build-dependencies]
+napi-build = "2"

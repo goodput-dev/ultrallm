@@ -1,0 +1,118 @@
+# UltraLLM Production Configuration with Environment Variables
+# This example shows how to use environment variable substitution in config files
+
+database:
+  db_type: postgres
+  # Database URL with environment variable substitution
+  # Use ${VAR:-default} syntax for default values
+  url: ${DATABASE_URL:-postgresql://localhost:5432/ultrallm}
+  pool:
+    max_connections: 20
+    min_connections: 5
+    connect_timeout: 30
+    idle_timeout: 600
+
+server:
+  host: ${SERVER_HOST:-0.0.0.0}
+  port: ${SERVER_PORT:-4000}
+  enable_cors: ${ENABLE_CORS:-true}
+  timeout: 300
+  enable_swagger: ${ENABLE_SWAGGER:-false}
+  enable_redoc: ${ENABLE_REDOC:-false}
+
+auth:
+  # JWT secret should ALWAYS come from environment variable for security
+  jwt_secret: ${JWT_SECRET}
+  token_expiry: 3600
+  enable_api_keys: true
+  # Master key should NEVER be in config files - use environment variable
+  master_key: ${MASTER_KEY}
+
+model_list:
+  # OpenAI Models
+  - model_name: gpt-4
+    litellm_params:
+      model: openai/gpt-4
+      api_key: ${OPENAI_API_KEY}
+    rpm: 500
+    tpm: 150000
+
+  - model_name: gpt-3.5-turbo
+    litellm_params:
+      model: openai/gpt-3.5-turbo
+      api_key: ${OPENAI_API_KEY}
+    rpm: 3000
+    tpm: 250000
+
+  # Anthropic Models
+  - model_name: claude-3-5-sonnet
+    litellm_params:
+      model: anthropic/claude-3-5-sonnet-20241022
+      api_key: ${ANTHROPIC_API_KEY}
+    rpm: 1000
+    tpm: 200000
+
+  - model_name: claude-3-5-haiku
+    litellm_params:
+      model: anthropic/claude-3-5-haiku-20241022
+      api_key: ${ANTHROPIC_API_KEY}
+    rpm: 2000
+    tpm: 300000
+
+  # Groq Models (Fast Inference)
+  - model_name: llama-3.1-70b
+    litellm_params:
+      model: groq/llama-3.1-70b-versatile
+      api_key: ${GROQ_API_KEY}
+    rpm: 5000
+    tpm: 500000
+
+  # Mistral Models
+  - model_name: mistral-large
+    litellm_params:
+      model: mistral/mistral-large-latest
+      api_key: ${MISTRAL_API_KEY}
+    rpm: 1000
+    tpm: 200000
+
+router_settings:
+  routing_strategy: simple
+  retry_policy:
+    max_retries: 3
+    backoff_factor: 2.0
+    max_backoff: 60
+  timeout: 120
+
+metrics:
+  prometheus:
+    enabled: true
+    endpoint: /metrics
+    namespace: ultrallm
+  opentelemetry:
+    enabled: false
+
+caching:
+  # Redis caching - URL from environment variable
+  cache_type: ${CACHE_TYPE:-redis}
+  redis:
+    url: ${REDIS_URL:-redis://localhost:6379/0}
+    pool_size: 10
+  default_ttl: 300
+  semantic_caching: false
+
+rate_limiting:
+  global_rpm: 10000
+  global_tpm: 1000000
+  per_user:
+    rpm: 100
+    tpm: 10000
+  storage: redis
+
+# Optional: Webhook configurations
+# webhooks:
+#   - url: ${WEBHOOK_URL}
+#     events:
+#       - request_completed
+#       - request_failed
+#       - budget_exceeded
+#     secret: ${WEBHOOK_SECRET}

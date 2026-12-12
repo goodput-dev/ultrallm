@@ -1,0 +1,22 @@
+# Keep the Docker build context small and reproducible.
+# Without this, `target/` (gigabytes) + .git get sent to the daemon.
+target/
+**/target/
+.git/
+.github/
+# JS/SDK build outputs
+**/node_modules/
+ui/dist/
+ultrallm-node/*.node
+# Local data / artifacts
+*.db
+*.db-*
+proxy.db
+data/*.db
+*.log
+# Docs build output
+documentation/site/
+# Python SDK build artifacts
+ultrallm-python/target/
+**/__pycache__/
+*.pyc

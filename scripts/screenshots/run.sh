@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Regenerate every README capture in docs/assets/.
+# Needs: target/release/ultrallm (or ULTRALLM_BIN), a simllm release build next to this
+# repo (or SIMLLM_BIN), curl, jq, script(1), python3, node, `npm ci` in ui/, and the
+# playwright npm package on NODE_PATH. Ports 59081 (simllm), 59400 (ultrallm) and
+# 59410 (admin UI) by default; see lib.sh to override.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+[ -x "${ULTRALLM_BIN:-target/release/ultrallm}" ] || cargo build --release
+[ -d ui/dist ] || (cd ui && npx vite build)
+bash scripts/screenshots/hero.sh
+bash scripts/screenshots/doctor.sh
+bash scripts/screenshots/keys.sh
+bash scripts/screenshots/ui.sh

@@ -1,0 +1,86 @@
+{
+  "name": "@ultrallm/node",
+  "version": "0.1.0",
+  "description": "High-performance LLM provider access for 35+ providers",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "require": "./index.js",
+      "import": "./index.js"
+    },
+    "./stream": {
+      "types": "./stream.d.ts",
+      "require": "./stream.js",
+      "import": "./stream.js"
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dipankar/ultrallm"
+  },
+  "keywords": [
+    "llm",
+    "ai",
+    "openai",
+    "anthropic",
+    "claude",
+    "gpt",
+    "rust",
+    "machine-learning",
+    "chatgpt"
+  ],
+  "author": "UltraLLM Team",
+  "license": "MIT",
+  "napi": {
+    "name": "ultrallm",
+    "triples": {
+      "defaults": true,
+      "additional": [
+        "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-unknown-linux-musl",
+        "x86_64-unknown-linux-musl",
+        "armv7-unknown-linux-gnueabihf"
+      ]
+    }
+  },
+  "scripts": {
+    "artifacts": "napi artifacts",
+    "build": "napi build --platform --release",
+    "build:debug": "napi build --platform",
+    "prepublishOnly": "napi prepublish -t npm",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "universal": "napi universal",
+    "version": "napi version"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^2.18.0",
+    "@types/node": "^20.0.0",
+    "typescript": "^5.3.0",
+    "vitest": "^4.1.12"
+  },
+  "engines": {
+    "node": ">= 18"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "stream.js",
+    "stream.d.ts",
+    "*.node"
+  ],
+  "overrides": {
+    "vite": "^8.1.6",
+    "postcss": "^8.5.23",
+    "nanoid@<4": "3.3.18",
+    "source-map-js": "^1.2.2",
+    "@vitest/mocker": "^4.1.12"
+  }
+}

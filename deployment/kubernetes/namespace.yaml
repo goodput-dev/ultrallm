@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ultrallm
+  labels:
+    name: ultrallm
+    app.kubernetes.io/name: ultrallm
+    app.kubernetes.io/component: llm-proxy

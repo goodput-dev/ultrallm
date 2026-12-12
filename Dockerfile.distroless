@@ -1,0 +1,30 @@
+# Air-gapped / minimal distroless image (ROADMAP W4 / docs/AIRGAP.md).
+#
+# Differences from the default Dockerfile:
+#   - distroless runtime (no shell, no package manager, far smaller attack surface)
+#   - built WITHOUT the `local-embeddings` feature, which removes the hf-hub model
+#     download code path entirely (a startup-egress source in air-gapped deploys)
+#   - includes the enterprise edition (audit lineage) — air-gap is an enterprise story
+#   - no curl HEALTHCHECK: distroless has no shell, so use orchestrator probes against
+#     GET /health (e.g. Kubernetes liveness/readiness) instead
+#
+# Build:
+#   docker build -f Dockerfile.distroless -t ultrallm:airgapped .
+# For a FIPS build, add `,fips` to the feature list (builder also needs cmake/clang).
+
+FROM rust:1.95-bookworm AS builder
+WORKDIR /usr/src/ultrallm
+# xmlsec1 (libxmlsec1-dev) is required by samael for the sso-saml feature.
+RUN apt-get update && apt-get install -y libxmlsec1-dev pkg-config clang libclang-dev && rm -rf /var/lib/apt/lists/*
+COPY . .
+RUN cargo build --release --no-default-features \
+    --features "cache-redis,cache-qdrant,sso-oidc,sso-saml,plugins,enterprise"
+
+# Distroless C/C++ runtime (bundles ca-certificates; runs as nonroot uid 65532).
+FROM gcr.io/distroless/cc-debian12:nonroot
+COPY --from=builder /usr/src/ultrallm/target/release/ultrallm /usr/local/bin/ultrallm
+USER nonroot
+EXPOSE 4000
+# Run air-gapped by default; override the entrypoint args as needed.
+ENTRYPOINT ["/usr/local/bin/ultrallm"]
+CMD ["server", "--config", "/app/config.yaml", "--offline"]

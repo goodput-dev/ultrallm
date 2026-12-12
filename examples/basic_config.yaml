@@ -1,0 +1,63 @@
+# UltraLLM Basic Configuration Example
+# This configuration demonstrates available options with secure defaults
+#
+# SECURITY: All API keys, secrets, and credentials MUST be set via environment variables
+# Never commit actual secrets to version control
+#
+# Required environment variables:
+#   OPENAI_API_KEY      - Your OpenAI API key
+#   ANTHROPIC_API_KEY   - Your Anthropic API key
+#   AZURE_API_KEY       - Your Azure OpenAI API key (if using Azure)
+#   MASTER_KEY          - Admin master key for proxy management
+
+model_list:
+  # OpenAI models
+  - model_name: gpt-4o
+    litellm_params:
+      model: openai/gpt-4o
+      api_key: ${OPENAI_API_KEY}
+      rpm: 60
+    weight: 2
+
+  - model_name: gpt-4o-mini
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: ${OPENAI_API_KEY}
+      rpm: 120
+    weight: 1
+
+  # Azure OpenAI models
+  - model_name: azure-gpt-4
+    litellm_params:
+      model: azure/my-deployment/gpt-4
+      api_key: ${AZURE_API_KEY}
+      api_base: ${AZURE_API_BASE}
+      rpm: 30
+    weight: 1
+
+  # Anthropic models
+  - model_name: claude-3-sonnet
+    litellm_params:
+      model: anthropic/claude-3-sonnet-20240229
+      api_key: ${ANTHROPIC_API_KEY}
+      rpm: 50
+    weight: 1
+
+litellm_settings:
+  drop_params: true
+  success_callback: ["webhook"]
+
+general_settings:
+  master_key: ${MASTER_KEY}
+  alerting: ["slack", "email"]
+
+router_settings:
+  routing_strategy: "weighted"
+
+database:
+  url: ${DATABASE_URL:-sqlite:./ultrallm.db}
+  max_connections: 10
+  min_connections: 1
+  acquire_timeout: 30
+  idle_timeout: 600
+  max_lifetime: 3600

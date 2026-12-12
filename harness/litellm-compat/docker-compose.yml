@@ -1,0 +1,39 @@
+# Optional drop-in compatibility harness — NOT part of the cargo binary build.
+# Brings up a shared mock upstream + LiteLLM (Docker) + UltraLLM, so the runner can
+# send identical OpenAI-compatible requests to both and diff the responses.
+#
+# Usage:  ./run.sh        (from this directory)
+
+services:
+  mock-upstream:
+    image: python:3.12-slim
+    working_dir: /mock
+    volumes:
+      - ./mock_upstream.py:/mock/mock_upstream.py:ro
+    command: ["python", "/mock/mock_upstream.py"]
+    expose:
+      - "8080"
+
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    depends_on:
+      - mock-upstream
+    volumes:
+      - ./litellm-config.yaml:/app/config.yaml:ro
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    ports:
+      - "4001:4000"
+
+  ultrallm:
+    # Builds the UltraLLM image from the repo (heavy on first run). Swap for a
+    # published image (e.g. ghcr.io/<org>/ultrallm:<tag>) to skip the build.
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    depends_on:
+      - mock-upstream
+    volumes:
+      - ./ultrallm-config.yaml:/home/ultrallm/config.yaml:ro
+    command: ["server", "--config", "/home/ultrallm/config.yaml"]
+    ports:
+      - "4000:4000"

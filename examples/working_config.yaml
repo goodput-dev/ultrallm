@@ -1,0 +1,104 @@
+# UltraLLM Working Configuration Example
+# This is a minimal working configuration that passes validation
+#
+# SECURITY: All secrets MUST be provided via environment variables
+# Generate secrets with:
+#   JWT_SECRET: openssl rand -base64 32
+#   MASTER_KEY: echo "sk-$(openssl rand -base64 24)"
+#
+# Required environment variables:
+#   JWT_SECRET       - JWT signing secret (32+ random characters)
+#   MASTER_KEY       - Admin master key for proxy management
+#   OPENAI_API_KEY   - Your OpenAI API key
+#   ANTHROPIC_API_KEY - Your Anthropic API key
+
+# Database configuration
+database:
+  db_type: sqlite
+  url: ${DATABASE_URL:-sqlite:./ultrallm.db}
+  pool:
+    max_connections: 10
+    min_connections: 1
+    connect_timeout: 30
+    idle_timeout: 300
+
+# Server configuration
+server:
+  host: "127.0.0.1"
+  port: 4000
+  enable_cors: true
+  timeout: 300
+  # SECURITY: Disable in production
+  enable_swagger: ${ENABLE_SWAGGER:-false}
+  enable_redoc: ${ENABLE_REDOC:-false}
+
+# Authentication configuration
+auth:
+  jwt_secret: ${JWT_SECRET}
+  token_expiry: 3600
+  enable_api_keys: true
+  master_key: ${MASTER_KEY}
+
+# Model configuration
+model_list:
+  # OpenAI GPT-4
+  - model_name: "gpt-4"
+    litellm_params:
+      model: "openai/gpt-4"
+      api_key: ${OPENAI_API_KEY}
+    model_info:
+      max_tokens: 8192
+      input_cost_per_token: 0.00003
+      output_cost_per_token: 0.00006
+      supports_streaming: true
+      supports_function_calling: true
+      supports_vision: false
+    rpm: 100
+    tpm: 10000
+
+  # OpenAI GPT-3.5 Turbo
+  - model_name: "gpt-3.5-turbo"
+    litellm_params:
+      model: "openai/gpt-3.5-turbo"
+      api_key: ${OPENAI_API_KEY}
+    model_info:
+      max_tokens: 16385
+      input_cost_per_token: 0.0000005
+      output_cost_per_token: 0.0000015
+      supports_streaming: true
+      supports_function_calling: true
+      supports_vision: false
+    rpm: 1000
+    tpm: 100000
+
+  # Anthropic Claude 3.5 Sonnet
+  - model_name: "claude-3-5-sonnet"
+    litellm_params:
+      model: "anthropic/claude-3-5-sonnet-20241022"
+      api_key: ${ANTHROPIC_API_KEY}
+    model_info:
+      max_tokens: 8192
+      input_cost_per_token: 0.000003
+      output_cost_per_token: 0.000015
+      supports_streaming: true
+      supports_function_calling: true
+      supports_vision: true
+    rpm: 50
+    tpm: 40000
+
+# Router settings (optional)
+router_settings:
+  routing_strategy: "simple"
+
+# Metrics configuration (optional)
+metrics:
+  prometheus:
+    enabled: true
+    port: 9090
+    path: "/metrics"
+
+# Rate limiting configuration (optional)
+rate_limiting:
+  enabled: true
+  default_rpm: 60
+  default_tpm: 10000

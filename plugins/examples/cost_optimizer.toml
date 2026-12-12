@@ -1,0 +1,8 @@
+[metadata]
+name = "cost_optimizer"
+version = "1.0.0"
+description = "Applies volume and VIP discounts, extends budget limits for premium users"
+author = "UltraLLM"
+hooks = ["on_cost_calculate", "on_budget_check"]
+priority = 50
+enabled = true

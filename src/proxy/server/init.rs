@@ -1,0 +1,252 @@
+//! Server initialization — database, auth, metrics, cost services, plugins, callbacks, cache
+
+use anyhow::Result;
+use std::sync::Arc;
+
+use super::*;
+impl ProxyServer {
+    /// Create a new proxy server instance
+    pub async fn new(config: ProxyConfig) -> Result<Self> {
+        let config = Arc::new(config);
+
+        // Get resolved configs using accessor methods
+        let db_config = config.database();
+        let auth_config = config.auth();
+
+        // Initialize database with pool configuration
+        let database =
+            DatabaseAdapterFactory::create(&db_config.url, db_config.pool.as_ref()).await?;
+        database.initialize().await?;
+        let database: Arc<dyn DatabaseAdapter> = Arc::from(database);
+
+        // Initialize authentication service.
+        // Master key comes from the resolved config (which already incorporates
+        // general_settings.master_key for LiteLLM compatibility and the
+        // MASTER_KEY / LITELLM_MASTER_KEY env vars, with weak-secret validation),
+        // falling back to the legacy ULTRALLM_MASTER_KEY env var.
+        let master_key = auth_config
+            .master_key
+            .clone()
+            .or_else(|| std::env::var("ULTRALLM_MASTER_KEY").ok());
+        let api_key_secret = std::env::var("ULTRALLM_API_KEY_SECRET").ok();
+
+        let auth_service = Arc::new(AuthService::new(
+            auth_config.jwt_secret.clone(),
+            api_key_secret,
+            auth_config.token_expiry.unwrap_or(3600),
+            master_key,
+            database.clone(),
+        )?);
+
+        // Initialize metrics service
+        let metrics_service =
+            Arc::new(MetricsService::new(config.metrics.clone(), database.clone()).await?);
+
+        // Initialize cost service
+        let cost_service = Arc::new(CostService::new(database.clone(), config.clone()).await?);
+
+        // Initialize rate limiter
+        let rate_limiter = RateLimiter::new();
+
+        // Initialize webhook manager
+        let webhook_manager = Arc::new(WebhookManager::new());
+
+        // Initialize router with routing settings
+        let router_settings = config
+            .router_settings
+            .clone()
+            .unwrap_or_else(|| RouterSettings {
+                routing_strategy: Some("simple-shuffle".to_string()),
+                ..Default::default()
+            });
+
+        let router = Arc::new(ModelRouter::new(
+            config.model_list.clone(),
+            router_settings,
+            Some(cost_service.clone()),
+        ));
+
+        // Initialize plugin manager
+        let plugin_manager = Arc::new(plugins::PluginManager::new());
+
+        // Load plugins if enabled (using accessor method)
+        if let Some(plugins_config) = config.plugins() {
+            if plugins_config.enabled {
+                tracing::info!("Plugin system enabled");
+
+                // Load from directory if specified
+                if let Some(dir) = &plugins_config.directory {
+                    let plugin_dir = std::path::Path::new(dir);
+                    if let Err(e) = plugin_manager.load_plugins_from_dir(plugin_dir).await {
+                        tracing::warn!("Failed to load plugins from directory: {}", e);
+                    }
+                }
+
+                // Load explicit plugins if specified
+                if let Some(plugins) = &plugins_config.plugins {
+                    for plugin_config in plugins {
+                        if let Err(e) = plugin_manager.load_plugin(plugin_config.clone()).await {
+                            tracing::error!(
+                                "Failed to load plugin {:?}: {}",
+                                plugin_config.path,
+                                e
+                            );
+                        }
+                    }
+                }
+
+                let loaded_plugins = plugin_manager.list_plugins().await;
+                tracing::info!("Loaded {} plugin(s)", loaded_plugins.len());
+                for plugin in loaded_plugins {
+                    tracing::info!(
+                        "  - {} v{} ({})",
+                        plugin.name,
+                        plugin.version,
+                        if plugin.enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        }
+                    );
+                }
+            }
+        }
+
+        // Initialize feedback service
+        let feedback_repository = database.feedback_repository();
+        let feedback_service = Arc::new(FeedbackService::new(feedback_repository));
+
+        // Initialize guardrail manager with defaults
+        let guardrail_manager = Arc::new(GuardrailManager::with_defaults());
+
+        // Initialize callback manager from config
+        let callback_manager = if let Some(callbacks) = &config.callbacks {
+            let mut manager = CallbackManager::new();
+
+            // Add Langfuse callback if configured
+            if let Some(langfuse) = &callbacks.langfuse {
+                if langfuse.enabled {
+                    if let (Some(public_key), Some(secret_key)) =
+                        (&langfuse.public_key, &langfuse.secret_key)
+                    {
+                        let callback = LangfuseCallback::new(
+                            public_key.clone(),
+                            secret_key.clone(),
+                            langfuse.host.clone(),
+                            langfuse.batch_size.unwrap_or(100),
+                            langfuse.flush_interval_ms.unwrap_or(5000),
+                        );
+                        manager.add_provider(Arc::new(callback));
+                        tracing::info!("Langfuse callback initialized");
+                    } else {
+                        tracing::warn!("Langfuse enabled but missing public_key or secret_key");
+                    }
+                }
+            }
+
+            // Add Datadog callback if configured
+            if let Some(datadog) = &callbacks.datadog {
+                if datadog.enabled {
+                    if let Some(api_key) = &datadog.api_key {
+                        let callback = DatadogCallback::new(
+                            api_key.clone(),
+                            datadog.site.clone(),
+                            datadog.service_name.clone(),
+                            datadog.env.clone(),
+                            datadog.batch_size,
+                        );
+                        manager.add_provider(Arc::new(callback));
+                        tracing::info!("Datadog callback initialized");
+                    } else {
+                        tracing::warn!("Datadog enabled but missing api_key");
+                    }
+                }
+            }
+
+            // Add Sentry callback if configured
+            if let Some(sentry) = &callbacks.sentry {
+                if sentry.enabled {
+                    if let Some(dsn) = &sentry.dsn {
+                        match SentryCallback::new(
+                            dsn.clone(),
+                            sentry.environment.clone(),
+                            sentry.release.clone(),
+                            sentry.sample_rate,
+                        ) {
+                            Ok(callback) => {
+                                manager.add_provider(Arc::new(callback));
+                                tracing::info!("Sentry callback initialized");
+                            }
+                            Err(e) => {
+                                tracing::warn!("Failed to initialize Sentry: {}", e);
+                            }
+                        }
+                    } else {
+                        tracing::warn!("Sentry enabled but missing dsn");
+                    }
+                }
+            }
+
+            if manager.has_providers() {
+                Some(Arc::new(manager))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Initialize cache manager (shared across all requests)
+        let cache_manager = if let Some(caching) = &config.caching {
+            let cache_config = CacheConfig {
+                backend: match caching.cache_type.as_str() {
+                    "redis" => CacheBackend::Redis,
+                    "memory" => CacheBackend::Memory,
+                    "disk" => CacheBackend::Disk,
+                    "s3" => CacheBackend::S3,
+                    "qdrant" => CacheBackend::Qdrant,
+                    _ => CacheBackend::Disabled,
+                },
+                default_ttl: caching.default_ttl.unwrap_or(300),
+                max_size: Some(1000),
+                redis_url: caching.redis.as_ref().map(|r| r.url.clone()),
+                disk_config: None,   // Can be configured via YAML in future
+                s3_config: None,     // Can be configured via YAML in future
+                qdrant_config: None, // Qdrant requires embedding provider, use QdrantSemanticCache directly
+            };
+
+            if !matches!(cache_config.backend, CacheBackend::Disabled) {
+                match CacheManager::new(cache_config).await {
+                    Ok(manager) => {
+                        tracing::info!("Cache manager initialized");
+                        Some(Arc::new(manager))
+                    }
+                    Err(err) => {
+                        tracing::warn!("Failed to initialize cache manager: {}", err);
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(Self {
+            config,
+            database,
+            auth_service,
+            metrics_service,
+            cost_service,
+            rate_limiter,
+            webhook_manager,
+            router,
+            plugin_manager,
+            feedback_service,
+            guardrail_manager,
+            callback_manager,
+            cache_manager,
+        })
+    }
+}

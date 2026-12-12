@@ -1,0 +1,34 @@
+[package]
+name = "ultrallm-python"
+version = "0.1.0"
+edition = "2021"
+description = "Python bindings for UltraLLM - High-performance LLM provider access"
+license = "MIT"
+
+[lib]
+name = "_ultrallm"
+crate-type = ["cdylib"]
+
+[dependencies]
+# PyO3 for Python bindings
+pyo3 = { version = "0.29", features = ["extension-module"] }
+pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"] }
+
+# Async runtime
+tokio = { workspace = true, features = ["full", "sync"] }
+
+# Serialization
+serde.workspace = true
+serde_json.workspace = true
+
+# Error handling
+anyhow.workspace = true
+thiserror.workspace = true
+
+# Utilities
+async-trait.workspace = true
+futures-util.workspace = true
+tracing.workspace = true
+
+# Reference main crate
+ultrallm = { path = ".." }

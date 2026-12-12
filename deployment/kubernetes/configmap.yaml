@@ -1,0 +1,105 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ultrallm-config
+  namespace: ultrallm
+  labels:
+    app: ultrallm
+data:
+  config.yaml: |
+    # Database configuration
+    database:
+      db_type: postgres
+      url: "postgresql://ultrallm:${POSTGRES_PASSWORD}@postgres:5432/ultrallm"
+      pool:
+        max_connections: 50
+        min_connections: 5
+        connect_timeout: 30
+        idle_timeout: 600
+
+    # Server configuration
+    server:
+      host: "0.0.0.0"
+      port: 4000
+      enable_cors: true
+      timeout: 300
+      enable_swagger: false
+      enable_redoc: true
+
+    # Authentication configuration
+    auth:
+      jwt_secret: "${JWT_SECRET}"
+      token_expiry: 3600
+      enable_api_keys: true
+      master_key: "${MASTER_KEY}"
+
+    # Model configuration
+    model_list:
+      # OpenAI GPT-4
+      - model_name: "gpt-4"
+        litellm_params:
+          model: "openai/gpt-4"
+          api_key: "${OPENAI_API_KEY}"
+        model_info:
+          max_tokens: 8192
+          input_cost_per_token: 0.00003
+          output_cost_per_token: 0.00006
+          supports_streaming: true
+          supports_function_calling: true
+        rpm: 100
+        tpm: 10000
+
+      # OpenAI GPT-3.5 Turbo
+      - model_name: "gpt-3.5-turbo"
+        litellm_params:
+          model: "openai/gpt-3.5-turbo"
+          api_key: "${OPENAI_API_KEY}"
+        model_info:
+          max_tokens: 16385
+          input_cost_per_token: 0.0000005
+          output_cost_per_token: 0.0000015
+          supports_streaming: true
+        rpm: 1000
+        tpm: 100000
+
+      # Anthropic Claude 3.5 Sonnet
+      - model_name: "claude-3-5-sonnet"
+        litellm_params:
+          model: "anthropic/claude-3-5-sonnet-20241022"
+          api_key: "${ANTHROPIC_API_KEY}"
+        model_info:
+          max_tokens: 8192
+          input_cost_per_token: 0.000003
+          output_cost_per_token: 0.000015
+          supports_streaming: true
+          supports_vision: true
+        rpm: 50
+        tpm: 40000
+
+      # Groq Llama 3.1 70B
+      - model_name: "llama-3.1-70b"
+        litellm_params:
+          model: "groq/llama-3.1-70b-versatile"
+          api_key: "${GROQ_API_KEY}"
+        model_info:
+          max_tokens: 8000
+          supports_streaming: true
+        rpm: 30
+        tpm: 6000
+
+    # Router settings
+    router_settings:
+      routing_strategy: "simple"
+
+    # Metrics configuration
+    metrics:
+      prometheus:
+        enabled: true
+        port: 9090
+        path: "/metrics"
+
+    # Rate limiting configuration
+    rate_limiting:
+      enabled: true
+      default_rpm: 60
+      default_tpm: 10000

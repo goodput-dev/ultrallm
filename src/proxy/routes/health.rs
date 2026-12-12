@@ -1,0 +1,285 @@
+//! Health check endpoints
+
+use axum::{extract::State, response::Json};
+use serde::Serialize;
+use std::collections::HashMap;
+use utoipa::ToSchema;
+
+use crate::proxy::router::health::CircuitState;
+use crate::proxy::server::AppState;
+
+/// Health check response
+#[derive(Serialize, ToSchema)]
+pub struct HealthResponse {
+    pub status: String,
+    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub version: String,
+    pub uptime: String,
+}
+
+/// Readiness check response
+#[derive(Serialize, ToSchema)]
+pub struct ReadinessResponse {
+    pub ready: bool,
+    pub checks: HashMap<String, bool>,
+    pub timestamp: chrono::DateTime<chrono::Utc>,
+}
+
+/// Health check endpoint
+#[utoipa::path(
+    get,
+    path = "/health",
+    responses(
+        (status = 200, description = "Health check successful", body = HealthResponse)
+    ),
+    tag = "health"
+)]
+pub async fn health_check(State(_state): State<AppState>) -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "healthy".to_string(),
+        timestamp: chrono::Utc::now(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        uptime: "unknown".to_string(), // Would implement proper uptime tracking
+    })
+}
+
+/// Readiness check endpoint
+#[utoipa::path(
+    get,
+    path = "/ready",
+    responses(
+        (status = 200, description = "Readiness check", body = ReadinessResponse)
+    ),
+    tag = "health"
+)]
+pub async fn readiness_check(State(state): State<AppState>) -> Json<ReadinessResponse> {
+    let mut checks = HashMap::new();
+
+    // Check database connection
+    let db_healthy = (state.database.users().count().await).is_ok();
+    checks.insert("database".to_string(), db_healthy);
+
+    // Check if any models are configured
+    let models_configured = !state.config.model_list.is_empty();
+    checks.insert("models_configured".to_string(), models_configured);
+
+    let ready = checks.values().all(|&v| v);
+
+    Json(ReadinessResponse {
+        ready,
+        checks,
+        timestamp: chrono::Utc::now(),
+    })
+}
+
+/// Liveliness check response (LiteLLM compatible)
+#[derive(Serialize, ToSchema)]
+pub struct LivelinessResponse {
+    pub status: String,
+}
+
+/// Liveliness check endpoint (LiteLLM compatible: /health/liveliness)
+///
+/// Returns a simple "I'm alive" response. Used by orchestrators to
+/// determine if the process is responsive.
+#[utoipa::path(
+    get,
+    path = "/health/liveliness",
+    responses(
+        (status = 200, description = "Process is alive", body = LivelinessResponse)
+    ),
+    tag = "health"
+)]
+pub async fn liveliness_check() -> Json<LivelinessResponse> {
+    Json(LivelinessResponse {
+        status: "alive".to_string(),
+    })
+}
+
+/// Services check response (LiteLLM compatible)
+#[derive(Serialize, ToSchema)]
+pub struct ServicesResponse {
+    pub database: ServiceStatus,
+    pub cache: ServiceStatus,
+    pub providers: HashMap<String, ServiceStatus>,
+}
+
+/// Individual service status
+#[derive(Serialize, ToSchema)]
+pub struct ServiceStatus {
+    pub healthy: bool,
+    pub latency_ms: Option<f64>,
+    pub error: Option<String>,
+}
+
+/// Services health check endpoint (LiteLLM compatible: /health/services)
+///
+/// Returns detailed health status of all connected services.
+#[utoipa::path(
+    get,
+    path = "/health/services",
+    responses(
+        (status = 200, description = "Service health status", body = ServicesResponse)
+    ),
+    tag = "health"
+)]
+pub async fn services_check(State(state): State<AppState>) -> Json<ServicesResponse> {
+    let mut providers = HashMap::new();
+
+    // Check database
+    let db_start = std::time::Instant::now();
+    let db_result = state.database.users().count().await;
+    let db_latency = db_start.elapsed().as_secs_f64() * 1000.0;
+
+    let database = match db_result {
+        Ok(_) => ServiceStatus {
+            healthy: true,
+            latency_ms: Some(db_latency),
+            error: None,
+        },
+        Err(e) => ServiceStatus {
+            healthy: false,
+            latency_ms: Some(db_latency),
+            error: Some(e.to_string()),
+        },
+    };
+
+    // Check cache if configured
+    let cache = if state.cache_manager.is_some() {
+        ServiceStatus {
+            healthy: true,
+            latency_ms: None,
+            error: None,
+        }
+    } else {
+        ServiceStatus {
+            healthy: true, // Not configured is not unhealthy
+            latency_ms: None,
+            error: Some("Cache not configured".to_string()),
+        }
+    };
+
+    // List configured providers
+    for model in &state.config.model_list {
+        let provider = model
+            .litellm_params
+            .model
+            .split('/')
+            .next()
+            .unwrap_or("unknown");
+        providers
+            .entry(provider.to_string())
+            .or_insert(ServiceStatus {
+                healthy: true,
+                latency_ms: None,
+                error: None,
+            });
+    }
+
+    Json(ServicesResponse {
+        database,
+        cache,
+        providers,
+    })
+}
+
+/// Deployment health status (from background health checks)
+#[derive(Serialize, ToSchema)]
+pub struct DeploymentHealth {
+    /// Deployment identifier (model name)
+    pub deployment_id: String,
+    /// Whether the deployment is currently healthy
+    pub is_healthy: bool,
+    /// Total requests tracked
+    pub total_requests: u64,
+    /// Successful requests
+    pub successful_requests: u64,
+    /// Failed requests
+    pub failed_requests: u64,
+    /// Success rate (0.0 to 1.0)
+    pub success_rate: f64,
+    /// Average latency in milliseconds
+    pub avg_latency_ms: f64,
+    /// Circuit breaker state
+    pub circuit_state: String,
+    /// Last error message if any
+    pub last_error: Option<String>,
+}
+
+/// Deployments health response
+#[derive(Serialize, ToSchema)]
+pub struct DeploymentsHealthResponse {
+    /// Whether background health checks are enabled
+    pub background_checks_enabled: bool,
+    /// Health check interval in seconds
+    pub health_check_interval: Option<u64>,
+    /// Number of deployments being monitored
+    pub deployment_count: usize,
+    /// Health status for each deployment
+    pub deployments: Vec<DeploymentHealth>,
+    /// Timestamp of the response
+    pub timestamp: chrono::DateTime<chrono::Utc>,
+}
+
+/// Model deployments health check endpoint
+///
+/// Returns health status of all model deployments from background health monitoring.
+/// This endpoint provides circuit breaker state and latency metrics for each deployment.
+#[utoipa::path(
+    get,
+    path = "/health/deployments",
+    responses(
+        (status = 200, description = "Deployment health status", body = DeploymentsHealthResponse)
+    ),
+    tag = "health"
+)]
+pub async fn deployments_health(State(state): State<AppState>) -> Json<DeploymentsHealthResponse> {
+    // Check if background health checks are enabled
+    let background_checks_enabled = state
+        .config
+        .general_settings
+        .as_ref()
+        .and_then(|s| s.background_health_checks)
+        .unwrap_or(false);
+
+    let health_check_interval = state
+        .config
+        .general_settings
+        .as_ref()
+        .and_then(|s| s.health_check_interval);
+
+    // Get health status from the router's health checker
+    let health_checker = state.router.health_checker();
+    let all_stats = health_checker.get_all_stats().await;
+
+    let deployments: Vec<DeploymentHealth> = all_stats
+        .into_iter()
+        .map(|(id, health)| {
+            let circuit_state = match health.circuit_state {
+                CircuitState::Closed => "closed".to_string(),
+                CircuitState::Open(_) => "open".to_string(),
+                CircuitState::HalfOpen => "half_open".to_string(),
+            };
+
+            DeploymentHealth {
+                deployment_id: id,
+                is_healthy: health.is_healthy,
+                total_requests: health.total_requests,
+                successful_requests: health.successful_requests,
+                failed_requests: health.failed_requests,
+                success_rate: health.success_rate,
+                avg_latency_ms: health.avg_latency_ms,
+                circuit_state,
+                last_error: health.last_error,
+            }
+        })
+        .collect();
+
+    Json(DeploymentsHealthResponse {
+        background_checks_enabled,
+        health_check_interval,
+        deployment_count: deployments.len(),
+        deployments,
+        timestamp: chrono::Utc::now(),
+    })
+}

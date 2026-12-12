@@ -1,0 +1,8 @@
+[metadata]
+name = "model_router"
+version = "1.0.0"
+description = "Custom routing logic for VIP users and time-based model selection"
+author = "UltraLLM"
+hooks = ["on_route", "on_response"]
+priority = 100  # Higher priority = runs before other routing
+enabled = true
