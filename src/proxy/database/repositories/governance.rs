@@ -2,6 +2,9 @@
 //! (LiteLLM's `max_budget`, `budget_duration`, `tpm_limit`, `rpm_limit`,
 //! `max_parallel_requests`, `models`, `model_rpm_limit`, `model_tpm_limit`).
 //!
+//! SQL is built only from fixed fragments (table and column names chosen by `EntityKind`);
+//! every value is bound, hence the `AssertSqlSafe` wrappers.
+//!
 //! One implementation serves both backends: queries are written with `?` placeholders
 //! and `?id` for UUID columns, and rewritten to `$n` / `$n::uuid` for PostgreSQL.
 
@@ -189,7 +192,7 @@ impl SqlGovernanceRepository {
         let sql = self.sql(template);
         Ok(match &self.backend {
             Backend::Sqlite(pool) => {
-                let mut q = sqlx::query(&sql);
+                let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
                 for a in args {
                     q = match a {
                         Arg::Text(v) => q.bind(v),
@@ -202,7 +205,7 @@ impl SqlGovernanceRepository {
                 q.execute(pool).await?.rows_affected()
             }
             Backend::Postgres(pool) => {
-                let mut q = sqlx::query(&sql);
+                let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
                 for a in args {
                     q = match a {
                         Arg::Text(v) => q.bind(v),
@@ -331,7 +334,7 @@ impl GovernanceRepository for SqlGovernanceRepository {
         let sql = self.sql(&select_sql(kind));
         Ok(match &self.backend {
             Backend::Sqlite(pool) => {
-                match sqlx::query(&sql)
+                match sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(id.to_string())
                     .fetch_optional(pool)
                     .await?
@@ -341,7 +344,7 @@ impl GovernanceRepository for SqlGovernanceRepository {
                 }
             }
             Backend::Postgres(pool) => {
-                match sqlx::query(&sql)
+                match sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(id.to_string())
                     .fetch_optional(pool)
                     .await?
@@ -510,8 +513,18 @@ impl GovernanceRepository for SqlGovernanceRepository {
             table = kind.table(),
         ));
         let rows: Vec<(String, Option<String>, f64)> = match &self.backend {
-            Backend::Sqlite(pool) => sqlx::query_as(&sql).bind(limit).fetch_all(pool).await?,
-            Backend::Postgres(pool) => sqlx::query_as(&sql).bind(limit).fetch_all(pool).await?,
+            Backend::Sqlite(pool) => {
+                sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+                    .bind(limit)
+                    .fetch_all(pool)
+                    .await?
+            }
+            Backend::Postgres(pool) => {
+                sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+                    .bind(limit)
+                    .fetch_all(pool)
+                    .await?
+            }
         };
         Ok(rows
             .into_iter()
@@ -528,8 +541,16 @@ impl GovernanceRepository for SqlGovernanceRepository {
             Backend::Postgres(_) => sql.to_string(),
         };
         let (total,): (f64,) = match &self.backend {
-            Backend::Sqlite(pool) => sqlx::query_as(&sql).fetch_one(pool).await?,
-            Backend::Postgres(pool) => sqlx::query_as(&sql).fetch_one(pool).await?,
+            Backend::Sqlite(pool) => {
+                sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+                    .fetch_one(pool)
+                    .await?
+            }
+            Backend::Postgres(pool) => {
+                sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+                    .fetch_one(pool)
+                    .await?
+            }
         };
         Ok(total)
     }
