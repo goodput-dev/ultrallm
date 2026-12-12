@@ -17,6 +17,7 @@ use super::repositories::budget::{
     PostgresBudgetRepository, PostgresSpendRecordRepository, SqliteBudgetRepository,
     SqliteSpendRecordRepository,
 };
+use super::repositories::governance::{GovernanceRepository, SqlGovernanceRepository};
 use super::repositories::organization::{
     PostgresOrganizationRepository, SqliteOrganizationRepository,
 };
@@ -122,6 +123,10 @@ impl DatabaseAdapter for SqliteConnection {
         Box::new(SqliteTeamRepository::new(self.pool.clone()))
     }
 
+    fn governance(&self) -> Box<dyn GovernanceRepository> {
+        Box::new(SqlGovernanceRepository::sqlite(self.pool.clone()))
+    }
+
     fn batch_files(&self) -> Box<dyn BatchFileRepository> {
         Box::new(SqliteBatchFileRepository::new(self.pool.clone()))
     }
@@ -219,6 +224,10 @@ impl DatabaseAdapter for PostgresConnection {
 
     fn teams(&self) -> Box<dyn TeamRepository> {
         Box::new(PostgresTeamRepository::new(self.pool.clone()))
+    }
+
+    fn governance(&self) -> Box<dyn GovernanceRepository> {
+        Box::new(SqlGovernanceRepository::postgres(self.pool.clone()))
     }
 
     fn batch_files(&self) -> Box<dyn BatchFileRepository> {

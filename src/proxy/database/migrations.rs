@@ -18,6 +18,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "002_audit_lineage",
         include_str!("../../../migrations/sqlite/002_audit_lineage.sql"),
     ),
+    (
+        "003_governance",
+        include_str!("../../../migrations/sqlite/003_governance.sql"),
+    ),
 ];
 
 /// PostgreSQL migration files embedded at compile time.
@@ -31,6 +35,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "002_audit_lineage",
         include_str!("../../../migrations/postgres/002_audit_lineage.sql"),
+    ),
+    (
+        "003_governance",
+        include_str!("../../../migrations/postgres/003_governance.sql"),
     ),
 ];
 

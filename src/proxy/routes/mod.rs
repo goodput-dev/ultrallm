@@ -11,6 +11,7 @@ pub mod feedback;
 pub mod files;
 pub mod health;
 pub mod images;
+pub mod litellm_management;
 pub mod llm;
 pub mod llm_integrated;
 pub mod llm_pipeline;

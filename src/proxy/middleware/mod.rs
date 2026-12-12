@@ -152,30 +152,16 @@ pub async fn rate_limit_middleware(
     // Extract auth result from request extensions (set by auth_middleware)
     let auth_result = request.extensions().get::<super::auth::AuthResult>();
 
-    // Determine rate limits from auth result
+    // Keys, users and the master key are limited only by the limits set on them
+    // (`governance_middleware`), as in LiteLLM; there is no default per-key limit.
+    // Unauthenticated requests are limited per client IP.
     let (rate_limit_rpm, identifier) = match auth_result {
-        Some(super::auth::AuthResult::ApiKey(api_key, _user)) => {
-            // Use API key's rate limit if set, otherwise use global default
-            let rpm = api_key.rate_limit_rpm.unwrap_or(60);
-            let id = format!("api_key:{}", api_key.id);
-            (rpm as u32, id)
-        }
-        Some(super::auth::AuthResult::User(user)) => {
-            // Use global default for authenticated users
-            let rpm = 60; // Default 60 requests per minute
-            let id = format!("user:{}", user.id);
-            (rpm, id)
-        }
-        Some(super::auth::AuthResult::MasterKey) => {
-            // Master key is used for trusted internal/admin traffic.
-            (1000, "master_key".to_string())
-        }
+        Some(super::auth::AuthResult::ApiKey(..))
+        | Some(super::auth::AuthResult::User(_))
+        | Some(super::auth::AuthResult::MasterKey) => return next.run(request).await,
         _ => {
-            // For unauthenticated requests, use IP-based rate limiting
             let client_ip = extract_client_ip(&request);
-            let rpm = 10; // Stricter limit for unauthenticated requests
-            let id = format!("ip:{}", client_ip);
-            (rpm, id)
+            (10, format!("ip:{}", client_ip))
         }
     };
 

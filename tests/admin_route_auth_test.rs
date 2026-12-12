@@ -163,6 +163,17 @@ fn management_routes(admin_user_id: &str) -> Vec<(Method, &'static str, Option<V
             })),
         ),
         (Method::GET, "/key/info", None),
+        (Method::GET, "/key/list", None),
+        (Method::POST, "/team/new", Some(json!({"team_alias": "t"}))),
+        (Method::GET, "/team/list", None),
+        (
+            Method::POST,
+            "/organization/new",
+            Some(json!({"organization_alias": "o"})),
+        ),
+        (Method::GET, "/user/list", None),
+        (Method::GET, "/spend/keys", None),
+        (Method::GET, "/global/spend", None),
         (
             Method::POST,
             "/key/update",
@@ -230,7 +241,7 @@ async fn admin_credentials_can_use_compat_routes() {
     let srv = TestServer::start().await;
 
     let (status, body) = srv
-        .send(Method::GET, "/key/info", Some(&srv.master_key), None)
+        .send(Method::GET, "/key/list", Some(&srv.master_key), None)
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
@@ -241,12 +252,13 @@ async fn admin_credentials_can_use_compat_routes() {
             Some(&srv.master_key),
             Some(json!({
                 "user_id": srv.admin_user_id,
-                "key_name": "ops",
+                "key_alias": "ops",
                 "permissions": ["chat_completions"]
             })),
         )
         .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["key"].as_str().unwrap().starts_with("sk-"), "{body}");
 
     let (status, body) = srv
         .send(
@@ -254,13 +266,13 @@ async fn admin_credentials_can_use_compat_routes() {
             "/user/new",
             Some(&srv.master_key),
             Some(json!({
-                "email": "made-by-admin@example.com",
-                "username": "made-by-admin",
+                "user_email": "made-by-admin@example.com",
+                "user_role": "internal_user",
                 "password": random_password()
             })),
         )
         .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
 
     let (status, _) = srv
         .send(Method::GET, "/v1/feedback", Some(&srv.master_key), None)

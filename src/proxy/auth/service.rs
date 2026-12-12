@@ -357,6 +357,12 @@ impl AuthService {
         hex::encode(mac.finalize().into_bytes())
     }
 
+    /// Find a stored API key from its secret value (`sk-...`).
+    pub async fn find_api_key_by_value(&self, api_key: &str) -> anyhow::Result<Option<ApiKey>> {
+        let hash = self.hash_api_key(api_key);
+        self.database.api_keys().find_by_hash(&hash).await
+    }
+
     /// Get JWT service
     pub fn jwt_service(&self) -> &JwtService {
         &self.jwt_service
