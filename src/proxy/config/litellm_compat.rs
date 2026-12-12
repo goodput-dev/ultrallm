@@ -351,6 +351,7 @@ fn normalize(tree: &mut Value) -> Result<()> {
             "default_fallbacks",
             "context_window_fallbacks",
             "content_policy_fallbacks",
+            "model_group_alias",
         ] {
             if let Some(v) = ls.remove(key) {
                 from_litellm.insert(key.to_string(), v);
@@ -429,6 +430,21 @@ fn normalize(tree: &mut Value) -> Result<()> {
         if !rs.contains_key(key) {
             if let Some(v) = from_litellm.get(key) {
                 rs.insert(key.into(), v.clone());
+            }
+        }
+    }
+
+    // model_group_alias from litellm_settings, merged under router_settings' own entries.
+    if let Some(Value::Object(from_ls)) = from_litellm.get("model_group_alias") {
+        let entry = rs
+            .entry("model_group_alias")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if entry.is_null() {
+            *entry = Value::Object(Map::new());
+        }
+        if let Value::Object(target) = entry {
+            for (alias, to) in from_ls {
+                target.entry(alias.clone()).or_insert_with(|| to.clone());
             }
         }
     }
