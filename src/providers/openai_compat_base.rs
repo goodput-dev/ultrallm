@@ -532,6 +532,41 @@ impl OpenAICompatibleConfig for TogetherConfig {
     }
 }
 
+/// Google AI Studio (Gemini API) through its documented OpenAI-compatible
+/// endpoint (<https://ai.google.dev/gemini-api/docs/openai>): chat,
+/// streaming, tools and embeddings with `Authorization: Bearer <GEMINI_API_KEY>`.
+pub struct GeminiConfig;
+impl OpenAICompatibleConfig for GeminiConfig {
+    fn provider_name(&self) -> &str {
+        "google_ai_studio"
+    }
+    fn base_url(&self) -> &str {
+        "https://generativelanguage.googleapis.com/v1beta/openai"
+    }
+    fn prefixes(&self) -> &[&str] {
+        &["gemini/", "google_ai_studio/"]
+    }
+    fn supports_embeddings(&self) -> bool {
+        true
+    }
+    fn get_max_tokens(&self, _model_id: &str) -> u32 {
+        1_048_576
+    }
+}
+
+/// A Gemini `api_base` written LiteLLM's way (`https://generativelanguage.googleapis.com`)
+/// or as the OpenAI-compatible base; returns the OpenAI-compatible base.
+pub fn gemini_openai_base(api_base: &str) -> String {
+    let base = api_base.trim_end_matches('/');
+    if base.ends_with("/openai") {
+        base.to_string()
+    } else if base.ends_with("/v1beta") {
+        format!("{base}/openai")
+    } else {
+        format!("{base}/v1beta/openai")
+    }
+}
+
 // ============================================================================
 // Type aliases for convenient usage
 // ============================================================================
@@ -546,6 +581,7 @@ pub type MistralProvider = GenericOpenAIProvider<MistralConfig>;
 pub type OpenRouterProvider = GenericOpenAIProvider<OpenRouterConfig>;
 pub type VllmProvider = GenericOpenAIProvider<VllmConfig>;
 pub type TogetherAIProvider = GenericOpenAIProvider<TogetherConfig>;
+pub type GeminiProvider = GenericOpenAIProvider<GeminiConfig>;
 
 // ============================================================================
 // Convenience constructors for each provider type alias
@@ -635,6 +671,20 @@ impl VllmProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_bases() {
+        for b in [
+            "https://generativelanguage.googleapis.com",
+            "https://generativelanguage.googleapis.com/v1beta",
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+        ] {
+            assert_eq!(
+                gemini_openai_base(b),
+                "https://generativelanguage.googleapis.com/v1beta/openai"
+            );
+        }
+    }
 
     #[test]
     fn test_groq_config() {
