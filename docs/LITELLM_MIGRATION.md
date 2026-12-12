@@ -54,16 +54,26 @@ These are read:
   `redact_user_api_key_info` (drops user and key IDs from callback payloads)
 - `router_settings.routing_strategy`: `simple-shuffle`, `least-busy`,
   `usage-based-routing` and `latency-based-routing` are accepted as aliases
-- `router_settings.content_policy_fallbacks` / `context_window_fallbacks` (map form)
-- `os.environ/VAR` and `${VAR}` substitution
+- `fallbacks` in LiteLLM's list-of-maps form (`[{"gpt-4": ["gpt-3.5-turbo"]}]`) and
+  `default_fallbacks` as a flat list, in either `litellm_settings` or `router_settings`
+  (`router_settings` wins when both set a model)
+- `num_retries`, `request_timeout`, `allowed_fails`, `cooldown_time`, `retry_policy`
+  (`RateLimitErrorRetries` and the other per-exception keys) and `allowed_fails_policy`
+- `model_group_alias`, including `{model: ..., hidden: true}`; hidden aliases resolve but
+  are not listed by `/v1/models`
+- `os.environ/VAR` (resolved after YAML parsing; an unset variable becomes null, as in
+  LiteLLM, and is logged), plus `${VAR}` and `${VAR:-default}`
+- `environment_variables:` (exported before references resolve) and `include:` (paths
+  relative to the config file)
+- `litellm_params.tags` (copied onto the deployment for tag routing)
+
+Keys that ultrallm does not act on are named in a warning at startup, so nothing is
+silently ignored.
 
 Caveats:
 
-- `router_settings.fallbacks` must be a flat list of model names
-  (`fallbacks: ["gpt-3.5-turbo"]`), which is applied to every model. The LiteLLM
-  list-of-maps form (`[{"gpt-4": ["gpt-3.5-turbo"]}]`) fails to parse.
-- `litellm_settings.default_fallbacks` expects `[["primary", ["fb1", "fb2"]]]`, not
-  LiteLLM's flat list.
+- `context_window_fallbacks`, `content_policy_fallbacks`, the per-exception counts in
+  `retry_policy` and `allowed_fails_policy` are parsed but not yet applied by the router.
 - `litellm_settings.success_callback` / `failure_callback` are parsed but ignored. Configure
   Langfuse, Datadog or Sentry under the `callbacks:` section instead (see
   [TELEMETRY.md](TELEMETRY.md)).

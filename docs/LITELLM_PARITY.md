@@ -85,17 +85,17 @@ in total.
 | `usage-based-routing`(-v2) | partial | partial | Mapped to a weighted strategy whose weights can't be set from config |
 | `latency-based-routing` | partial | partial | Latency is never recorded, so it always picks the first deployment ([#16](https://github.com/goodput-dev/ultrallm/issues/16)) |
 | `cost-based-routing` | missing | missing | ultrallm's `lowest_cost` prices the model group name, not the deployment |
-| `fallbacks` (list of `{model: [fallbacks]}`) | partial | partial | Only a flat list applied to every model; LiteLLM's form fails to parse |
-| `default_fallbacks` | partial | partial | Different shape from LiteLLM |
-| `context_window_fallbacks`, `content_policy_fallbacks` | missing | missing | Parsed (map form only), never used |
-| `num_retries`, `retry_policy` | partial | partial | Every error is retried, including 4xx; LiteLLM's per-exception `retry_policy` fails to parse |
+| `fallbacks` (list of `{model: [fallbacks]}`) | partial | present | Per-model lists, from `litellm_settings` or `router_settings` |
+| `default_fallbacks` | partial | present | Used for any model without its own entry |
+| `context_window_fallbacks`, `content_policy_fallbacks` | missing | missing | LiteLLM's list form now parses; not yet used by the router |
+| `num_retries`, `retry_policy` | partial | partial | Both parse, and `num_retries` sets the attempt count; every error is still retried, including 4xx, and per-exception counts are not applied yet |
 | `allowed_fails`, `cooldown_time` | partial | partial | Cooldown is hard-coded to 30 s; a tripped deployment stays excluded |
-| `allowed_fails_policy` | missing | missing | |
+| `allowed_fails_policy` | missing | missing | Parses; not applied yet |
 | `timeout`, `stream_timeout` | partial | partial | |
 | Tag routing (`tags`, `enable_tag_filtering`) | partial | partial | Tags must be on the `model_list` entry, not in `litellm_params`; requests can't send tags |
 | Per-deployment `rpm` / `tpm` | missing | missing | Parsed, not enforced or used for routing |
 | `order` (deployment priority) | missing | missing | |
-| `model_group_alias` | partial | partial | String form only; `{model, hidden}` fails to parse |
+| `model_group_alias` | partial | present | String and `{model, hidden}` forms; hidden aliases are left out of `/v1/models` |
 | Wildcard deployments (`model_name: "*"`, `openai/*`) | missing | missing | |
 | `max_parallel_requests` | missing | missing | |
 | Team-based routing **[ENT]** | missing | missing | |
@@ -197,13 +197,13 @@ in total.
 | LiteLLM | v0.1.0 | now | Notes |
 |---|---|---|---|
 | `model_list` with `model_name`, `litellm_params`, `model_info` | present | present | |
-| `os.environ/VAR` | partial | partial | Text substitution: an unset variable is a startup error (LiteLLM leaves it empty), and values with YAML special characters break parsing |
-| `environment_variables:` | missing | missing | |
-| `include:` | missing | missing | |
+| `os.environ/VAR` | partial | present | Resolved after YAML parsing, so any value is safe; an unset variable becomes null, as in LiteLLM, with a warning |
+| `environment_variables:` | missing | present | Exported before `os.environ/` references resolve |
+| `include:` | missing | present | Paths relative to the config file; lists are appended, maps merged |
 | `litellm_settings` | partial | partial | See the router and callback rows |
-| `router_settings` | partial | partial | LiteLLM's `fallbacks` and `retry_policy` shapes fail to parse |
+| `router_settings` | partial | partial | LiteLLM's shapes parse; see the router rows for what is applied |
 | `general_settings` | partial | partial | `master_key`, `database_url`, `allowed_routes`, `admin_only_routes` |
-| Unsupported keys reported | missing | missing | Ignored silently |
+| Unsupported keys reported | missing | present | A startup warning names each key ultrallm does not act on |
 
 ## Python SDK compatibility
 
