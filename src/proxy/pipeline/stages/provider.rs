@@ -75,12 +75,11 @@ impl PipelineStage for ProviderExecuteStage {
                     err
                 );
 
+                let stage_error = StageError::from_provider_failure(&err);
                 ctx.error = Some(err.to_string());
-                ctx.status_code = 500;
+                ctx.status_code = stage_error.status_code.as_u16();
 
-                Ok(StageResult::Error(StageError::internal_error(
-                    err.to_string(),
-                )))
+                Ok(StageResult::Error(stage_error))
             }
         }
     }

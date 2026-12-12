@@ -117,6 +117,21 @@ impl GatewayError {
     pub fn from_provider(error: &anyhow::Error) -> Self {
         if let Some(typed) = error.downcast_ref::<ProviderError>() {
             return match typed {
+                ProviderError::Upstream(e) => {
+                    let status = upstream_status(e.status);
+                    let code = match status {
+                        401 | 403 => "upstream_auth_failed",
+                        404 => "model_not_found",
+                        413 => "prompt_too_large",
+                        429 => "rate_limited",
+                        _ => "upstream_error",
+                    };
+                    Self {
+                        retry_after: e.retry_after,
+                        ..Self::new(status, code, e.message.clone())
+                    }
+                }
+                ProviderError::Timeout(m) => Self::new(408, "upstream_timeout", m.clone()),
                 ProviderError::AuthFailed(m) => Self::new(401, "upstream_auth_failed", m.clone()),
                 ProviderError::RateLimited { retry_after, .. } => Self {
                     retry_after: *retry_after,
