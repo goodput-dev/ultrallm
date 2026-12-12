@@ -8,6 +8,7 @@ Reference docs for the ultrallm gateway. Each page describes what the code does 
 |---|---|
 | [QUICKSTART.md](QUICKSTART.md) | Build from source, write a config, run the server, create a user and key, CLI flags |
 | [LITELLM_MIGRATION.md](LITELLM_MIGRATION.md) | Which LiteLLM config keys, env vars and endpoints carry over, and which don't |
+| [LITELLM_PARITY.md](LITELLM_PARITY.md) | Row-by-row comparison with LiteLLM's proxy and SDK, checked against the code |
 
 ## Running the gateway
 
