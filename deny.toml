@@ -9,9 +9,9 @@ ignore = [
     # (rsa "Marvin Attack" RUSTSEC-2023-0071 resolved: jsonwebtoken 12 / sqlx 0.9 pull rsa 0.10.)
     # chrono "unmaintained" (informational, no patched version, not a vulnerability). chrono
     # is a direct dep (timestamps across models/API types) AND a hard transitive of sqlx
-    # (chrono feature) and samael (SAML) — replacing it in-tree would not remove it
-    # from the graph. Tracked for a coordinated migration to jiff/time once sqlx/samael
-    # support it; remove this ignore then. Scoped to this single advisory ID.
+    # (chrono feature) — replacing it in-tree would not remove it
+    # from the graph. Tracked for a coordinated migration to jiff/time once sqlx
+    # supports it; remove this ignore then. Scoped to this single advisory ID.
     "RUSTSEC-2026-0543",
     # (pyo3 advisories RUSTSEC-2026-0176/0177 resolved by upgrading pyo3 -> 0.29.)
     # Unmaintained (informational), deep transitive with no drop-in replacement:

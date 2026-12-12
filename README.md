@@ -35,7 +35,7 @@ ultrallm is early: v0.1.0 is the first release. This README lists only what work
 curl -fsSL https://raw.githubusercontent.com/goodput-dev/ultrallm/main/install.sh | sh
 ```
 
-The script detects your OS and CPU, downloads the matching archive from the [latest release](https://github.com/goodput-dev/ultrallm/releases/latest), checks its SHA-256 and installs `ultrallm` to `~/.local/bin` (set `INSTALL_DIR` to change it, or `ULTRALLM_VERSION=v0.1.0` to pin a version). On Linux it installs the static musl build by default. That build has no SAML SSO or local embeddings; `ULTRALLM_LIBC=gnu` installs the full build, which needs `libxmlsec1-openssl`.
+The script detects your OS and CPU, downloads the matching archive from the [latest release](https://github.com/goodput-dev/ultrallm/releases/latest), checks its SHA-256 and installs `ultrallm` to `~/.local/bin` (set `INSTALL_DIR` to change it, or `ULTRALLM_VERSION=v0.1.0` to pin a version). On Linux it installs the static musl build by default. That build has no local (ONNX) embeddings; `ULTRALLM_LIBC=gnu` installs the full build.
 
 Other ways to install:
 
@@ -44,7 +44,7 @@ Other ways to install:
 | Homebrew (macOS, Linux) | `brew install goodput-dev/tap/ultrallm` |
 | Docker (amd64, arm64; full build) | `docker pull ghcr.io/goodput-dev/ultrallm:latest` |
 | Release archives | [GitHub Releases](https://github.com/goodput-dev/ultrallm/releases): Linux x86_64/aarch64 (gnu and musl), macOS arm64/x86_64, each with a `.sha256`, cosign signatures and an SBOM |
-| From source | `cargo install --locked --git https://github.com/goodput-dev/ultrallm ultrallm` (Debian/Ubuntu: `apt-get install libxmlsec1-dev pkg-config clang libclang-dev` first) |
+| From source | `cargo install --locked --git https://github.com/goodput-dev/ultrallm ultrallm` (Debian/Ubuntu: `apt-get install pkg-config clang libclang-dev` first) |
 
 ultrallm isn't on crates.io, PyPI or npm yet.
 

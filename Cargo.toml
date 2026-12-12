@@ -63,7 +63,9 @@ local-embeddings = ["server", "dep:ort", "dep:tokenizers", "dep:hf-hub", "dep:nd
 # `openidconnect` crate was unused and pulled in a vulnerable legacy reqwest/rustls/rsa
 # stack, so it has been removed. The feature is retained as a no-op for compatibility.
 sso-oidc = ["server"]
-sso-saml = ["server", "dep:samael"]
+# SAML response verification is hand-written (src/proxy/auth/sso/saml.rs) and part of every
+# `server` build. The feature is kept as a no-op so existing `--features` lists still work.
+sso-saml = ["server"]
 plugins = ["server", "dep:rhai"]
 
 # --- Open-core (BSL-1.1 licensed) ---
@@ -134,9 +136,6 @@ jsonwebtoken = { version = "12", default-features = false, features = ["rust_cry
 bcrypt = { version = "0.15", optional = true }
 sha2 = "0.10"
 sha1 = { version = "0.10", optional = true }  # For SAML IdPs that still use SHA1
-# samael needs the xmlsec1 system lib (libxmlsec1-dev) at build time — provisioned in
-# CI (.github/workflows/ci.yml) and both Dockerfiles. Local sso-saml builds require it too.
-samael = { version = "0.0.22", optional = true }
 subtle = "2.5"  # Constant-time comparison for security
 ed25519-dalek = { version = "3", optional = true }  # Audit-lineage receipts + offline license (enterprise)
 # FIPS-validated crypto module (enabled only by the `fips` feature). aws-lc-rs is already

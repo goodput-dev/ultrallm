@@ -15,7 +15,7 @@ curl -fsSL https://raw.githubusercontent.com/goodput-dev/ultrallm/main/install.s
 
 Or `brew install goodput-dev/tap/ultrallm`, `docker pull ghcr.io/goodput-dev/ultrallm`, or build
 from source with `cargo build --release` (the binary is then `./target/release/ultrallm`; on
-Debian/Ubuntu install `libxmlsec1-dev pkg-config clang libclang-dev` first). See the
+Debian/Ubuntu install `pkg-config clang libclang-dev` first). See the
 [README](../README.md#install) for the options.
 
 ## 2. Configure

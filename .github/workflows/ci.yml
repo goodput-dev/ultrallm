@@ -17,8 +17,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install system deps (xmlsec1 for sso-saml/samael)
-        run: sudo apt-get update && sudo apt-get install -y libxmlsec1-dev pkg-config clang libclang-dev
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y pkg-config clang libclang-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -65,8 +65,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install system deps (xmlsec1 for sso-saml/samael)
-        run: sudo apt-get update && sudo apt-get install -y libxmlsec1-dev pkg-config clang libclang-dev
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y pkg-config clang libclang-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -86,8 +86,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install system deps (xmlsec1 for sso-saml/samael)
-        run: sudo apt-get update && sudo apt-get install -y libxmlsec1-dev pkg-config clang libclang-dev
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y pkg-config clang libclang-dev
 
       # cargo-deny is the single supply-chain gate: RUSTSEC advisories + license
       # allow-list + banned crates + source provenance (config + justified ignores in
@@ -103,8 +103,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install system deps (xmlsec1 for sso-saml/samael)
-        run: sudo apt-get update && sudo apt-get install -y libxmlsec1-dev pkg-config clang libclang-dev
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y pkg-config clang libclang-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -145,8 +145,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install system deps (xmlsec1 for sso-saml/samael)
-        run: sudo apt-get update && sudo apt-get install -y libxmlsec1-dev pkg-config clang libclang-dev
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y pkg-config clang libclang-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

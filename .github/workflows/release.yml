@@ -22,7 +22,6 @@ env:
   # Archive version label: the tag on tag pushes, a fixed label on PR dry runs.
   TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0-ci' }}
   # Feature set for builds that must not link system libraries: everything except
-  # `sso-saml` (pulls libxmlsec1 via samael; the SAML code itself is in `server`) and
   # `local-embeddings` (no prebuilt ONNX Runtime for musl or Intel macOS).
   PORTABLE_FEATURES: server,embedded,cache-redis,cache-qdrant,sso-oidc,plugins
 
@@ -34,7 +33,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Full default build. Links libxmlsec1 dynamically.
+          # Full default build.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
             features: default
@@ -48,7 +47,7 @@ jobs:
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             features: portable,vendored-openssl
-          # macOS: without the samael/libxmlsec1 link, so no Homebrew libraries are needed.
+          # macOS: no Homebrew libraries are needed.
           - target: aarch64-apple-darwin
             os: macos-15
             features: portable,local-embeddings
@@ -73,7 +72,7 @@ jobs:
         if: endsWith(matrix.target, 'linux-gnu')
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxmlsec1-dev libxml2-dev libxslt1-dev pkg-config clang libclang-dev
+          sudo apt-get install -y pkg-config clang libclang-dev
 
       - name: Install system deps (musl)
         if: endsWith(matrix.target, 'linux-musl')
@@ -224,8 +223,8 @@ jobs:
             | Archive | Notes |
             |---------|-------|
             | `*-x86_64-unknown-linux-musl`, `*-aarch64-unknown-linux-musl` | Static, no runtime dependencies; no local (ONNX) embeddings. Default for install.sh on Linux |
-            | `*-x86_64-unknown-linux-gnu`, `*-aarch64-unknown-linux-gnu` | Full default build; needs `libxmlsec1-openssl` at runtime |
-            | `*-aarch64-apple-darwin` | Everything except the libxmlsec1 link; no extra libraries needed |
+            | `*-x86_64-unknown-linux-gnu`, `*-aarch64-unknown-linux-gnu` | Full default build, including local (ONNX) embeddings; links the system OpenSSL |
+            | `*-aarch64-apple-darwin` | Full feature set; no extra libraries needed |
             | `*-x86_64-apple-darwin` | As above, without local (ONNX) embeddings |
 
             Each archive has a `.sha256` file; `SHA256SUMS.txt` lists them all.
@@ -252,7 +251,7 @@ jobs:
         if: env.CARGO_REGISTRY_TOKEN != ''
       - name: Install system deps
         if: env.CARGO_REGISTRY_TOKEN != ''
-        run: sudo apt-get update && sudo apt-get install -y libxmlsec1-dev pkg-config clang libclang-dev
+        run: sudo apt-get update && sudo apt-get install -y pkg-config clang libclang-dev
       - uses: dtolnay/rust-toolchain@stable
         if: env.CARGO_REGISTRY_TOKEN != ''
       - name: cargo publish
