@@ -11,6 +11,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use ultrallm::proxy::config::{PoolConfig, ProxyConfig};
 use ultrallm::proxy::server::ProxyServer;
 
+/// Random per-run password, so no credential is hard-coded in the test.
+fn random_password() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
 /// Random per-run secret so no credential is hard-coded in the test.
 fn random_secret(prefix: &str) -> String {
     format!(
@@ -55,7 +64,7 @@ impl TestServer {
             .register(
                 "admin@example.com".into(),
                 "admin".into(),
-                random_secret("pw"),
+                random_password(),
                 true,
             )
             .await
@@ -64,7 +73,7 @@ impl TestServer {
             .register(
                 "user@example.com".into(),
                 "user".into(),
-                random_secret("pw"),
+                random_password(),
                 false,
             )
             .await
@@ -73,7 +82,7 @@ impl TestServer {
             .register(
                 "other@example.com".into(),
                 "other".into(),
-                random_secret("pw"),
+                random_password(),
                 false,
             )
             .await
@@ -166,7 +175,7 @@ fn management_routes(admin_user_id: &str) -> Vec<(Method, &'static str, Option<V
             Some(json!({
                 "email": "new@example.com",
                 "username": "newuser",
-                "password": random_secret("pw"),
+                "password": random_password(),
                 "is_admin": true
             })),
         ),
@@ -247,7 +256,7 @@ async fn admin_credentials_can_use_compat_routes() {
             Some(json!({
                 "email": "made-by-admin@example.com",
                 "username": "made-by-admin",
-                "password": random_secret("pw")
+                "password": random_password()
             })),
         )
         .await;
@@ -270,7 +279,7 @@ async fn public_registration_still_works_and_cannot_self_promote() {
             Some(json!({
                 "email": "self@example.com",
                 "username": "self",
-                "password": random_secret("pw"),
+                "password": random_password(),
                 "is_admin": true
             })),
         )
