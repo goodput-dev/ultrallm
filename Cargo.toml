@@ -26,6 +26,8 @@ license = "MIT"
 repository = "https://github.com/goodput-dev/ultrallm"
 homepage = "https://github.com/goodput-dev/ultrallm"
 readme = "README.md"
+# Only what the crate needs to build: sources, SQL migrations, the pricing table, licences.
+include = ["/src/**/*", "/migrations/**/*.sql", "/data/pricing.json", "/README.md", "/LICENSE", "/LICENSE-BSL", "/LICENSING.md", "/CHANGELOG.md"]
 keywords = ["llm", "gateway", "proxy", "provenance", "audit"]
 categories = ["web-programming::http-server", "api-bindings"]
 
