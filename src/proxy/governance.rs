@@ -523,10 +523,10 @@ fn sse_usage_tokens(chunk: &[u8]) -> Option<u64> {
         return None;
     }
     text.lines()
+        .rev()
         .filter_map(|line| line.strip_prefix("data:"))
         .filter_map(|data| serde_json::from_str::<serde_json::Value>(data.trim()).ok())
-        .filter_map(|v| usage_tokens(&v))
-        .last()
+        .find_map(|v| usage_tokens(&v))
 }
 
 fn request_model(headers: &HeaderMap, body: &[u8]) -> Option<String> {

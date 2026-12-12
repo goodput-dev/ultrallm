@@ -454,7 +454,7 @@ impl GovernanceRepository for SqlGovernanceRepository {
         user_id: Option<Uuid>,
         cost: f64,
     ) -> Result<()> {
-        if !(cost > 0.0) {
+        if cost.is_nan() || cost <= 0.0 {
             return Ok(());
         }
         let mut user = user_id;
@@ -589,8 +589,8 @@ impl GovernanceRepository for SqlGovernanceRepository {
 mod tests {
     use super::*;
 
-    #[test]
-    fn postgres_placeholders() {
+    #[tokio::test]
+    async fn postgres_placeholders() {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://localhost/none")
             .unwrap();
