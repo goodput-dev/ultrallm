@@ -4,16 +4,19 @@ Build the binary, point it at a config, create a key, send a request.
 
 ## Prerequisites
 
-- A stable Rust toolchain (`cargo`)
+- The `ultrallm` binary (see step 1)
 - An API key for at least one provider (the example config uses OpenAI and Anthropic)
 
-## 1. Build
+## 1. Install
 
 ```bash
-cargo build --release
+curl -fsSL https://raw.githubusercontent.com/goodput-dev/ultrallm/main/install.sh | sh
 ```
 
-The binary is `./target/release/ultrallm`.
+Or `brew install goodput-dev/tap/ultrallm`, `docker pull ghcr.io/goodput-dev/ultrallm`, or build
+from source with `cargo build --release` (the binary is then `./target/release/ultrallm`; on
+Debian/Ubuntu install `libxmlsec1-dev pkg-config clang libclang-dev` first). See the
+[README](../README.md#install) for the options.
 
 ## 2. Configure
 
@@ -45,13 +48,13 @@ The `admin` subcommands read the config from `$ULTRALLM_CONFIG`, falling back to
 `./config.yaml`. They create the database tables on first use.
 
 ```bash
-./target/release/ultrallm admin create-user \
+ultrallm admin create-user \
   --email admin@ultrallm.local \
   --username admin \
   --password 'a-strong-password' \
   --admin
 
-./target/release/ultrallm admin create-api-key \
+ultrallm admin create-api-key \
   --user-email admin@ultrallm.local \
   --name "my-first-key"
 ```
@@ -67,7 +70,7 @@ file", create the file (`touch ultrallm.db`) or append `?mode=rwc` to the SQLite
 ## 4. Start the server
 
 ```bash
-./target/release/ultrallm server --config config.yaml
+ultrallm server --config config.yaml
 ```
 
 The server listens on port 4000 by default. `working_config.yaml` binds to `127.0.0.1`;
