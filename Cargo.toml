@@ -76,6 +76,10 @@ enterprise = ["server", "dep:ed25519-dalek"]
 #   cargo build --release --features "full,enterprise,fips"
 fips = ["enterprise", "dep:aws-lc-rs", "dep:rustls"]
 
+# Build OpenSSL from source and link it statically (used by the static musl release
+# builds, where no system OpenSSL is available).
+vendored-openssl = ["dep:openssl", "openssl/vendored"]
+
 [dependencies]
 # Memory allocator
 mimalloc = { version = "0.1", default-features = false, optional = true }
@@ -106,6 +110,8 @@ toml = "0.8"
 
 # HTTP client for provider integrations
 reqwest = { version = "0.12", features = ["json", "stream", "multipart"] }
+# Only to switch on OpenSSL's `vendored` build via the `vendored-openssl` feature.
+openssl = { version = "0.10", optional = true }
 
 # CLI argument parsing
 clap = { version = "4.0", features = ["derive", "env"], optional = true }

@@ -43,13 +43,13 @@ jobs:
           # Static musl builds: no system libraries needed at runtime.
           - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
-            features: portable
+            features: portable,vendored-openssl
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
-            features: portable
+            features: portable,vendored-openssl
           # macOS: no SAML (it would need Homebrew's libxmlsec1 at runtime).
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             features: portable,local-embeddings
           - target: x86_64-apple-darwin
             os: macos-15-intel
@@ -78,7 +78,7 @@ jobs:
         if: endsWith(matrix.target, 'linux-musl')
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools pkg-config clang cmake
+          sudo apt-get install -y musl-tools pkg-config clang cmake perl make
 
       - name: Build
         shell: bash
