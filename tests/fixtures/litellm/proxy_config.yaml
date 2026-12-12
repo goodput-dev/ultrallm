@@ -1,0 +1,86 @@
+# A LiteLLM proxy config written the way LiteLLM's docs show it
+# (https://docs.litellm.ai/docs/proxy/configs). tests/litellm_config_conformance.rs
+# loads this file unchanged; do not "fix" it for ultrallm.
+model_list:
+  - model_name: gpt-4o
+    litellm_params:
+      model: openai/gpt-4o
+      api_key: os.environ/OPENAI_API_KEY
+      rpm: 480
+      tpm: 800000
+    model_info:
+      id: openai-gpt-4o
+  - model_name: gpt-4o
+    litellm_params:
+      model: azure/gpt-4o-eu
+      api_base: os.environ/AZURE_API_BASE
+      api_key: os.environ/AZURE_API_KEY
+      api_version: "2024-10-21"
+      weight: 2
+    model_info:
+      id: azure-gpt-4o
+  - model_name: claude-sonnet
+    litellm_params:
+      model: anthropic/claude-sonnet-4-5
+      api_key: os.environ/ANTHROPIC_API_KEY
+      tags: ["paid"]
+  - model_name: bedrock-claude
+    litellm_params:
+      model: bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0
+      aws_region_name: os.environ/AWS_REGION_NAME
+      aws_access_key_id: os.environ/AWS_ACCESS_KEY_ID
+      aws_secret_access_key: os.environ/AWS_SECRET_ACCESS_KEY
+  - model_name: gemini-flash
+    litellm_params:
+      model: gemini/gemini-2.0-flash
+      api_key: os.environ/GEMINI_API_KEY
+  - model_name: llama-local
+    litellm_params:
+      model: hosted_vllm/meta-llama/Llama-3.1-8B-Instruct
+      api_base: http://127.0.0.1:18000/v1
+  - model_name: "openai/*"
+    litellm_params:
+      model: "openai/*"
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: text-embedding-3-small
+    litellm_params:
+      model: openai/text-embedding-3-small
+      api_key: os.environ/OPENAI_API_KEY
+    model_info:
+      mode: embedding
+
+litellm_settings:
+  drop_params: true
+  num_retries: 2
+  request_timeout: 600
+  set_verbose: false
+  fallbacks: [{"gpt-4o": ["claude-sonnet"]}]
+  context_window_fallbacks: [{"gpt-4o": ["gemini-flash"]}]
+  content_policy_fallbacks: [{"claude-sonnet": ["gpt-4o"]}]
+  default_fallbacks: ["gpt-4o"]
+  model_group_alias:
+    gpt-4: gpt-4o
+    legacy-claude:
+      model: claude-sonnet
+      hidden: true
+
+router_settings:
+  routing_strategy: simple-shuffle
+  allowed_fails: 3
+  cooldown_time: 30
+  retry_policy:
+    RateLimitErrorRetries: 3
+    TimeoutErrorRetries: 2
+    AuthenticationErrorRetries: 0
+    BadRequestErrorRetries: 0
+    ContentPolicyViolationErrorRetries: 1
+    InternalServerErrorRetries: 2
+  allowed_fails_policy:
+    RateLimitErrorAllowedFails: 100
+    ContentPolicyViolationErrorAllowedFails: 1000
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+
+environment_variables:
+  ULTRALLM_CONFORMANCE_MARKER: "set-by-config"
