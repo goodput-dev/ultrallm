@@ -58,9 +58,10 @@ impl Proxy {
         }
         if let Some(router) = config.router_settings.as_mut() {
             router.retry_policy = Some(RetryPolicy {
-                max_retries: 1,
+                max_retries: Some(1),
                 backoff_factor: Some(1.0),
                 max_backoff: Some(0),
+                ..Default::default()
             });
         }
         let server = ProxyServer::new(config).await.expect("server init");

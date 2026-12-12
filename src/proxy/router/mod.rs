@@ -258,7 +258,13 @@ impl ModelRouter {
         Fut: std::future::Future<Output = Result<T>>,
     {
         let retry_policy = self.settings.retry_policy.as_ref();
-        let max_retries = retry_policy.map(|p| p.max_retries).unwrap_or(3);
+        // Attempts per model: `num_retries` retries after the first attempt (LiteLLM), or
+        // ultrallm's older `retry_policy.max_retries` total attempts.
+        let max_retries = retry_policy
+            .and_then(|p| p.max_retries)
+            .or(self.settings.num_retries.map(|n| n + 1))
+            .unwrap_or(3)
+            .max(1);
         let backoff_factor = retry_policy.and_then(|p| p.backoff_factor).unwrap_or(2.0);
         let max_backoff = retry_policy.and_then(|p| p.max_backoff).unwrap_or(60);
 
@@ -442,9 +448,18 @@ impl ModelRouter {
         })
     }
 
-    /// Get fallback models for a given model
-    fn get_fallback_chain(&self, _model_name: &str) -> Vec<String> {
-        self.settings.fallbacks.clone().unwrap_or_default()
+    /// Fallback models for a model: its own `fallbacks` entry, else `default_fallbacks`.
+    fn get_fallback_chain(&self, model_name: &str) -> Vec<String> {
+        self.settings
+            .fallbacks
+            .as_ref()
+            .and_then(|f| f.get(model_name))
+            .cloned()
+            .or_else(|| self.settings.default_fallbacks.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m != model_name)
+            .collect()
     }
 
     /// Resolve a model alias to the actual model name
