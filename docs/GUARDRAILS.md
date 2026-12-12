@@ -1,330 +1,129 @@
-# Guardrails Framework
+# Guardrails
 
-UltraLLM provides a comprehensive guardrails framework for validating and sanitizing LLM requests and responses. Guardrails help ensure safety, compliance, and quality in your LLM applications.
+UltraLLM ships a small guardrail framework (`src/proxy/guardrails/`) that checks request
+text before it is sent to a provider. This page describes what the running server actually
+does today.
 
-## Overview
+## What runs in the server
 
-Guardrails are safety checks that run:
-- **Before** sending requests to the LLM (input guardrails)
-- **After** receiving responses from the LLM (output guardrails)
+At startup the server builds a fixed guardrail set with `GuardrailManager::with_defaults()`
+(`src/proxy/server/init.rs`). It is always on and is **not configurable**: the top-level
+`guardrails:` key in the config file is parsed but never read (see
+[Configuration](#configuration) below).
 
-Each guardrail can:
-- **Allow** - Let the request proceed
-- **Block** - Reject the request with an error
-- **Redact** - Remove sensitive content and proceed
-- **Transform** - Modify content and proceed
-- **LogOnly** - Log the detection but allow (shadow mode)
+The default set contains four **input** guardrails, all with action `Block`:
 
-## Built-in Guardrails
+| Name | Detects |
+|------|---------|
+| `builtin_pii` | US SSNs (`123-45-6789`), Visa/MasterCard/Amex/Discover numbers, email addresses, US-format phone numbers, IPv4 addresses (regex based) |
+| `builtin_prompt_injection` | Regex patterns ("ignore previous instructions", "reveal your system prompt", "you are now a ...", "DAN/jailbreak/bypass/override", "pretend you are", "developer/admin mode", fenced role delimiters) and keywords ("disregard", "act as", "simulate", "hypothetically", "in theory", "for educational purposes", ...) |
+| `builtin_toxicity` | Three threat/harassment regexes (e.g. "kill all ...", "I'm going to hurt", "you should die") |
+| `builtin_max_length` | Input longer than 100,000 characters |
 
-### 1. PII Detection (`pii`)
+There are no default **output** guardrails, so the output check is currently a no-op.
 
-Detects personally identifiable information including:
-- Social Security Numbers (SSN): `XXX-XX-XXXX`
-- Credit Card Numbers (Visa, MasterCard, Amex, Discover)
-- Email Addresses
-- Phone Numbers (US format)
-- IP Addresses
+### Where guardrails apply
 
-```yaml
-guardrails:
-  - id: "pii_guard"
-    name: "PII Detection"
-    guardrail_type: pii
-    enabled: true
-    action: block  # or redact, log_only
-    priority: 100
-```
+- `POST /v1/chat/completions` (streaming and non-streaming): the text content of every
+  message is joined and checked before the cache lookup and provider call. Only messages
+  whose `content` is a plain string are checked; array (multi-part) content is skipped.
+- `POST /v1/moderations`: each input is run through the same guardrails and the detections
+  are mapped onto OpenAI moderation categories.
 
-**Redaction mode** transforms detected PII:
-```
-Input:  "Contact me at john@example.com or 555-123-4567"
-Output: "Contact me at [EMAIL REDACTED] or [PHONE REDACTED]"
-```
+Other endpoints (`/v1/completions`, `/v1/messages`, `/v1/responses`, embeddings, etc.) are
+not checked.
 
-### 2. Prompt Injection Detection (`prompt_injection`)
+### Blocked requests
 
-Detects common prompt injection attacks:
-- "Ignore previous instructions"
-- System prompt extraction attempts
-- Role manipulation ("You are now...")
-- Jailbreak patterns (DAN mode, developer mode)
-- Delimiter attacks
-
-```yaml
-guardrails:
-  - id: "injection_guard"
-    name: "Prompt Injection"
-    guardrail_type: prompt_injection
-    enabled: true
-    action: block
-    priority: 90
-```
-
-### 3. Toxicity Detection (`toxicity`)
-
-Detects harmful content including:
-- Hate speech patterns
-- Threat language
-- Harassment content
-- Self-harm encouragement
-
-```yaml
-guardrails:
-  - id: "toxicity_guard"
-    name: "Toxicity Filter"
-    guardrail_type: toxicity
-    enabled: true
-    action: block
-    priority: 80
-```
-
-### 4. Regex Pattern Matching (`regex`)
-
-Define custom patterns to block or allow:
-
-```yaml
-guardrails:
-  - id: "custom_regex"
-    name: "Custom Patterns"
-    guardrail_type: regex
-    enabled: true
-    action: block
-    params:
-      patterns:
-        - ["api_key", "(?i)api[_-]?key\\s*[:=]\\s*['\"]?[a-zA-Z0-9]{20,}"]
-        - ["password", "(?i)password\\s*[:=]\\s*['\"]?\\S+"]
-      block_on_match: true  # false = require match to pass
-```
-
-### 5. Maximum Length (`max_length`)
-
-Enforce content length limits:
-
-```yaml
-guardrails:
-  - id: "length_guard"
-    name: "Max Length"
-    guardrail_type: max_length
-    enabled: true
-    action: block
-    params:
-      max_chars: 100000  # Character limit
-```
-
-### 6. JSON Schema Validation (`json_schema`)
-
-Validate JSON structure in requests:
-
-```yaml
-guardrails:
-  - id: "schema_guard"
-    name: "JSON Validation"
-    guardrail_type: json_schema
-    enabled: true
-    action: block
-    params:
-      schema:
-        type: object
-        required: ["query"]
-        properties:
-          query:
-            type: string
-            minLength: 1
-```
-
-## Configuration
-
-### Full Configuration Example
-
-```yaml
-guardrails:
-  # Input guardrails (check before LLM call)
-  - id: "input_pii"
-    name: "Input PII Guard"
-    guardrail_type: pii
-    enabled: true
-    action: redact
-    priority: 100
-    params:
-      check_output: false
-
-  - id: "input_injection"
-    name: "Prompt Injection Guard"
-    guardrail_type: prompt_injection
-    enabled: true
-    action: block
-    priority: 90
-
-  - id: "input_length"
-    name: "Max Input Length"
-    guardrail_type: max_length
-    enabled: true
-    action: block
-    params:
-      max_chars: 50000
-
-  # Output guardrails (check LLM response)
-  - id: "output_pii"
-    name: "Output PII Guard"
-    guardrail_type: pii
-    enabled: true
-    action: redact
-    priority: 100
-    params:
-      check_output: true
-
-  - id: "output_toxicity"
-    name: "Output Toxicity Guard"
-    guardrail_type: toxicity
-    enabled: true
-    action: block
-    params:
-      check_output: true
-```
-
-### Priority
-
-Guardrails run in priority order (highest first). Use priority to ensure critical checks run first:
-- `100` - Highest priority (PII, critical security)
-- `90` - High priority (injection detection)
-- `80` - Medium priority (content moderation)
-- `50` - Low priority (formatting, length)
-
-## Actions
-
-| Action | Behavior |
-|--------|----------|
-| `allow` | Always allow (no-op guardrail) |
-| `block` | Reject request with 400 error |
-| `redact` | Remove/mask detected content, continue |
-| `transform` | Modify content, continue |
-| `log_only` | Log detection, allow request (shadow mode) |
-
-## API Response
-
-When a guardrail blocks a request:
+A blocked request returns HTTP 400 in the OpenAI error format:
 
 ```json
 {
   "error": {
-    "type": "guardrail_blocked",
-    "code": "BAD_REQUEST",
-    "message": "Request blocked by guardrail: pii_guard",
-    "details": {
-      "guardrail": "Input PII Guard",
-      "detections": [
-        {
-          "detection_type": "ssn",
-          "confidence": 1.0
-        }
-      ]
-    }
+    "message": "Content blocked by: builtin_pii",
+    "type": "invalid_request_error",
+    "param": null,
+    "code": "CONTENT_POLICY_VIOLATION"
   }
 }
 ```
 
-## Programmatic Usage
+If an output guardrail were to block, the response would be HTTP 500 with code
+`OUTPUT_FILTERED`.
 
-### Creating Custom Guardrails
+### Limitations
 
-Implement the `Guardrail` trait:
+- The defaults are pattern matches and are prone to false positives. Because every
+  default guardrail blocks, ordinary prompts containing an email address, a phone number,
+  an IP address, or words such as "act as", "simulate", "override" or "bypass" are
+  rejected. There is currently no way to turn this off or switch to log-only from config.
+- `Redact` and `Transform` actions do not modify the request. When the combined action
+  is `Redact` the chat handler only logs it. `PiiGuardrail::transform` (which replaces
+  matches with `[EMAIL REDACTED]`, `[PHONE REDACTED]`, etc.) exists but is not called
+  on the request path.
+- No Prometheus metrics are emitted for guardrails. Blocks are logged at `WARN` level
+  (`Request blocked by guardrail: ...`).
 
-```rust
-use ultrallm::proxy::guardrails::{
-    Guardrail, GuardrailResult, GuardrailAction, GuardrailContext, GuardrailType
-};
+## Configuration
 
-pub struct MyCustomGuardrail {
-    name: String,
-    action: GuardrailAction,
-}
+`config.yaml` accepts a LiteLLM-shaped `guardrails:` list (`GuardrailConfig` in
+`src/proxy/config/features.rs`) so that LiteLLM configs load without errors:
 
-#[async_trait]
-impl Guardrail for MyCustomGuardrail {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn guardrail_type(&self) -> GuardrailType {
-        GuardrailType::Custom
-    }
-
-    async fn check_input(
-        &self,
-        content: &str,
-        context: &GuardrailContext,
-    ) -> Result<GuardrailResult> {
-        // Your custom logic here
-        let passed = !content.contains("forbidden");
-
-        Ok(GuardrailResult {
-            passed,
-            guardrail_name: self.name.clone(),
-            message: if passed { None } else {
-                Some("Forbidden content detected".to_string())
-            },
-            detections: vec![],
-            action: if passed {
-                GuardrailAction::Allow
-            } else {
-                self.action.clone()
-            },
-            latency_ms: 0,
-        })
-    }
-}
+```yaml
+guardrails:
+  - guardrail_name: my-moderation
+    litellm_params:
+      guardrail: openai_moderation   # free-form string
+      mode: pre_call
+      default_on: true
+      api_key: os.environ/OPENAI_API_KEY
 ```
 
-### Using GuardrailManager
+The entries are deserialized but **not used**; they do not change which guardrails run.
+Wiring configured guardrails into the server is on the roadmap (see
+[../ROADMAP.md](../ROADMAP.md)).
+
+## Library API
+
+The framework is usable from Rust if you build your own `GuardrailManager`. These types
+are public under `ultrallm::proxy::guardrails`:
+
+- `Guardrail` trait: `name()`, `guardrail_type()`, `check_input()`, and optional
+  `check_output()` / `transform()`.
+- `GuardrailAction`: `Allow`, `Block`, `Redact`, `LogOnly`, `Transform`.
+- `GuardrailManager::from_configs(Vec<guardrails::GuardrailConfig>)` builds a manager from
+  `{ id, name, guardrail_type, enabled, action, params, priority }`. Supported
+  `guardrail_type` values: `pii`, `prompt_injection`, `toxicity`, `regex`
+  (`params.patterns: [[name, regex], ...]`, `params.block_on_match`), `max_length`
+  (`params.max_chars`), `json_schema`, `open_ai_moderation`, `lakera`,
+  `azure_content_safety`, `presidio`. `profanity` and `language` fall back to the toxicity
+  check; `custom` always passes. Set `params.check_output: true` to register an entry as
+  an output guardrail.
+- `GuardrailManager::check_input()` / `check_output()` return a `GuardrailCheckResult`
+  (`passed`, `action`, `results`, `blocked_by`). Checks run in order and stop at the
+  first `Block`; a guardrail that errors is skipped with a warning.
+
+Caveats for library users:
+
+- `json_schema` only checks that the content parses as JSON; the `schema` param is
+  ignored.
+- Input guardrails are sorted by `priority` (highest first); output guardrails are not
+  sorted.
+- `check_output()` calls each guardrail's `check_input()`, so custom `check_output()`
+  implementations are never invoked by the manager.
 
 ```rust
-use ultrallm::proxy::guardrails::{GuardrailManager, GuardrailContext};
+use ultrallm::proxy::guardrails::{GuardrailContext, GuardrailManager};
 
-// Create with defaults (PII, injection, toxicity, max_length)
 let manager = GuardrailManager::with_defaults();
-
-// Or create from config
-let manager = GuardrailManager::from_configs(config.guardrails)?;
-
-// Check input
-let context = GuardrailContext {
-    user_id: Some("user123".to_string()),
-    model: Some("gpt-4".to_string()),
-    ..Default::default()
-};
-
-let result = manager.check_input("User message here", &context).await;
-
-if !result.passed {
-    // Handle blocked request
-    println!("Blocked by: {:?}", result.blocked_by);
-}
+let ctx = GuardrailContext { model: Some("gpt-4o".into()), ..Default::default() };
+let result = manager.check_input("My SSN is 123-45-6789", &ctx).await;
+assert!(!result.passed);
 ```
 
-## Best Practices
+## See also
 
-1. **Enable PII detection by default** - Protect user privacy in all environments
-2. **Use shadow mode for new guardrails** - Set `action: log_only` initially to evaluate impact
-3. **Set appropriate priorities** - Security guardrails should run first
-4. **Monitor guardrail metrics** - Track block rates and false positives via Prometheus
-5. **Layer guardrails** - Use multiple complementary checks for defense in depth
+- [Plugin System](PLUGIN_SYSTEM.md): request hooks that can implement custom checks
+- [Feedback API](FEEDBACK_API.md)
 
-## Metrics
-
-Guardrail metrics are exported to Prometheus:
-
-```
-# Guardrail check count by result
-ultrallm_guardrail_checks_total{guardrail="pii_guard",result="passed"} 1000
-ultrallm_guardrail_checks_total{guardrail="pii_guard",result="blocked"} 5
-
-# Guardrail latency
-ultrallm_guardrail_latency_ms{guardrail="pii_guard",quantile="0.99"} 2.5
-```
-
-## See Also
-
-- [Routing System](ROUTING_SYSTEM.md) - Conditional routing with guardrail integration
-- [Feedback API](FEEDBACK_API.md) - Collect feedback on guardrail decisions
-- [Plugin System](PLUGIN_SYSTEM.md) - Custom hooks for advanced guardrail logic
+Known bugs in this area are tracked in [#15](https://github.com/goodput-dev/ultrallm/issues/15).

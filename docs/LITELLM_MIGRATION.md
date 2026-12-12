@@ -1,155 +1,138 @@
-# LiteLLM Migration Guide
+# Migrating from LiteLLM
 
-Quick reference for migrating from LiteLLM to UltraLLM.
+UltraLLM exposes an OpenAI-compatible API and reads LiteLLM-style config, so most
+proxy-only deployments can switch by changing the base URL. This page lists what carries
+over and what doesn't.
 
-## Why migrate now
+## Why
 
-On **24 March 2026**, a malicious `litellm` release was published to PyPI via a compromised maintainer account that bypassed CI/CD. The payload harvested credentials and moved laterally inside Kubernetes; the blast radius spanned the package's ~95M monthly downloads, with named enterprise victims and a national-CERT advisory. Follow-on critical CVEs (including an unauth RCE chain) landed on the CISA KEV list. The root cause is structural: a large Python dependency tree installed directly into production has an enormous, hard-to-attest attack surface.
+LiteLLM is a large Python dependency tree that is installed into production, which makes
+its supply chain hard to attest. UltraLLM is a single Rust binary:
 
-UltraLLM is the same OpenAI-compatible API — faster, and built so that class of incident is *structurally* much harder:
+- The tag-triggered release workflow (`.github/workflows/release.yml`) signs builds with
+  cosign and adds an SBOM and SLSA provenance. See [PROVENANCE.md](PROVENANCE.md).
+- `ultrallm doctor --config config.yaml` checks a config for weak secrets, missing TLS,
+  wildcard CORS and SSRF-prone `api_base` values. See [HARDENING.md](HARDENING.md).
+- `--offline` and `--fips` modes are covered in [AIRGAP.md](AIRGAP.md) and
+  [FIPS.md](FIPS.md).
+- Tamper-evident audit lineage is part of the enterprise build and needs a license. See
+  [AUDIT_LINEAGE.md](AUDIT_LINEAGE.md).
 
-- a **single, signed, dependency-light Rust binary** (no dependency tree to swap) — every release is cosign-signed, SBOM'd, and SLSA-attested ([docs/PROVENANCE.md](PROVENANCE.md));
-- **tamper-evident audit lineage** you can hand an auditor ([docs/AUDIT_LINEAGE.md](AUDIT_LINEAGE.md));
-- **FIPS** and **air-gapped, no-phone-home** operation ([docs/FIPS.md](FIPS.md), [docs/AIRGAP.md](AIRGAP.md));
-- **secure-by-default** with a one-command audit (`ultrallm doctor`).
-
-And the governance LiteLLM gates behind its Enterprise tier (virtual keys, per-key budgets/quotas) stays in the **free core**. Migration is config-compatible — your existing `litellm_config.yaml` works as-is.
-
-## 5-Minute Migration
+## Steps
 
 ```bash
-# Step 1: Your LiteLLM config works as-is
+# 1. Reuse your LiteLLM config (read the caveats below first)
 cp litellm_config.yaml config.yaml
 
-# Step 2: Run UltraLLM
+# 2. Build and run
+cargo build --release
+export JWT_SECRET="$(openssl rand -base64 32)"   # required for stable API keys
+./target/release/ultrallm server --config config.yaml   # listens on port 4000
+
+# 3. Point clients at the new base URL (same port as LiteLLM's default)
+```
+
+No container image is published yet. To run in Docker, build the image locally:
+
+```bash
+docker build -t ultrallm .
 docker run -p 4000:4000 \
-  -v ./config.yaml:/app/config.yaml \
-  -e OPENAI_API_KEY=$OPENAI_API_KEY \
-  ultrallm/ultrallm
-
-# Step 3: Update client URL
-# Just change base_url from litellm:4000 to ultrallm:4000
+  -v "$PWD/config.yaml:/home/ultrallm/config.yaml" \
+  -e JWT_SECRET -e MASTER_KEY -e OPENAI_API_KEY \
+  ultrallm server --config /home/ultrallm/config.yaml
 ```
 
-## Config Format
+## Config compatibility
 
-Your LiteLLM config works without changes:
+These are read:
 
-```yaml
-model_list:
-  - model_name: "gpt-4"
-    litellm_params:
-      model: "openai/gpt-4"
-      api_key: "${OPENAI_API_KEY}"
+- `model_list` entries: `model_name`, `litellm_params` (`model`, `api_key`, `api_base`,
+  `api_version`, AWS and Vertex fields, `rpm`/`tpm`, `weight`, timeouts), and `model_info`
+- `general_settings.master_key` and `general_settings.database_url` (mapped onto the
+  UltraLLM `auth` and `database` sections), plus `allowed_routes` and `admin_only_routes`
+- `litellm_settings.turn_off_message_logging` (redacts messages in request logs) and
+  `redact_user_api_key_info` (drops user and key IDs from callback payloads)
+- `router_settings.routing_strategy`: `simple-shuffle`, `least-busy`,
+  `usage-based-routing` and `latency-based-routing` are accepted as aliases
+- `router_settings.content_policy_fallbacks` / `context_window_fallbacks` (map form)
+- `os.environ/VAR` and `${VAR}` substitution
 
-router_settings:
-  routing_strategy: "simple"
-  fallbacks: ["gpt-3.5-turbo"]
-```
+Caveats:
 
-## Environment Variables
+- `router_settings.fallbacks` must be a flat list of model names
+  (`fallbacks: ["gpt-3.5-turbo"]`), which is applied to every model. The LiteLLM
+  list-of-maps form (`[{"gpt-4": ["gpt-3.5-turbo"]}]`) fails to parse.
+- `litellm_settings.default_fallbacks` expects `[["primary", ["fb1", "fb2"]]]`, not
+  LiteLLM's flat list.
+- `litellm_settings.success_callback` / `failure_callback` are parsed but ignored. Configure
+  Langfuse, Datadog or Sentry under the `callbacks:` section instead (see
+  [TELEMETRY.md](TELEMETRY.md)).
+- Per-deployment `rpm`/`tpm` and the `rate_limiting` section are not enforced.
+- With no `database` section, the database defaults to in-memory SQLite (`sqlite::memory:`),
+  so data is lost on restart. Set `DATABASE_URL` or `general_settings.database_url`.
+- With no `JWT_SECRET`, a random secret is generated on every start, and API keys created
+  under the old secret stop working after a restart.
+
+## Environment variables
 
 | LiteLLM | UltraLLM | Notes |
 |---------|----------|-------|
-| `LITELLM_MASTER_KEY` | `MASTER_KEY` | **Both work** |
-| `LITELLM_DATABASE_URL` | `DATABASE_URL` | **Both work** |
-| `LITELLM_SECRET_KEY` | `JWT_SECRET` | Token signing |
-| `LITELLM_SALT_KEY` | `SALT_KEY` | Key hashing |
-| All provider keys | Same | No changes |
+| `LITELLM_MASTER_KEY` | `MASTER_KEY` | Both work (`ULTRALLM_MASTER_KEY` is a deprecated fallback) |
+| `LITELLM_DATABASE_URL` | `DATABASE_URL` | Both work |
+| `LITELLM_HOST` / `LITELLM_PORT` | `HOST` / `PORT` | Both work |
+| `LITELLM_SALT_KEY` | `ULTRALLM_API_KEY_SECRET` | HMAC secret for hashing keys; derived from `JWT_SECRET` if unset |
+| (none) | `JWT_SECRET` | Signs user tokens, 32+ characters |
+| Provider keys | Same names | Referenced from config |
 
-## API Endpoints
+`LITELLM_SECRET_KEY` and `LITELLM_SALT_KEY` are not read.
 
-All LiteLLM endpoints work:
+## Endpoints
 
 | Endpoint | Status |
 |----------|--------|
-| `POST /v1/chat/completions` | Supported |
-| `POST /v1/completions` | Supported |
-| `POST /v1/embeddings` | Supported |
-| `POST /v1/rerank` | Supported |
+| `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/moderations` | Supported |
 | `GET /v1/models` | Supported |
-| `POST /key/generate` | Supported |
-| `GET /key/info` | Supported |
-| `POST /user/new` | Supported |
-| `GET /health/liveliness` | Supported |
-| `GET /health/readiness` | Supported |
-| `GET /cache/ping` | Supported |
+| `/v1/images/generations`, `/v1/audio/*`, `/v1/files`, `/v1/batches` | Supported |
+| `POST /v1/messages`, `POST /v1/responses` | Not on the server; embedded library only ([#8](https://github.com/goodput-dev/ultrallm/issues/8)) |
+| `GET /health/liveliness`, `/health/readiness`, `/health/services`, `/health/deployments` | Supported |
+| `GET /cache/ping`, `POST /cache/delete` | Supported |
+| `POST /key/generate` | Takes the UltraLLM body (`key_name`, `permissions`, `user_id`, `max_budget`, `rate_limit_rpm`, `rate_limit_tpm`, `expires_at`), not LiteLLM's `models`/`duration` |
+| `GET /key/info` | Lists all keys (masked); it doesn't look up a single key |
+| `POST /key/update` | Only toggles `is_active`: `{"key": "<key-uuid>", "is_active": false}` |
+| `POST /key/delete`, `/user/update`, `/user/delete` | Currently broken. Use `DELETE /admin/api-keys/{id}` and `PUT`/`DELETE /admin/users/{id}` |
+| `POST /user/new` | Self-registration (same as `POST /auth/register`) |
+| `GET /user/info` | Lists users |
 
-## Callbacks to Plugins
+## Callbacks and plugins
 
-| LiteLLM Callback | UltraLLM Hook |
-|------------------|---------------|
+LiteLLM Python callbacks map onto Rhai plugin hooks. These require the `plugins` feature
+(on in the default build) and `plugins.enabled: true`:
+
+| LiteLLM | UltraLLM hook |
+|---------|---------------|
 | `success_callback` | `on_response` |
 | `failure_callback` | `on_error` |
-| `async_success_callback` | `on_complete` |
 | `pre_call_callback` | `on_request` |
+| (always, at end) | `on_complete` |
 
-### Example Conversion
+On `/v1/chat/completions`, these hooks only observe: what a hook returns is discarded, so
+a plugin can't rewrite the request or response there. See
+[PLUGIN_QUICKSTART.md](PLUGIN_QUICKSTART.md) and [PLUGIN_SYSTEM.md](PLUGIN_SYSTEM.md).
 
-**LiteLLM (Python):**
-```python
-def log_request(kwargs, response, start_time, end_time):
-    print(f"Model: {kwargs['model']}")
+## Known gaps
 
-litellm.success_callback = [log_request]
-```
+- The OpenAI provider sends `gpt-4o-mini` upstream regardless of the configured model
+  ([#5](https://github.com/goodput-dev/ultrallm/issues/5)).
+- Per-key `max_budget` is not enforced; only budgets created through `/admin/budgets` are.
+  `/spend/*` analytics return empty results
+  ([#6](https://github.com/goodput-dev/ultrallm/issues/6)).
+- The master key can't create orgs or teams, and creating a key with the master key
+  requires `user_id` ([#8](https://github.com/goodput-dev/ultrallm/issues/8)).
 
-**UltraLLM (Rhai):**
-```rhai
-// plugins/logger.rhai
-fn on_response(ctx) {
-    log_info(`Model: ${ctx.request.model}`);
-    ctx
-}
-```
+## More
 
-```toml
-# plugins/logger.toml
-[metadata]
-name = "logger"
-version = "1.0.0"
-hooks = ["on_response"]
-enabled = true
-```
+- [Virtual keys and budgets](VIRTUAL_KEYS.md)
+- [Routing](ROUTING_SYSTEM.md)
+- [Roadmap](../ROADMAP.md)
 
-## Performance Gains
-
-| Metric | LiteLLM | UltraLLM |
-|--------|---------|----------|
-| Memory | ~500MB | ~50MB |
-| Latency | 10-50ms | <1ms |
-| RPS | 500-1K | 5K-10K |
-| Startup | 5-10s | <1s |
-
-## Common Issues
-
-### "Model not found"
-
-Use `provider/model` format:
-```yaml
-# Wrong: model: "gpt-4"
-# Right: model: "openai/gpt-4"
-```
-
-### "Auth failed"
-
-Check env vars:
-```bash
-echo $OPENAI_API_KEY
-echo $MASTER_KEY  # or $LITELLM_MASTER_KEY
-```
-
-### "Database error"
-
-Use explicit paths:
-```yaml
-# Wrong: sqlite://data/db.sqlite
-# Right: sqlite://./data/db.sqlite
-```
-
-## Full Documentation
-
-- [Detailed Migration Guide](../documentation/docs/guides/migration.md)
-- [Plugin Quick Start](PLUGIN_QUICKSTART.md)
-- [Plugin System Reference](PLUGIN_SYSTEM.md)
-- [LiteLLM Compatibility](../documentation/docs/litellm-compatibility.md)
+Known bugs in this area are tracked in [#17](https://github.com/goodput-dev/ultrallm/issues/17).
