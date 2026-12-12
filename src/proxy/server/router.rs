@@ -461,10 +461,17 @@ impl ProxyServer {
             .merge(litellm_compat_admin_router)
             .merge(litellm_compat_router);
 
-        // Add pass-through routes if configured
-        if let Some(passthrough_router) = routes::passthrough::create_passthrough_routes(&state) {
-            app = app.merge(passthrough_router);
-        }
+        // Provider pass-through routes (/openai/*, /anthropic/*, /gemini/*, ...). Custom
+        // `general_settings.pass_through_endpoints` are served from the fallback at their
+        // configured paths, so they can't collide with (or panic on) built-in routes.
+        routes::passthrough::log_custom_endpoints(&self.config);
+        app = app
+            .merge(routes::passthrough::provider_passthrough_routes(&state))
+            .merge(
+                Router::new()
+                    .fallback(routes::passthrough::fallback)
+                    .with_state(state.clone()),
+            );
 
         // Apply shared middleware stack once for all API routes.
         app = app.layer(middleware_stack);
