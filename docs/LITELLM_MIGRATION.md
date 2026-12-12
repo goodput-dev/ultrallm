@@ -136,6 +136,7 @@ a plugin can't rewrite the request or response there. See
 
 ## More
 
+- [LiteLLM parity matrix](LITELLM_PARITY.md): every LiteLLM feature area, row by row
 - [Virtual keys and budgets](VIRTUAL_KEYS.md)
 - [Routing](ROUTING_SYSTEM.md)
 - [Roadmap](../ROADMAP.md)

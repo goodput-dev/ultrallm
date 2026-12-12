@@ -176,7 +176,7 @@ What has been checked against this repository, and nothing more:
 - **Clients:** chat completions (plain and streaming) and `/v1/models` work through the official `openai` Python SDK by changing only `base_url` and `api_key`.
 - **Admin paths:** LiteLLM-style `/key/*`, `/user/*`, `/health/liveliness`, `/health/readiness` and `/cache/ping` are served, but with ultrallm's request bodies, not LiteLLM's.
 
-Field-by-field notes are in [docs/LITELLM_MIGRATION.md](docs/LITELLM_MIGRATION.md); the remaining parity work (published packages, the full model cost map, an OTLP exporter, per-key TPM limits, the rest of the admin paths, image and audio routing) is on the [roadmap](ROADMAP.md).
+Field-by-field notes are in [docs/LITELLM_MIGRATION.md](docs/LITELLM_MIGRATION.md), and a row-by-row comparison with LiteLLM is in [docs/LITELLM_PARITY.md](docs/LITELLM_PARITY.md); the remaining parity work (published packages, the full model cost map, an OTLP exporter, per-key TPM limits, the rest of the admin paths, image and audio routing) is on the [roadmap](ROADMAP.md).
 
 ## How it fits
 
