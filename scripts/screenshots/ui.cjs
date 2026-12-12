@@ -1,4 +1,5 @@
-// Logs in to the admin UI and screenshots the dashboard, API keys and request logs pages.
+// Logs in to the admin UI and screenshots the dashboard, API keys and request logs pages,
+// then sends one message from the playground through the gateway and screenshots it.
 // The spend page is left out: /spend/analytics is not yet fed by the request pipeline,
 // so it renders empty (see the Roadmap in README.md).
 // Usage: node ui.cjs <ui-url> <out-dir> <email> <password>
@@ -31,6 +32,17 @@ const pages = [
     await page.screenshot({ path: `${outDir}/${file}`, clip })
     console.log(`${outDir}/${file}`)
   }
+  // Playground: pick a configured model, send a message, wait for the streamed reply.
+  await page.goto(`${url}/playground`)
+  await page.waitForLoadState('networkidle')
+  await page.locator('button[id^="headlessui-listbox-button"]').first().click()
+  await page.getByRole('option', { name: /GPT-4o Mini/ }).click()
+  await page.fill('input[placeholder="Type your message..."]', 'Write a one-line status update for the search team')
+  await page.click('form button[type=submit]')
+  await page.waitForFunction(() => !document.querySelector('.animate-bounce'), null, { timeout: 15000 })
+  await page.waitForTimeout(1000)
+  await page.screenshot({ path: `${outDir}/ui-playground.png` })
+  console.log(`${outDir}/ui-playground.png`)
   await browser.close()
 })().catch((err) => {
   console.error(err)

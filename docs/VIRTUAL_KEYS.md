@@ -1,408 +1,134 @@
-# Virtual Keys
+# API Keys (Virtual Keys)
 
-Virtual Keys in UltraLLM provide secure, granular access control for your LLM proxy. They offer fine-grained controls beyond basic authentication.
+API keys are issued per user, stored as HMAC-SHA256 hashes, and sent as
+`Authorization: Bearer sk-...`. This page covers what a key can carry today and which of
+those fields are enforced.
 
-## Overview
+| Field | Enforced? |
+|-------|-----------|
+| `permissions` | Yes. `chat_completions` is needed for chat, completions, images, audio and batches; `read_models` for `/v1/models` |
+| `rate_limit_rpm` | Yes. Requests per minute, in memory and per process, default 60 |
+| `expires_at` | Yes. Expired and inactive keys are rejected with 401 |
+| `is_active` | Yes |
+| `rate_limit_tpm` | No. Stored only |
+| `max_budget` | No. Stored only ([#6](https://github.com/goodput-dev/ultrallm/issues/6)); use `/admin/budgets` instead |
+| Model restrictions | No. The `allowed_models` column exists, but nothing can set it and nothing checks it |
 
-Virtual Keys (API keys) enable:
-- **Model Restrictions** - Limit which models/providers a key can access
-- **Budget Controls** - Set per-key spending limits with automatic enforcement
-- **Expiration** - Time-limited access for contractors, trials, or temporary integrations
-- **Usage Quotas** - Rate limits beyond global settings (daily/monthly)
-- **Spend Tracking** - Monitor cost per key for chargebacks and analytics
+Valid permission strings: `read_models`, `chat_completions`, `embeddings`, `admin`,
+`metrics`, `user_management`, `api_key_management`.
 
-## Quick Start
+## Create a key
 
-### Create an API Key
+From the CLI:
 
 ```bash
-# Via CLI
 ./target/release/ultrallm admin create-api-key \
-  --user-email user@example.com \
-  --name "Production API Key" \
-  --allowed-models "gpt-4,gpt-3.5-turbo" \
-  --budget-limit 100.00 \
-  --budget-period monthly
+  --user-email admin@ultrallm.local \
+  --name "prod-backend"
+```
 
-# Via API
+The CLI always grants `read_models`, `chat_completions` and `embeddings` with 60 RPM, and
+it has no flags for budgets, models or expiry.
+
+Through the API (admin JWT or master key):
+
+```bash
 curl -X POST http://localhost:4000/admin/api-keys \
-  -H "Authorization: Bearer ADMIN-TOKEN" \
+  -H "Authorization: Bearer $MASTER_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "user_email": "user@example.com",
-    "name": "Production API Key",
-    "allowed_models": ["gpt-4", "gpt-3.5-turbo"],
-    "budget_limit": 100.00,
-    "budget_period": "monthly",
-    "expires_at": "2025-12-31T23:59:59Z"
+    "user_id": "USER-UUID",
+    "key_name": "prod-backend",
+    "permissions": ["read_models", "chat_completions", "embeddings"],
+    "rate_limit_rpm": 120,
+    "expires_at": "2027-01-01T00:00:00Z"
   }'
 ```
 
-### Response
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `key_name` | string | yes | |
+| `permissions` | string[] | yes | An empty list gives a key that can't call any LLM endpoint |
+| `user_id` | UUID | yes with the master key | Defaults to the caller when a JWT user calls ([#8](https://github.com/goodput-dev/ultrallm/issues/8)) |
+| `rate_limit_rpm` | int | no | Defaults to 60 when unset |
+| `rate_limit_tpm` | int | no | Not enforced |
+| `max_budget` | number | no | Not enforced ([#6](https://github.com/goodput-dev/ultrallm/issues/6)) |
+| `expires_at` | RFC 3339 | no | |
+
+Response (`201`). The `key` is shown only once:
 
 ```json
 {
   "success": true,
   "data": {
-    "id": "key-uuid",
-    "key": "sk-ulite-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-    "name": "Production API Key",
-    "allowed_models": ["gpt-4", "gpt-3.5-turbo"],
-    "budget_limit": 100.00,
-    "current_spend": 0.00,
-    "budget_period": "monthly",
-    "expires_at": "2025-12-31T23:59:59Z",
-    "created_at": "2024-01-15T10:30:00Z"
+    "id": "KEY-UUID",
+    "key": "sk-...",
+    "key_name": "prod-backend",
+    "created_at": "..."
   }
 }
 ```
 
-**Important:** The `key` value is only shown once at creation. Store it securely.
+## Manage keys
 
-## Model Restrictions
+| Endpoint | Description |
+|----------|-------------|
+| `GET /admin/api-keys` | List keys, masked. Query: `user_id`, `page`/`per_page` or `offset`/`limit` |
+| `GET /admin/api-keys/{id}` | One key, masked (no secret) |
+| `DELETE /admin/api-keys/{id}` | Revoke |
+| `POST /key/update` | `{"key": "KEY-UUID", "is_active": false}` to disable or re-enable |
 
-### Basic Restrictions
+There is no endpoint for editing a key's name, permissions or limits after creation, and
+no per-key usage endpoint. The `/admin/*` routes require admin. The LiteLLM-style `/key/*`
+aliases currently do not require admin (see the security warning in
+[LITELLM_MIGRATION.md](LITELLM_MIGRATION.md)).
 
-Limit a key to specific models:
+## Budgets
 
-```json
-{
-  "allowed_models": ["gpt-4", "gpt-3.5-turbo", "claude-3-sonnet"]
-}
-```
-
-### Wildcard Patterns
-
-Use wildcards for flexible restrictions:
-
-```json
-{
-  "allowed_models": [
-    "gpt-*",           // All GPT models
-    "claude-3-*",      // All Claude 3 models
-    "openai/*",        // All OpenAI provider models
-    "anthropic/*"      // All Anthropic provider models
-  ]
-}
-```
-
-### Provider-Level Access
-
-Restrict by provider:
-
-```json
-{
-  "allowed_models": [
-    "openai/*",        // All OpenAI models
-    "groq/*"           // All Groq models
-  ]
-}
-```
-
-### Request Validation
-
-When a restricted key tries to access a disallowed model:
-
-```json
-{
-  "error": {
-    "type": "model_not_allowed",
-    "code": "FORBIDDEN",
-    "message": "Model 'claude-3-opus' is not allowed for this API key",
-    "allowed_models": ["gpt-4", "gpt-3.5-turbo"]
-  }
-}
-```
-
-## Budget Controls
-
-### Setting Budgets
-
-```json
-{
-  "budget_limit": 500.00,        // Maximum spend in USD
-  "budget_period": "monthly"     // daily, weekly, monthly, yearly
-}
-```
-
-### Budget Periods
-
-| Period | Reset Schedule |
-|--------|---------------|
-| `daily` | Midnight UTC |
-| `weekly` | Monday 00:00 UTC |
-| `monthly` | 1st of month 00:00 UTC |
-| `yearly` | January 1st 00:00 UTC |
-
-### Budget Enforcement
-
-When budget is exceeded:
-
-```json
-{
-  "error": {
-    "type": "budget_exceeded",
-    "code": "PAYMENT_REQUIRED",
-    "message": "API key budget limit exceeded",
-    "details": {
-      "budget_limit": 100.00,
-      "current_spend": 100.42,
-      "budget_period": "monthly",
-      "resets_at": "2024-02-01T00:00:00Z"
-    }
-  }
-}
-```
-
-### Soft Budget Alerts
-
-Configure webhook alerts before hard limit:
-
-```yaml
-budget_alerts:
-  - threshold: 0.75   # 75% of budget
-    webhook: "https://your-webhook.com/budget-warning"
-  - threshold: 0.90   # 90% of budget
-    webhook: "https://your-webhook.com/budget-critical"
-```
-
-## Key Expiration
-
-### Setting Expiration
-
-```json
-{
-  "expires_at": "2024-12-31T23:59:59Z"
-}
-```
-
-### Use Cases
-
-- **Trial keys**: 30-day trials for new customers
-- **Contractor access**: Time-bounded for project duration
-- **Rotating keys**: Security best practice
-
-### Expired Key Response
-
-```json
-{
-  "error": {
-    "type": "key_expired",
-    "code": "UNAUTHORIZED",
-    "message": "API key has expired",
-    "expired_at": "2024-01-15T00:00:00Z"
-  }
-}
-```
-
-## Usage Quotas
-
-### Request Limits
-
-```json
-{
-  "rate_limits": {
-    "requests_per_minute": 60,
-    "requests_per_day": 10000,
-    "tokens_per_minute": 100000,
-    "tokens_per_day": 5000000
-  }
-}
-```
-
-### Quota Exceeded Response
-
-```json
-{
-  "error": {
-    "type": "rate_limit_exceeded",
-    "code": "TOO_MANY_REQUESTS",
-    "message": "Daily request limit exceeded",
-    "retry_after": 3600,
-    "limits": {
-      "requests_per_day": 10000,
-      "current_count": 10001
-    }
-  }
-}
-```
-
-## API Reference
-
-### POST /admin/api-keys
-
-Create a new API key.
-
-**Request Body:**
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `user_email` | string | Yes | Owner's email |
-| `name` | string | Yes | Descriptive name |
-| `allowed_models` | array | No | Model restrictions |
-| `budget_limit` | number | No | Maximum spend (USD) |
-| `budget_period` | string | No | daily/weekly/monthly/yearly |
-| `expires_at` | datetime | No | Expiration timestamp |
-| `rate_limits` | object | No | Request/token limits |
-| `metadata` | object | No | Custom metadata |
-
-### GET /admin/api-keys
-
-List all API keys (admin only).
-
-**Query Parameters:**
-
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `user_id` | UUID | Filter by user |
-| `active` | bool | Only active keys |
-| `offset` | int | Pagination |
-| `limit` | int | Page size |
-
-### GET /admin/api-keys/{id}
-
-Get API key details.
-
-### PATCH /admin/api-keys/{id}
-
-Update API key settings.
-
-```json
-{
-  "name": "Updated Name",
-  "allowed_models": ["gpt-4"],
-  "budget_limit": 200.00,
-  "is_active": false
-}
-```
-
-### DELETE /admin/api-keys/{id}
-
-Revoke an API key permanently.
-
-### GET /admin/api-keys/{id}/usage
-
-Get usage statistics for a key.
-
-**Response:**
-
-```json
-{
-  "key_id": "uuid",
-  "period": "2024-01",
-  "requests": 5000,
-  "tokens_input": 2500000,
-  "tokens_output": 1500000,
-  "total_cost": 45.23,
-  "by_model": {
-    "gpt-4": { "requests": 1000, "cost": 35.00 },
-    "gpt-3.5-turbo": { "requests": 4000, "cost": 10.23 }
-  }
-}
-```
-
-## Configuration
-
-### YAML Configuration
-
-```yaml
-api_keys:
-  # Default settings for new keys
-  defaults:
-    budget_period: monthly
-    rate_limits:
-      requests_per_minute: 100
-      tokens_per_minute: 200000
-
-  # Global budget alerts
-  budget_alerts:
-    - threshold: 0.80
-      notify:
-        - email: admin@example.com
-        - webhook: https://alerts.example.com/budget
-
-  # Key rotation settings
-  rotation:
-    enabled: true
-    max_age_days: 90
-    notify_before_expiry_days: 14
-```
-
-### Environment Variables
+Budgets that are actually enforced live in `/admin/budgets` (admin only):
 
 ```bash
-# Default budget for new keys
-ULTRALLM_DEFAULT_KEY_BUDGET=100.00
-ULTRALLM_DEFAULT_BUDGET_PERIOD=monthly
-
-# Rate limit defaults
-ULTRALLM_DEFAULT_RPM=100
-ULTRALLM_DEFAULT_TPM=200000
+curl -X POST http://localhost:4000/admin/budgets \
+  -H "Authorization: Bearer $MASTER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"limit_type": "api_key", "entity_id": "KEY-UUID", "limit_amount": 100.0, "period": "monthly"}'
 ```
 
-## Best Practices
+- `limit_type` can be `global`, `user`, `api_key`, `team`, `organization` or `model`. Only
+  the `global`, `user` and `api_key` budgets are checked on requests.
+- `period` can be `daily`, `weekly`, `monthly` or `total`. `yearly` is accepted but treated
+  as `total`, which never resets.
+- Before each chat request, the check uses a model-independent cost estimate: $0.01 per
+  1K estimated input tokens plus $0.03 per 1K `max_tokens`, where `max_tokens` defaults to
+  500 ([#6](https://github.com/goodput-dev/ultrallm/issues/6)). When a budget
+  is exceeded, the request fails with `402` and a `budget_exceeded` webhook event fires.
+  `alert_threshold` is accepted, but no early-warning alert is sent.
+- `GET /admin/budgets/status` shows current spend. The `/spend/*` analytics endpoints
+  currently return empty results ([#6](https://github.com/goodput-dev/ultrallm/issues/6)).
 
-### Security
+## Errors
 
-1. **Rotate keys regularly** - Set expiration dates and rotate quarterly
-2. **Principle of least privilege** - Restrict models to only what's needed
-3. **Monitor usage** - Set up budget alerts before limits hit
-4. **Use descriptive names** - Include purpose, team, environment
+Errors use the OpenAI shape:
 
-### Cost Control
-
-1. **Set budgets early** - Prevent runaway costs before they happen
-2. **Start conservative** - Begin with lower limits, increase as needed
-3. **Monitor daily** - Review spend dashboards frequently
-4. **Use model restrictions** - Prevent accidental expensive model usage
-
-### Key Management
-
-```bash
-# Example: Create keys for different environments
-# Development - limited budget, all models
-./target/release/ultrallm admin create-api-key \
-  --user-email dev@company.com \
-  --name "Development - All Models" \
-  --budget-limit 50.00 \
-  --budget-period monthly
-
-# Production - higher budget, specific models only
-./target/release/ultrallm admin create-api-key \
-  --user-email prod@company.com \
-  --name "Production - GPT-4 Only" \
-  --allowed-models "gpt-4,gpt-4-turbo" \
-  --budget-limit 1000.00 \
-  --budget-period monthly
-
-# Trial - time-limited
-./target/release/ultrallm admin create-api-key \
-  --user-email trial@customer.com \
-  --name "30-Day Trial" \
-  --budget-limit 10.00 \
-  --expires-in 30d
+```json
+{"error": {"message": "...", "type": "rate_limit_error", "param": null, "code": "429"}}
 ```
+
+| Situation | Status |
+|-----------|--------|
+| Missing, invalid, expired or inactive key | 401 |
+| Missing permission | 403 |
+| RPM exceeded | 429 |
+| Budget exceeded | 402 |
 
 ## Metrics
 
-Virtual key metrics exported to Prometheus:
+No per-key Prometheus metrics are exported. See [TELEMETRY.md](TELEMETRY.md) for the
+metrics that are.
 
-```
-# Requests by key
-ultrallm_key_requests_total{key_id="uuid",model="gpt-4"} 1000
+## See also
 
-# Spend by key
-ultrallm_key_spend_total{key_id="uuid",model="gpt-4"} 35.00
+- [Guardrails](GUARDRAILS.md)
+- [Roadmap](../ROADMAP.md): planned work on key governance
 
-# Budget utilization
-ultrallm_key_budget_utilization{key_id="uuid"} 0.75
-
-# Keys near expiration (days remaining)
-ultrallm_key_expiry_days{key_id="uuid"} 14
-```
-
-## See Also
-
-- [Authentication](../src/proxy/auth/README.md) - JWT and API key auth details
-- [Cost Tracking](../src/proxy/cost/README.md) - Pricing and budget system
-- [Guardrails](GUARDRAILS.md) - Additional per-request controls
+Known bugs in this area are tracked in [#17](https://github.com/goodput-dev/ultrallm/issues/17).

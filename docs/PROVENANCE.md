@@ -1,58 +1,59 @@
 # Supply-Chain Provenance
 
-*Free core. Roadmap W2.*
+*MIT core.*
 
-Every UltraLLM release is signed, recorded in a public transparency log, shipped with an SBOM, and carries a SLSA build-provenance attestation. This lets you prove a binary or image came from this repo's CI and was not tampered with — the failure mode behind the March-2026 LiteLLM PyPI compromise.
+The release workflows sign every artifact with cosign (keyless, recorded in the Rekor transparency log), publish a CycloneDX SBOM, and attach a SLSA build-provenance attestation. With these you can check that a binary or image was built by this repository's CI and has not been altered since.
 
-## What ships with a release
+**No tagged release or container image has been published yet.** Everything below describes what `.github/workflows/release.yml` and `docker.yml` produce when a `v*` tag is pushed. The verification commands apply once releases exist. Until then, build from source.
+
+## What a release contains
+
+`release.yml` builds `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin` and `aarch64-apple-darwin` with the default features (no `enterprise`, no `fips`), then publishes:
 
 | Artifact | Purpose |
 |---|---|
 | `ultrallm-<tag>-<target>.tar.gz` | the binary |
-| `SHA256SUMS.txt` | checksums |
-| `*.sig` + `*.pem` | cosign keyless signature + certificate |
-| `*.cdx.json` | CycloneDX SBOM |
-| SLSA attestation | build provenance (via GitHub attestations) |
+| `SHA256SUMS.txt` | checksums of the tarballs |
+| `ultrallm-<tag>.cdx.json` | one CycloneDX SBOM for the source tree (Syft, via `anchore/sbom-action`) |
+| `<file>.sig` + `<file>.pem` | cosign keyless signature and certificate for each tarball, `SHA256SUMS.txt` and the SBOM |
+| SLSA attestation | build provenance for the tarballs (`actions/attest-build-provenance`), stored in GitHub's attestation store |
 
-Container images (`ghcr.io/...`) are cosign-signed and carry BuildKit provenance + SBOM attestations, with a SLSA attestation pushed to the registry.
+`docker.yml` builds `ghcr.io/goodput-dev/ultrallm` from the default `Dockerfile` for `linux/amd64` and `linux/arm64`, with BuildKit provenance (`mode=max`) and SBOM attestations. It then signs the image digest with cosign and pushes a SLSA attestation to the registry. `Dockerfile.distroless` is not built or published by CI.
 
-## Verify a binary
+## Verify a binary (once releases exist)
 
 ```bash
-ultrallm verify        # prints build identity + the commands below
+ultrallm verify        # prints build version, arch, edition and these commands
 
-# 1. checksum
-sha256sum --check SHA256SUMS.txt
+sha256sum --check --ignore-missing SHA256SUMS.txt
 
-# 2. cosign signature (keyless) — proves the CI identity that built it
 cosign verify-blob \
   --certificate ultrallm-<tag>-<target>.tar.gz.pem \
   --signature   ultrallm-<tag>-<target>.tar.gz.sig \
-  --certificate-identity-regexp 'https://github.com/.*/.github/workflows/release.yml@.*' \
+  --certificate-identity-regexp '^https://github.com/goodput-dev/ultrallm/.github/workflows/release.yml@' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   ultrallm-<tag>-<target>.tar.gz
 
-# 3. SLSA build provenance
-gh attestation verify ultrallm-<tag>-<target>.tar.gz --owner <org>
+gh attestation verify ultrallm-<tag>-<target>.tar.gz --repo goodput-dev/ultrallm
 ```
 
-## Verify an image
+`ultrallm verify` only prints guidance. It does not check anything itself.
+
+## Verify an image (once images exist)
 
 ```bash
-cosign verify ghcr.io/<org>/ultrallm@<digest> \
-  --certificate-identity-regexp 'https://github.com/.*/.github/workflows/docker.yml@.*' \
+cosign verify ghcr.io/goodput-dev/ultrallm@<digest> \
+  --certificate-identity-regexp '^https://github.com/goodput-dev/ultrallm/.github/workflows/docker.yml@' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
-gh attestation verify oci://ghcr.io/<org>/ultrallm@<digest> --owner <org>
+gh attestation verify oci://ghcr.io/goodput-dev/ultrallm@<digest> --repo goodput-dev/ultrallm
 ```
 
 ## SLSA level
 
-Releases carry **SLSA Build Level 2** provenance — built on a hosted service (GitHub
-Actions) with signed, attested provenance. The path to **L3** (isolated/hardened builder +
-SHA-pinned actions) is tracked in [COMPLIANCE_OSSF.md](COMPLIANCE_OSSF.md) and the roadmap.
+The workflows are designed for **SLSA Build Level 2**: they build on a hosted service (GitHub Actions) and produce signed provenance. Reaching L3 needs an isolated builder, such as the SLSA GitHub generator reusable workflow, and commit-SHA pins for every third-party action. Today most actions are pinned by tag (`ossf/scorecard-action` is SHA-pinned, `aquasecurity/trivy-action` floats on `@master`). See [COMPLIANCE_OSSF.md](COMPLIANCE_OSSF.md).
 
 ## CI
 
-See `.github/workflows/release.yml` and `docker.yml`. Provenance steps use least-privilege per-job permissions (`id-token`, `attestations`). Supply-chain posture is additionally scored by [OpenSSF Scorecard](../.github/workflows/scorecard.yml) and gated by `cargo-deny`/`cargo-audit`.
+Provenance steps request only the permissions they need (`id-token: write`, `attestations: write`). Supply-chain posture is also checked by [OpenSSF Scorecard](../.github/workflows/scorecard.yml) and by `cargo-deny` in `ci.yml`, and the pushed image is scanned with Trivy.
 
-> Hardening in progress: third-party actions are tag-pinned; migrating to commit-SHA pins for SLSA L3.
+Known bugs in this area are tracked in [#19](https://github.com/goodput-dev/ultrallm/issues/19).

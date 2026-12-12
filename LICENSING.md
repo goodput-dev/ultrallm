@@ -1,21 +1,17 @@
 # Licensing
 
-UltraLLM is **open-core**. The line is drawn so that it is *natural to organizations and invisible to individuals*: the entire gateway hot path and basic governance are free; only the Day-2 enterprise trust/compliance layer is licensed.
-
-## Two licenses
+UltraLLM uses two licenses.
 
 | Component | Location | License |
 |---|---|---|
-| **Core** — the gateway, 100+ providers, routing, virtual keys, budgets/quotas, caching, SSO baseline, secrets, plugins, observability, and the supply-chain **provenance** of the release itself (signing/SBOM/SLSA) | everything except `src/enterprise/` | **MIT** (`LICENSE`) |
-| **Enterprise Components** — tamper-evident hash-chained audit lineage, the offline license system, and FIPS builds | `src/enterprise/**` and any build with the `enterprise` or `fips` Cargo features | **BSL 1.1** (`LICENSE-BSL`), converts to Apache-2.0 four years after each version's release |
+| Core: the gateway and everything outside `src/enterprise/` | all files except `src/enterprise/` | **MIT** ([LICENSE](LICENSE)) |
+| Enterprise components: the audit-lineage signer and the offline license check | `src/enterprise/**`, and any build with the `enterprise` or `fips` Cargo features | **BSL 1.1** ([LICENSE-BSL](LICENSE-BSL)). Each version converts to Apache-2.0 four years after it is first published. |
 
-## Why source-available (BSL), not closed
-
-Our entire value proposition is **provability** — security and compliance teams must be able to *read* the code that produces tamper-evident audit receipts and handles keys. A closed binary would contradict that. BSL keeps the Enterprise Components fully source-available (you can read, audit, modify, and use them non-production freely) while reserving competing commercial hosting. Internal production use within your own organization is permitted by the Additional Use Grant — see `LICENSE-BSL`.
+The BSL-licensed code is source-available: you may read, copy, modify and redistribute it, and use it outside production. The Additional Use Grant in `LICENSE-BSL` also allows production use, including unrestricted internal use within your organization, except offering it to third parties as a hosted or embedded commercial product that competes with the Licensor's. `LICENSE-BSL` is the authoritative text.
 
 ## Builds
 
-- **Default / community edition** (MIT only): `cargo build --release` — does **not** include the `enterprise` or `fips` features.
-- **Enterprise edition**: `cargo build --release --features "full,enterprise"` (add `,fips` for the FIPS-validated crypto build). Enterprise features additionally require a valid offline license token at runtime (see `docs/AUDIT_LINEAGE.md`).
+- **Default (MIT only):** `cargo build --release`. The default features do not include `enterprise` or `fips`.
+- **Enterprise:** `cargo build --release --features "full,enterprise"`; add `,fips` for the FIPS build. Non-default feature sets currently fail to compile ([#8](https://github.com/goodput-dev/ultrallm/issues/8)). The audit-lineage feature also needs a license token at runtime (see [docs/AUDIT_LINEAGE.md](docs/AUDIT_LINEAGE.md)). FIPS mode does not.
 
-If you need a commercial license or have questions about the Additional Use Grant, contact the maintainers.
+For questions about the Additional Use Grant, open an issue or contact the maintainers.
