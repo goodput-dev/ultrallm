@@ -69,7 +69,7 @@ impl Inbound {
         }
     }
 
-    fn from_chat(self, response: &Value, model: &str) -> Value {
+    fn answer_from_chat(self, response: &Value, model: &str) -> Value {
         match self {
             Inbound::Responses => formats::responses::chat_to_response(response, model),
             Inbound::Messages => formats::anthropic::chat_to_response(response, model),
@@ -163,9 +163,11 @@ async fn handle(state: AppState, headers: HeaderMap, body: Bytes, inbound: Inbou
         .await
     {
         Ok(ctx) => match ctx.response {
-            Some(response) => {
-                (StatusCode::OK, Json(inbound.from_chat(&response, &model))).into_response()
-            }
+            Some(response) => (
+                StatusCode::OK,
+                Json(inbound.answer_from_chat(&response, &model)),
+            )
+                .into_response(),
             None => inbound.error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ctx.error.as_deref().unwrap_or("No response generated"),
