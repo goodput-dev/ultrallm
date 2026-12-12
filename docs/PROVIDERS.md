@@ -3,7 +3,8 @@
 How a LiteLLM `model_list` deployment reaches its provider in ultrallm, and
 what is tested. Every row marked "tested" has a wiremock test of the
 provider's documented wire format that runs the real proxy in-process
-(`tests/provider_openai_compat_test.rs`, `tests/provider_native_test.rs`).
+(`tests/provider_openai_compat_test.rs`, `tests/provider_native_test.rs`,
+`tests/provider_vertex_test.rs`).
 
 ```yaml
 model_list:
@@ -63,6 +64,7 @@ model_list:
 | Azure OpenAI | `azure/` | tested | tested | tested | – | `api-key` or Entra ID Bearer (`azure_ad_token`); `{api_base}/openai/deployments/{deployment}/...?api-version=` (default `2025-02-01-preview`) | AZURE_API_KEY, AZURE_API_BASE, AZURE_API_VERSION, AZURE_AD_TOKEN |
 | Anthropic | `anthropic/` | tested | tested | – | – | `x-api-key`, `anthropic-version: 2023-06-01`; `api_base` with or without `/v1` | ANTHROPIC_API_KEY, ANTHROPIC_API_BASE |
 | AWS Bedrock | `bedrock/`, `bedrock/converse/`, `bedrock/invoke/` | tested (Converse; invoke for `anthropic.*`) | tested (ConverseStream) | tested (Titan, Cohere) | – | SigV4 (or Bedrock API key as Bearer); `aws_bedrock_runtime_endpoint` / `api_base` | AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, AWS_REGION_NAME / AWS_REGION, AWS_BEDROCK_RUNTIME_ENDPOINT, AWS_BEARER_TOKEN_BEDROCK |
+| Vertex AI | `vertex_ai/` | tested (Gemini via the OpenAI-compatible endpoint; Claude via `rawPredict`) | tested (Gemini, Claude `streamRawPredict`) | tested (`:predict`) | – | service-account JSON (`vertex_credentials`, inline or file path) exchanged for a cached OAuth token, `authorized_user` refresh token, or a static access token as `api_key`; `{location}-aiplatform.googleapis.com` (`aiplatform.googleapis.com` for `global`), `api_base` overrides | VERTEXAI_PROJECT / VERTEX_PROJECT / GOOGLE_CLOUD_PROJECT, VERTEXAI_LOCATION / VERTEX_LOCATION, VERTEXAI_CREDENTIALS / GOOGLE_APPLICATION_CREDENTIALS |
 | Gemini (AI Studio) | `gemini/` | tested | via OpenAI SSE | tested | – | OpenAI-compatible endpoint `.../v1beta/openai/`, Bearer | GEMINI_API_KEY, GEMINI_API_BASE |
 | Cohere | `cohere_chat/`, `cohere/` | tested (v2) | tested | tested (v2) | tested (v2) | Bearer, `https://api.cohere.com` | COHERE_API_KEY, CO_API_KEY |
 | Ollama | `ollama_chat/`, `ollama/` | tested (`/api/chat`) | tested (NDJSON) | tested (`/api/embed`) | – | none (Bearer if `api_key`), default `http://localhost:11434` | OLLAMA_API_BASE, OLLAMA_API_KEY |
@@ -84,7 +86,10 @@ sambanova, voyage, jina, ...) are not covered by these tests.
 
 ## Known gaps
 
-- Vertex AI service-account auth (in progress).
+- Vertex AI: no metadata-server / workload-identity credentials (use a key
+  file or an access token); Gemini uses the OpenAI-compatible endpoint, not
+  native `generateContent`; Model Garden models other than Gemini / Claude
+  go through the OpenAI-compatible endpoint untested.
 - Bedrock: `invoke/` streaming, non-Anthropic `invoke/` bodies, guardrails,
   AWS profiles / role assumption / web identity.
 - Ollama: `ollama/` uses `/api/chat` like `ollama_chat/` (LiteLLM uses

@@ -25,7 +25,9 @@
 //!   OpenAI chunks produce an error instead of being dropped.
 //! - `cohere`: Cohere v2 chat SSE (`content-delta`, `tool-call-*`, `message-end`).
 //! - `bedrock`: ConverseStream AWS event-stream frames (binary, CRC-checked).
-//! - `sagemaker`, `vertex_ai`, `replicate`, `watsonx`,
+//! - `vertex_ai`: OpenAI SSE (Gemini via the OpenAI-compatible endpoint) or
+//!   Anthropic events (Claude via streamRawPredict), detected from the first event.
+//! - `sagemaker`, `replicate`, `watsonx`,
 //!   `huggingface`, `oracle_oci`: rejected with an error (native formats that
 //!   are not translated here).
 //!
@@ -44,7 +46,6 @@ use crate::providers::anthropic::{anthropic_usage_to_openai, map_stop_reason};
 /// Providers whose streaming wire format is not translated here.
 const UNSUPPORTED_NATIVE: &[&str] = &[
     "sagemaker",
-    "vertex_ai",
     "replicate",
     "watsonx",
     "huggingface",
@@ -109,6 +110,7 @@ fn select_format(
     Ok(match p.as_str() {
         "anthropic" => (sse, Box::new(AnthropicTranslator::new(model, None))),
         "cohere" => (sse, Box::new(CohereTranslator::new(model))),
+        "vertex_ai" => (sse, Box::new(SniffTranslator::new(provider, model))),
         "bedrock" => (
             Framing::EventStream(crate::providers::bedrock::EventStreamDecoder::default()),
             Box::new(BedrockTranslator::new(model)),
@@ -980,6 +982,59 @@ impl Translate for OpenAiTranslator {
 
     fn is_done(&self) -> bool {
         self.done
+    }
+}
+
+// ----- Vertex (OpenAI or Anthropic, by first event) -----------------------------
+
+/// Picks the Anthropic translator when the first event is `message_start`,
+/// else the OpenAI-compatible one.
+pub(crate) struct SniffTranslator {
+    provider: String,
+    model: String,
+    inner: Option<Box<dyn Translate>>,
+}
+
+impl SniffTranslator {
+    pub fn new(provider: &str, model: &str) -> Self {
+        Self {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            inner: None,
+        }
+    }
+}
+
+impl Translate for SniffTranslator {
+    fn value(&mut self, event: Option<&str>, v: Value, out: &mut Vec<Value>) -> Result<()> {
+        if self.inner.is_none() {
+            let anthropic =
+                event == Some("message_start") || str_of(&v, "type") == Some("message_start");
+            self.inner = Some(if anthropic {
+                Box::new(AnthropicTranslator::new(&self.model, None))
+            } else {
+                Box::new(OpenAiTranslator::new(&self.provider, &self.model))
+            });
+        }
+        self.inner.as_mut().unwrap().value(event, v, out)
+    }
+
+    fn done_marker(&mut self, out: &mut Vec<Value>) -> Result<()> {
+        match self.inner.as_mut() {
+            Some(t) => t.done_marker(out),
+            None => Err(anyhow!("{} stream ended before any event", self.provider)),
+        }
+    }
+
+    fn finish(&mut self, out: &mut Vec<Value>) -> Result<()> {
+        match self.inner.as_mut() {
+            Some(t) => t.finish(out),
+            None => Err(anyhow!("{} stream ended before any event", self.provider)),
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.inner.as_ref().is_some_and(|t| t.is_done())
     }
 }
 
@@ -1864,7 +1919,7 @@ mod tests {
     #[test]
     fn unsupported_native_providers_error() {
         assert!(select_format("sagemaker", "", "m").is_err());
-        assert!(select_format("vertex_ai", "", "m").is_err());
+        assert!(select_format("vertex_ai", "text/event-stream", "m").is_ok());
         assert!(select_format("bedrock", "", "m").is_ok());
         assert!(select_format("cohere", "text/event-stream", "m").is_ok());
         assert!(select_format("groq", "text/event-stream", "m").is_ok());

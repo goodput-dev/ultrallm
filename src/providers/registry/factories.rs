@@ -362,34 +362,18 @@ impl ProviderFactoryTrait for VertexAIProviderFactory {
     }
 
     fn prefixes(&self) -> &'static [&'static str] {
-        &["vertex_ai/"]
+        &["vertex_ai/", "vertex_ai_beta/"]
     }
 
     fn create(&self, config: &ProviderConfig) -> Result<Arc<dyn ProviderTrait>> {
-        let access_token = config
-            .api_key
-            .clone()
-            .ok_or_else(|| anyhow!("Access token required for Vertex AI provider"))?;
-        let project_id = config
-            .vertex_project
-            .clone()
-            .or_else(|| config.param_str("project_id"))
-            .ok_or_else(|| anyhow!("vertex_project required for Vertex AI provider"))?;
-        let location = config
-            .vertex_location
-            .clone()
-            .or_else(|| config.param_str("location"))
-            .unwrap_or_else(|| "us-central1".to_string());
-
-        let provider =
-            VertexAIProvider::from_model_string(&config.model, project_id, location, access_token)?;
-        Ok(Arc::new(provider))
+        Ok(Arc::new(VertexAIProvider::from_config(config)?))
     }
 
     fn requirements(&self) -> ProviderRequirements {
-        ProviderRequirements::api_key_required()
-            .with_param("project_id", Requirement::Required)
-            .with_param("location", Requirement::Optional)
+        ProviderRequirements::default()
+            .with_param("vertex_project", Requirement::Optional)
+            .with_param("vertex_location", Requirement::Optional)
+            .with_param("vertex_credentials", Requirement::Optional)
     }
 }
 
