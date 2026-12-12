@@ -268,13 +268,20 @@ impl ModelCostMap {
         if model.is_empty() {
             return None;
         }
-        if let Some(e) = self.entries.get(model) {
-            return Some(e.clone());
-        }
-        if let Some(hint) = provider_hint.filter(|h| !h.is_empty()) {
+        let hint = provider_hint.filter(|h| !h.is_empty());
+        if let Some(hint) = hint {
+            // With a provider hint, `<hint>/<model>` wins, and a bare entry is only
+            // used if it belongs to the hinted provider.
             if let Some(e) = self.entries.get(&format!("{hint}/{model}")) {
                 return Some(e.clone());
             }
+            if let Some(e) = self.entries.get(model) {
+                if matches_family(e, hint) {
+                    return Some(e.clone());
+                }
+            }
+        } else if let Some(e) = self.entries.get(model) {
+            return Some(e.clone());
         }
         let (prefix, mut rest) = model.split_once('/')?;
         let family = provider_hint.unwrap_or(prefix);
@@ -817,6 +824,9 @@ mod tests {
             map.lookup("gemini-2.5-pro", Some("gemini")).unwrap().key,
             "gemini/gemini-2.5-pro"
         );
+        // A hint from another provider does not borrow the bare entry.
+        assert!(map.lookup("gpt-4o", Some("hosted_vllm")).is_none());
+        assert_eq!(map.lookup("gpt-4o", Some("openai")).unwrap().key, "gpt-4o");
         // A different provider's model of the same name is not borrowed.
         assert!(map.lookup("together_ai/gpt-4o", None).is_none());
         assert!(map.lookup("my-company/internal-model", None).is_none());

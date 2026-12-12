@@ -228,11 +228,11 @@ pub fn group_info(name: &str, deployments: &[&ModelConfig]) -> Value {
     let infos: Vec<Value> = deployments
         .iter()
         .map(|d| deployment_model_info(d))
-        .collect();
+        .collect::<Vec<Value>>();
     let mut providers: Vec<String> = infos
         .iter()
         .filter_map(|i| i.get("litellm_provider").and_then(Value::as_str))
-        .map(|p| provider_family(p))
+        .map(provider_family)
         .collect();
     providers.sort();
     providers.dedup();

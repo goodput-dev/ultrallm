@@ -17,9 +17,18 @@ pub struct CostCalculator {
     _private: (),
 }
 
-fn overrides_for_provider(provider: &str) -> CostOverrides {
+/// Uses `provider` as a lookup hint when the map knows the model under that provider,
+/// and ignores it otherwise (callers pass loose provider names like `azure_openai`).
+fn overrides_for_provider(model: &str, provider: &str) -> CostOverrides {
+    let hint = Some(provider.to_string())
+        .filter(|p| !p.is_empty() && p != "unknown")
+        .filter(|p| {
+            model_map::ModelCostMap::embedded()
+                .lookup(model, Some(p))
+                .is_some()
+        });
     CostOverrides {
-        provider: Some(provider.to_string()).filter(|p| !p.is_empty() && p != "unknown"),
+        provider: hint,
         ..Default::default()
     }
 }
@@ -57,7 +66,7 @@ impl CostCalculator {
             "completion_tokens_details": {"reasoning_tokens": get("reasoning_tokens")},
         });
         let breakdown =
-            model_map::breakdown_for_usage(model, &usage, &overrides_for_provider(provider));
+            model_map::breakdown_for_usage(model, &usage, &overrides_for_provider(model, provider));
 
         let mut cost_breakdown = HashMap::new();
         cost_breakdown.insert("input_tokens".to_string(), breakdown.input_cost);
@@ -109,14 +118,14 @@ impl CostCalculator {
             model,
             estimated_input_tokens as u64,
             Some(estimated_output_tokens as u64),
-            &overrides_for_provider(provider),
+            &overrides_for_provider(model, provider),
         ))
     }
 
     /// Per-token input and output prices for a model; `(0.0, 0.0)` when unknown.
     pub async fn get_model_pricing_info(&self, model: &str, provider: &str) -> Result<(f64, f64)> {
         Ok(
-            model_map::resolve_pricing(model, &overrides_for_provider(provider))
+            model_map::resolve_pricing(model, &overrides_for_provider(model, provider))
                 .map(|e| {
                     (
                         e.input_cost_per_token.unwrap_or(0.0),
