@@ -499,7 +499,7 @@ async fn provider_passthrough(
     let prefix = format!("/{}/", route.prefix);
     let mut sub = path.strip_prefix(&prefix).unwrap_or("").to_string();
     let base_has_path = reqwest::Url::parse(&base)
-        .map(|u| u.path().trim_matches('/').len() > 0)
+        .map(|u| !u.path().trim_matches('/').is_empty())
         .unwrap_or(false);
     if route.default_v1 && !base_has_path && !sub.starts_with("v1/") && sub != "v1" {
         sub = format!("v1/{sub}");

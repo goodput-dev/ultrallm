@@ -387,10 +387,8 @@ async fn gemini_route_accepts_the_key_query_parameter() {
     let h = Harness::start().await;
     let path = "/v1beta/models/gemini-1.5-flash:generateContent";
     let resp = h
-        .req(
-            reqwest::Method::POST,
-            &format!("/gemini{path}?alt=sse&key={}", h.user_key),
-        )
+        .req(reqwest::Method::POST, &format!("/gemini{path}"))
+        .query(&[("alt", "sse"), ("key", h.user_key.as_str())])
         .json(&json!({"contents": []}))
         .send()
         .await
