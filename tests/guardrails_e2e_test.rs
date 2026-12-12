@@ -313,7 +313,7 @@ async fn post_call_masks_and_blocks_response() {
         "reach me at <EMAIL_ADDRESS>"
     );
     let (status, body) = env
-        .chat(json!("hi"), json!({"guardrails": ["schema"]}))
+        .chat(json!("hi, json please"), json!({"guardrails": ["schema"]}))
         .await;
     assert_eq!(status, 400, "{body}");
     assert!(error_message(&body).contains("schema"));
