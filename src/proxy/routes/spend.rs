@@ -336,7 +336,10 @@ pub async fn get_model_pricing(
             let error = ErrorResponse::new(
                 "model_not_found",
                 "NOT_FOUND",
-                format!("No pricing for model '{}' in the model cost map", query.model),
+                format!(
+                    "No pricing for model '{}' in the model cost map",
+                    query.model
+                ),
             );
             (StatusCode::NOT_FOUND, Json(error)).into_response()
         }

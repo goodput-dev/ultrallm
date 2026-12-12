@@ -26,15 +26,14 @@ struct LegacyPricing {
 
 /// The legacy table as cost-map entries (mode `chat`), keyed by bare model name.
 pub fn legacy_entries() -> Vec<ModelCostEntry> {
-    let rows: Vec<LegacyPricing> = match serde_json::from_str(include_str!(
-        "../../../data/pricing.json"
-    )) {
-        Ok(rows) => rows,
-        Err(e) => {
-            tracing::error!("data/pricing.json does not parse: {e}");
-            return Vec::new();
-        }
-    };
+    let rows: Vec<LegacyPricing> =
+        match serde_json::from_str(include_str!("../../../data/pricing.json")) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::error!("data/pricing.json does not parse: {e}");
+                return Vec::new();
+            }
+        };
     rows.into_iter()
         .map(|r| {
             let mut supports = BTreeMap::new();

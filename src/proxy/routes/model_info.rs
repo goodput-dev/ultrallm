@@ -242,7 +242,9 @@ pub fn group_info(name: &str, deployments: &[&ModelConfig]) -> Value {
         infos
             .iter()
             .filter_map(|i| as_f64(i.get(f)))
-            .fold(None, |acc: Option<f64>, x| Some(acc.map_or(x, |a| a.max(x))))
+            .fold(None, |acc: Option<f64>, x| {
+                Some(acc.map_or(x, |a| a.max(x)))
+            })
     };
     let mode = infos
         .iter()
@@ -253,7 +255,10 @@ pub fn group_info(name: &str, deployments: &[&ModelConfig]) -> Value {
     out.insert("model_group".into(), json!(name));
     out.insert("providers".into(), json!(providers));
     out.insert("max_input_tokens".into(), json!(min_u("max_input_tokens")));
-    out.insert("max_output_tokens".into(), json!(min_u("max_output_tokens")));
+    out.insert(
+        "max_output_tokens".into(),
+        json!(min_u("max_output_tokens")),
+    );
     out.insert(
         "input_cost_per_token".into(),
         json!(max_f("input_cost_per_token")),
@@ -312,7 +317,10 @@ mod tests {
 
     fn dep(name: &str, model: &str) -> ModelConfig {
         let mut additional_params = std::collections::HashMap::new();
-        additional_params.insert("vertex_credentials".into(), json!("{\"private_key\":\"x\"}"));
+        additional_params.insert(
+            "vertex_credentials".into(),
+            json!("{\"private_key\":\"x\"}"),
+        );
         additional_params.insert("azure_ad_token".into(), json!("tok"));
         additional_params.insert("max_tokens".into(), json!(77));
         ModelConfig {
@@ -339,7 +347,16 @@ mod tests {
         let d = dep("gpt", "openai/gpt-4o");
         let p = redacted_litellm_params(&d);
         let s = p.to_string();
-        for secret in ["sk-secret", "AKIA", "shh", "sess", "private_key", "tok\"", "pass", "abc"] {
+        for secret in [
+            "sk-secret",
+            "AKIA",
+            "shh",
+            "sess",
+            "private_key",
+            "tok\"",
+            "pass",
+            "abc",
+        ] {
             assert!(!s.contains(secret), "{secret} leaked in {s}");
         }
         assert_eq!(p["model"], "openai/gpt-4o");

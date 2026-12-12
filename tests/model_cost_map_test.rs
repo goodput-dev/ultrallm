@@ -7,7 +7,9 @@
 
 use reqwest::Client;
 use serde_json::{json, Value};
-use ultrallm::proxy::config::{LiteLLMParams, ModelConfig, PoolConfig, ProxyConfig, RouterSettings};
+use ultrallm::proxy::config::{
+    LiteLLMParams, ModelConfig, PoolConfig, ProxyConfig, RouterSettings,
+};
 use ultrallm::proxy::cost::model_map;
 use ultrallm::proxy::server::ProxyServer;
 use wiremock::matchers::{method, path};
@@ -208,7 +210,12 @@ async fn model_info_endpoints() {
     let upstream_key = random_secret("sk-upstream");
     let (base, key) = start(
         vec![
-            deployment("chat", "openai/gpt-4o", "https://api.example.com/v1", &upstream_key),
+            deployment(
+                "chat",
+                "openai/gpt-4o",
+                "https://api.example.com/v1",
+                &upstream_key,
+            ),
             deployment(
                 "chat",
                 "openai/gpt-4o-mini",
@@ -222,7 +229,11 @@ async fn model_info_endpoints() {
     let client = Client::new();
 
     // Credentials are required.
-    let resp = client.get(format!("{base}/model/info")).send().await.unwrap();
+    let resp = client
+        .get(format!("{base}/model/info"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status(), 401);
 
     for p in ["/model/info", "/v1/model/info"] {
@@ -283,7 +294,11 @@ async fn model_info_endpoints() {
         .unwrap();
     assert_eq!(
         body["data"]["input_cost_per_token"],
-        json!(model_map::model_info("gpt-4o").unwrap().input_cost_per_token)
+        json!(
+            model_map::model_info("gpt-4o")
+                .unwrap()
+                .input_cost_per_token
+        )
     );
     let resp = client
         .get(format!("{base}/pricing/model?model=acme/nothing"))

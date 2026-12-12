@@ -377,7 +377,10 @@ pub fn model_info(model: &str) -> Option<ModelCostEntry> {
 /// The effective pricing for a deployment model: the map entry (looked up by
 /// `base_model` first when set) with the overrides applied. `None`, with a one-time
 /// warning, when neither the map nor the overrides price the model.
-pub fn resolve_pricing(deployment_model: &str, overrides: &CostOverrides) -> Option<ModelCostEntry> {
+pub fn resolve_pricing(
+    deployment_model: &str,
+    overrides: &CostOverrides,
+) -> Option<ModelCostEntry> {
     let map = ModelCostMap::embedded();
     let hint = overrides.provider.as_deref();
     let found = overrides
@@ -475,8 +478,8 @@ impl UsageTokens {
             let input = u64_at(usage, &["input_tokens"]).unwrap_or(0);
             let responses_cached =
                 u64_at(usage, &["input_tokens_details", "cached_tokens"]).unwrap_or(0);
-            let reasoning = u64_at(usage, &["output_tokens_details", "reasoning_tokens"])
-                .unwrap_or(reasoning);
+            let reasoning =
+                u64_at(usage, &["output_tokens_details", "reasoning_tokens"]).unwrap_or(reasoning);
             if responses_cached > 0 {
                 // Responses API: input_tokens includes cached tokens.
                 Self {
@@ -784,7 +787,10 @@ mod tests {
         let map = ModelCostMap::embedded();
         assert_eq!(map.lookup("openai/gpt-4o", None).unwrap().key, "gpt-4o");
         assert_eq!(map.lookup("gpt-4o", None).unwrap().key, "gpt-4o");
-        assert_eq!(map.lookup("azure/gpt-4o", None).unwrap().key, "azure/gpt-4o");
+        assert_eq!(
+            map.lookup("azure/gpt-4o", None).unwrap().key,
+            "azure/gpt-4o"
+        );
         let bedrock = map
             .lookup("bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0", None)
             .unwrap();
@@ -917,11 +923,14 @@ mod tests {
         assert!(approx(b.input_cost, 400.0 * i));
         assert!(approx(b.cache_read_cost, 600.0 * c));
         assert!(approx(b.total, 400.0 * i + 600.0 * c + 100.0 * o));
-        assert!(b.total < cost_for_usage(
-            "gpt-4o",
-            &json!({"prompt_tokens": 1000, "completion_tokens": 100}),
-            &CostOverrides::default()
-        ));
+        assert!(
+            b.total
+                < cost_for_usage(
+                    "gpt-4o",
+                    &json!({"prompt_tokens": 1000, "completion_tokens": 100}),
+                    &CostOverrides::default()
+                )
+        );
     }
 
     #[test]
@@ -943,7 +952,11 @@ mod tests {
         assert!(approx(c, expected), "{c} vs {expected}");
         // The same usage after UltraLLM's OpenAI translation (prompt_tokens includes them).
         let translated = crate::providers::anthropic::anthropic_usage_to_openai(&native);
-        let c = cost_for_usage("anthropic/claude-sonnet-4-5", &translated, &Default::default());
+        let c = cost_for_usage(
+            "anthropic/claude-sonnet-4-5",
+            &translated,
+            &Default::default(),
+        );
         assert!(approx(c, expected), "{c} vs {expected}");
     }
 
