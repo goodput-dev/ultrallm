@@ -19,11 +19,11 @@ Which supply-chain and project-health checks are in place, and which still need 
 
 Each ignore is scoped to one advisory ID:
 
-- `RUSTSEC-2026-0543`: chrono is marked *unmaintained* (informational, no patched version). It is a direct dependency and is also pulled in by sqlx and samael.
+- `RUSTSEC-2026-0543`: chrono is marked *unmaintained* (informational, no patched version). It is a direct dependency and is also pulled in by sqlx.
 - `RUSTSEC-2025-0119` (number_prefix) and `RUSTSEC-2024-0436` (paste): *unmaintained*, pulled in through `tokenizers` / `hf-hub` (`local-embeddings`).
 - `RUSTSEC-2025-0134` (rustls-pemfile): *unmaintained*, pulled in through `axum-server` and `qdrant-client`.
 
-The unused `openidconnect` crate was removed (OIDC is implemented over `reqwest` in `src/proxy/auth/sso/oidc.rs`). `serde_yaml` was replaced by `serde-saphyr`, and `jsonwebtoken` 12, `sqlx` 0.9 and `ed25519-dalek` 3 are current. Removing the unused `samael`, `zip` and `tracing-opentelemetry` dependencies is tracked in [#4](https://github.com/goodput-dev/ultrallm/issues/4).
+The unused `openidconnect` crate was removed (OIDC is implemented over `reqwest` in `src/proxy/auth/sso/oidc.rs`). `serde_yaml` was replaced by `serde-saphyr`, and `jsonwebtoken` 12, `sqlx` 0.9 and `ed25519-dalek` 3 are current. The unused `samael` crate was removed, which also drops the `libxmlsec1` system dependency; `zip` stays because it unifies the version `utoipa-swagger-ui`'s build script uses, and `tracing-opentelemetry` is kept for the OTLP trace exporter.
 
 ## SLSA
 

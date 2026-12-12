@@ -12,12 +12,12 @@ Releases start at [v0.1.0](https://github.com/goodput-dev/ultrallm/releases/tag/
 
 | Target | Features |
 |---|---|
-| `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | default (`full`); links `libxmlsec1` dynamically |
-| `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | `full` minus `sso-saml` and `local-embeddings`, plus `vendored-openssl`; fully static |
-| `aarch64-apple-darwin` | `full` minus `sso-saml` |
-| `x86_64-apple-darwin` | `full` minus `sso-saml` and `local-embeddings` |
+| `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | default (`full`) |
+| `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | `full` minus `local-embeddings`, plus `vendored-openssl`; fully static |
+| `aarch64-apple-darwin` | `full` |
+| `x86_64-apple-darwin` | `full` minus `local-embeddings` |
 
-`sso-saml` only adds the `samael` crate (and with it `libxmlsec1`); the SAML handler itself is part of every server build. It then publishes:
+SAML SSO is part of every server build (`sso-saml` is kept as a no-op feature). It then publishes:
 
 | Artifact | Purpose |
 |---|---|

@@ -7,8 +7,8 @@
 #   ULTRALLM_VERSION   Release tag to install, e.g. v0.1.0 (default: the latest release)
 #   INSTALL_DIR        Where to put the binary (default: ~/.local/bin)
 #   ULTRALLM_LIBC      Linux only: "musl" (default; static, no system libraries needed, no
-#                      local ONNX embeddings) or "gnu" (the full default build; needs
-#                      libxmlsec1-openssl at runtime)
+#                      local ONNX embeddings) or "gnu" (the full default build; v0.1.0's
+#                      gnu build also needs libxmlsec1-openssl at runtime)
 #   ULTRALLM_DOWNLOAD_URL  Base URL holding the release archives (default: the GitHub
 #                      release for the tag). For mirrors and testing.
 #
@@ -141,7 +141,10 @@ main() {
     *) say "Note: $install_dir is not on your PATH. Add it with: export PATH=\"$install_dir:\$PATH\"" ;;
   esac
   case "$target" in
-    *-linux-gnu) say "Note: the gnu build needs libxmlsec1-openssl (Debian/Ubuntu: apt install libxmlsec1-openssl)." ;;
+    *-linux-gnu)
+      if [ "$tag" = "v0.1.0" ]; then
+        say "Note: the v0.1.0 gnu build needs libxmlsec1-openssl (Debian/Ubuntu: apt install libxmlsec1-openssl)."
+      fi ;;
   esac
   "$install_dir/$BIN" --version >&2 || true
 }
