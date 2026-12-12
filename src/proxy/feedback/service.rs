@@ -266,6 +266,11 @@ impl FeedbackService {
         self.repository.create_episode(episode).await
     }
 
+    /// Get an episode by ID
+    pub async fn get_episode(&self, episode_id: Uuid) -> Result<Option<Episode>> {
+        self.repository.get_episode(episode_id).await
+    }
+
     /// Add inference to episode
     pub async fn add_to_episode(&self, episode_id: Uuid, inference_id: Uuid) -> Result<Episode> {
         let mut episode = self
