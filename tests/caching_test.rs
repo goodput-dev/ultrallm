@@ -250,7 +250,7 @@ impl Gateway {
             .register(
                 format!("{name}@example.com"),
                 name.to_string(),
-                random_secret("pw"),
+                uuid::Uuid::new_v4().simple().to_string(),
                 false,
             )
             .await
