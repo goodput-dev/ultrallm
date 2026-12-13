@@ -48,6 +48,7 @@ async fn execute_completion(
         api_key: options.api_key.clone(),
         api_base: None,
         additional_params: HashMap::new(),
+        ..Default::default()
     };
 
     // Create provider instance

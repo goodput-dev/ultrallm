@@ -160,6 +160,7 @@ async fn execute_completion(
         api_key,
         api_base: None,
         additional_params: HashMap::new(),
+        ..Default::default()
     };
 
     // Create provider instance
@@ -311,6 +312,7 @@ async fn execute_embedding(
         api_key,
         api_base: None,
         additional_params: HashMap::new(),
+        ..Default::default()
     };
 
     // Create provider instance
