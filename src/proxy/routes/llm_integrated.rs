@@ -522,10 +522,20 @@ pub async fn chat_completions_integrated(
                         event.start_time = SystemTime::now()
                             .checked_sub(start_time.elapsed())
                             .unwrap_or_else(SystemTime::now);
+                        let deployment = state
+                            .router
+                            .models()
+                            .iter()
+                            .find(|d| {
+                                crate::proxy::router::ModelRouter::deployment_id_of(d)
+                                    == route_result.deployment_id
+                            })
+                            .cloned();
                         return tap_sse_response(
                             sse_response,
                             state.observability.clone(),
                             Some(state.cost_service.clone()),
+                            deployment,
                             event,
                             start_time,
                         );
