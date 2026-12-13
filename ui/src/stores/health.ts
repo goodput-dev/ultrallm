@@ -37,14 +37,16 @@ export const useHealthStore = defineStore('health', () => {
   )
 
   const uptimeFormatted = computed(() => {
-    if (!systemHealth.value) return 'N/A'
-    const seconds = systemHealth.value.uptime_seconds
+    const seconds = systemHealth.value?.uptime_seconds
+    // Older servers sent no uptime_seconds; never render NaN.
+    if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return 'N/A'
     const days = Math.floor(seconds / 86400)
     const hours = Math.floor((seconds % 86400) / 3600)
     const minutes = Math.floor((seconds % 3600) / 60)
     if (days > 0) return `${days}d ${hours}h ${minutes}m`
     if (hours > 0) return `${hours}h ${minutes}m`
-    return `${minutes}m`
+    if (minutes > 0) return `${minutes}m`
+    return `${Math.floor(seconds)}s`
   })
 
   const averageLatency = computed(() => {
@@ -59,7 +61,18 @@ export const useHealthStore = defineStore('health', () => {
     loading.value = true
     error.value = null
     try {
-      systemHealth.value = await api.getHealth()
+      // /health has no database field; /ready reports the database check.
+      const [health, ready] = await Promise.all([
+        api.getHealth(),
+        api.getReady().catch(() => null),
+      ])
+      const dbCheck = ready?.checks?.database
+      systemHealth.value = {
+        ...health,
+        providers: health.providers ?? [],
+        database:
+          health.database ?? (dbCheck === undefined ? undefined : dbCheck ? 'connected' : 'disconnected'),
+      } as HealthStatus
       lastRefresh.value = new Date()
       return true
     } catch (e) {
