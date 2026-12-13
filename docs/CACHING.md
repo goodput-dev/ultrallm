@@ -7,11 +7,12 @@ Qdrant). This page describes what the server does today.
 
 ## What is cached
 
-<<<<<<< HEAD
-- **Endpoint:** `POST /v1/chat/completions`, streaming and non-streaming. Other endpoints
-  (`/v1/completions`, `/v1/embeddings`, `/v1/messages`, `/v1/responses`, audio, images,
-  rerank, ...) are not cached, whatever `supported_call_types` says (a startup warning
-  lists the call types that are not cached).
+- **Endpoints:** `POST /v1/chat/completions`, streaming and non-streaming, and
+  non-streaming `POST /v1/responses` and `POST /v1/messages` (translated to chat
+  completions first, so they share entries with identical chat requests). Other endpoints
+  (`/v1/completions`, embeddings, audio, images, rerank, streaming Responses and Messages,
+  ...) are not cached, whatever `supported_call_types` says (a startup warning lists the
+  call types that are not cached).
 - **Streaming:** a streaming request is answered from the cache with a replayed SSE stream
   (`chat.completion.chunk` events: role, content and tool calls in one chunk, then the
   `finish_reason`, then `usage` when `stream_options.include_usage` is set, then
@@ -24,23 +25,6 @@ Qdrant). This page describes what the server does today.
   0, and the provider is not called. Budgets are checked before the cache lookup, so a
   caller over budget is refused even when the answer is cached. Spend is not recorded for
   hits.
-=======
-- **Endpoints:** non-streaming `POST /v1/chat/completions`, and non-streaming
-  `POST /v1/responses` and `POST /v1/messages` (which are translated to chat completions
-  first, so they share entries with identical chat requests). Streaming requests and all
-  other endpoints (`/v1/completions`, embeddings, ...) bypass the cache.
-- **Key:** SHA-256 over the requested model name, the full `messages` array and these
-  parameters when present: `temperature`, `max_tokens`, `top_p`, `frequency_penalty`,
-  `presence_penalty`, `stop`, `n`, `seed`. Keys look like `ultrallm:chat:<hex>`
-  (`src/proxy/cache/key.rs`).
-- **Exact match only.** There is no semantic (similarity) matching in the server.
-- The key does not include the caller's user, team or API key, so cached responses are
-  shared by everyone who sends the same request to the same model.
-
-On a cache hit the response is returned immediately and the remaining pipeline stages
-(budget check and update, cost calculation, callbacks, request logging, webhooks, output
-guardrails) are skipped (`src/proxy/pipeline/mod.rs`, `ShortCircuit`).
->>>>>>> origin/main
 
 ## Configuration
 
