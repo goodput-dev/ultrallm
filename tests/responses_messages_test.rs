@@ -139,7 +139,7 @@ impl Harness {
             .register(
                 "user@example.com".into(),
                 "user".into(),
-                random_secret("pw"),
+                uuid::Uuid::new_v4().simple().to_string().repeat(2),
                 false,
             )
             .await
