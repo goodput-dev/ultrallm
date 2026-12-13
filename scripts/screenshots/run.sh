@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerate every README capture in docs/assets/.
+# Regenerate every capture in docs/assets/ (the README and the docs site use them).
 # Needs: target/release/ultrallm (or ULTRALLM_BIN), a simllm release build next to this
 # repo (or SIMLLM_BIN), curl, jq, script(1), python3, node, `npm ci` in ui/, and the
 # playwright npm package on NODE_PATH. Ports 59081 (simllm), 59400 (ultrallm) and
@@ -16,6 +16,7 @@ bash scripts/screenshots/server.sh
 bash scripts/screenshots/streaming.sh
 bash scripts/screenshots/doctor.sh
 bash scripts/screenshots/keys.sh
+bash scripts/screenshots/cli.sh
 bash scripts/screenshots/ui.sh
 if [ -n "${ULTRALLM_ENTERPRISE_BIN:-}" ]; then
   ULTRALLM_BIN="$ULTRALLM_ENTERPRISE_BIN" bash scripts/screenshots/audit.sh
