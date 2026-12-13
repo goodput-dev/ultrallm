@@ -873,6 +873,7 @@ mod tests {
             supports_streaming: None,
             supports_function_calling: None,
             supports_vision: None,
+            ..Default::default()
         };
         let d = deployment("openai/gpt-4o", json!({}), Some(info.clone()));
         let o = CostOverrides::from_deployment(&d);
