@@ -87,6 +87,25 @@ impl BatchProcessor {
     }
 }
 
+/// Why a batch line can't run, or `None` if it targets the batch endpoint with POST.
+/// The URL may carry a query string, which is ignored for the comparison.
+fn line_target_error(item: &BatchRequestItem, endpoint: &str) -> Option<String> {
+    if !item.method.eq_ignore_ascii_case("POST") {
+        return Some(format!(
+            "method must be POST, got {}",
+            item.method.chars().take(16).collect::<String>()
+        ));
+    }
+    let path = item.url.split('?').next().unwrap_or_default();
+    if path != endpoint {
+        return Some(format!(
+            "url must be the batch endpoint {endpoint}, got {}",
+            item.url.chars().take(128).collect::<String>()
+        ));
+    }
+    None
+}
+
 /// Process a single batch job
 async fn process_batch(
     database: Arc<dyn DatabaseAdapter>,
@@ -222,9 +241,30 @@ async fn process_batch(
     let auth_config = config.auth();
     let base_url = format!("http://{}:{}", server_config.host, server_config.port);
 
+    // Run each line as the batch's owner, so its permissions, model allow-list,
+    // budgets and rate limits apply and spend is attributed to it. The master key only
+    // authenticates the processor; the owner headers say whom the line runs as.
+    let owner_key_id = batch.api_key_id.clone();
+    let owner_user_id = if owner_key_id.is_none() {
+        batch.user_id.clone()
+    } else {
+        None
+    };
+
     for item in &request_items {
+        // Every line must target the batch's own endpoint (as in OpenAI's Batch API);
+        // anything else, an admin route for instance, is refused.
+        if let Some(reason) = line_target_error(item, &batch.endpoint) {
+            batch_item_repo.update_failed(&item.id, &reason).await?;
+            failed_count += 1;
+            batch_job_repo
+                .update_progress(&batch_id, completed_count, failed_count)
+                .await?;
+            continue;
+        }
+
         // Build the request URL
-        let url = format!("{}{}", base_url, item.url);
+        let url = format!("{}{}", base_url, batch.endpoint);
 
         // Execute the request
         let mut request_builder = http_client
@@ -239,6 +279,13 @@ async fn process_batch(
         if let Some(ref master_key) = auth_config.master_key {
             request_builder =
                 request_builder.header("Authorization", format!("Bearer {}", master_key));
+        }
+        if let Some(ref key_id) = owner_key_id {
+            request_builder =
+                request_builder.header(crate::proxy::middleware::BATCH_API_KEY_ID_HEADER, key_id);
+        } else if let Some(ref user_id) = owner_user_id {
+            request_builder =
+                request_builder.header(crate::proxy::middleware::BATCH_USER_ID_HEADER, user_id);
         }
 
         let result = request_builder.send().await;
@@ -384,4 +431,41 @@ async fn generate_output_file(
     batch_file_repo.create(&batch_file).await?;
 
     Ok(file_id)
+}
+
+#[cfg(test)]
+mod line_target_tests {
+    use super::*;
+
+    fn item(method: &str, url: &str) -> BatchRequestItem {
+        BatchRequestItem {
+            id: "req_1".into(),
+            batch_id: "batch_1".into(),
+            custom_id: "line-1".into(),
+            method: method.into(),
+            url: url.into(),
+            body: "{}".into(),
+            status: "pending".into(),
+            response_status_code: None,
+            response_body: None,
+            error_message: None,
+            created_at: Utc::now(),
+            completed_at: None,
+        }
+    }
+
+    #[test]
+    fn only_the_batch_endpoint_is_allowed() {
+        let ep = "/v1/chat/completions";
+        assert_eq!(line_target_error(&item("POST", ep), ep), None);
+        assert_eq!(line_target_error(&item("post", ep), ep), None);
+        assert!(line_target_error(&item("POST", "/admin/users"), ep).is_some());
+        assert!(line_target_error(&item("POST", "/key/generate"), ep).is_some());
+        assert!(line_target_error(&item("POST", "/v1/embeddings"), ep).is_some());
+        assert!(
+            line_target_error(&item("POST", "/v1/chat/completions/../../admin/users"), ep)
+                .is_some()
+        );
+        assert!(line_target_error(&item("DELETE", ep), ep).is_some());
+    }
 }

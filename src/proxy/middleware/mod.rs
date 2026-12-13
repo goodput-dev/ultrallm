@@ -124,6 +124,38 @@ fn normalize_credentials(request: &mut Request) {
     }
 }
 
+/// Set by the batch processor, together with the master key, to run a batch line as the
+/// API key that submitted the batch. Honoured only alongside the master key and always
+/// removed from the request before it reaches a handler.
+pub const BATCH_API_KEY_ID_HEADER: &str = "x-ultrallm-batch-api-key-id";
+/// As [`BATCH_API_KEY_ID_HEADER`], for a batch submitted with a user's JWT.
+pub const BATCH_USER_ID_HEADER: &str = "x-ultrallm-batch-user-id";
+
+/// Remove the batch identity headers; returns `Some((key_id, user_id))` if either was sent.
+/// A present but unparsable value is `Err`, so it fails closed instead of running the
+/// line as the master key.
+#[allow(clippy::type_complexity)]
+fn take_batch_identity(request: &mut Request) -> Result<Option<(Option<Uuid>, Option<Uuid>)>, ()> {
+    let mut parse = |name: &str| -> Result<Option<Uuid>, ()> {
+        match request.headers_mut().remove(name) {
+            None => Ok(None),
+            Some(v) => v
+                .to_str()
+                .ok()
+                .and_then(|s| Uuid::parse_str(s.trim()).ok())
+                .map(Some)
+                .ok_or(()),
+        }
+    };
+    let key = parse(BATCH_API_KEY_ID_HEADER)?;
+    let user = parse(BATCH_USER_ID_HEADER)?;
+    Ok(if key.is_none() && user.is_none() {
+        None
+    } else {
+        Some((key, user))
+    })
+}
+
 /// Authentication middleware
 pub async fn auth_middleware(
     State(state): State<AppState>,
@@ -131,6 +163,7 @@ pub async fn auth_middleware(
     next: Next,
 ) -> Response {
     normalize_credentials(&mut request);
+    let batch_identity = take_batch_identity(&mut request);
 
     // Extract authorization header
     let auth_header = request
@@ -141,6 +174,31 @@ pub async fn auth_middleware(
     // Authenticate request
     match state.auth_service.authenticate_request(auth_header).await {
         Ok(auth_result) => {
+            // A batch line: the processor holds the master key and names the batch's
+            // owner, whose permissions, model allow-list, budgets and limits then apply.
+            // From any other caller the headers were dropped above and mean nothing.
+            let auth_result = match (&auth_result, batch_identity) {
+                (super::auth::AuthResult::MasterKey, Err(())) => {
+                    return error_response(
+                        StatusCode::UNAUTHORIZED,
+                        "authentication_failed",
+                        "Invalid batch owner".to_string(),
+                    );
+                }
+                (super::auth::AuthResult::MasterKey, Ok(Some((key_id, user_id)))) => {
+                    match state.auth_service.authenticate_as(key_id, user_id).await {
+                        Ok(owner) => owner,
+                        Err(err) => {
+                            return error_response(
+                                StatusCode::UNAUTHORIZED,
+                                "authentication_failed",
+                                err.to_string(),
+                            )
+                        }
+                    }
+                }
+                _ => auth_result,
+            };
             // Store auth result in request extensions for use in handlers
             request.extensions_mut().insert(auth_result);
             next.run(request).await
