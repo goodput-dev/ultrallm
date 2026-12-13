@@ -15,6 +15,7 @@ pub mod config;
 pub mod cost;
 pub mod database;
 pub mod feedback;
+pub mod governance;
 pub mod guardrails;
 pub mod logging;
 pub mod metrics;

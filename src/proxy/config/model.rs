@@ -170,7 +170,9 @@ pub struct RouterSettings {
     /// Enable tag-based filtering for model selection
     pub enable_tag_filtering: Option<bool>,
 
-    /// Group models for shared caching (model_name -> group_name)
+    /// Group models for shared caching (model_name -> group_name). Also accepts
+    /// LiteLLM's list form, `[["gpt-4o", "azure-gpt-4o"], ...]`.
+    #[serde(default, deserialize_with = "de_caching_groups")]
     pub caching_groups: Option<HashMap<String, String>>,
 
     /// HTTP client connection TTL in seconds (default: 300)
@@ -299,4 +301,41 @@ pub struct RetryPolicy {
     pub content_policy_violation_error_retries: Option<u32>,
     #[serde(rename = "InternalServerErrorRetries")]
     pub internal_server_error_retries: Option<u32>,
+}
+
+/// `caching_groups` as a `model_name -> group` map, or as LiteLLM's list of model-name
+/// tuples (each tuple becomes one group named after its members).
+fn de_caching_groups<'de, D>(deserializer: D) -> Result<Option<HashMap<String, String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Object(_) => serde_json::from_value(value)
+            .map(Some)
+            .map_err(D::Error::custom),
+        serde_json::Value::Array(groups) => {
+            let mut map = HashMap::new();
+            for group in groups {
+                let members: Vec<String> = serde_json::from_value(group).map_err(|e| {
+                    D::Error::custom(format!(
+                        "caching_groups entries must be lists of model names: {e}"
+                    ))
+                })?;
+                let name = members.join(",");
+                for m in members {
+                    map.insert(m, name.clone());
+                }
+            }
+            Ok(Some(map))
+        }
+        other => Err(D::Error::custom(format!(
+            "caching_groups must be a map or a list of model-name lists, got {other}"
+        ))),
+    }
 }

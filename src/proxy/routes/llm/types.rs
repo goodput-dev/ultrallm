@@ -31,6 +31,10 @@ pub struct ChatCompletionRequest {
     pub episode_id: Option<Uuid>,
     /// End-user identifier (OpenAI `user`; also used for conditional routing).
     pub user: Option<String>,
+    /// LiteLLM per-request cache controls: `{"no-cache", "no-store", "ttl", "s-maxage",
+    /// "namespace", "use-cache"}`. Never sent upstream.
+    #[serde(default)]
+    pub cache: Option<Value>,
     /// Every other request parameter (`response_format`, `seed`, `n`,
     /// `logprobs`, `top_logprobs`, `parallel_tool_calls`,
     /// `max_completion_tokens`, `reasoning_effort`, `stream_options`,

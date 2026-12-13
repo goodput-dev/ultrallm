@@ -238,6 +238,11 @@ impl ProxyConfig {
                     }),
                     default_ttl: Some(300),
                     semantic_caching: Some(false),
+                    embedding_model: None,
+                    similarity_threshold: None,
+                    namespace: None,
+                    max_entries: None,
+                    disk_cache_dir: None,
                 });
             } else if let Some(ref mut caching) = config.caching {
                 caching.cache_type = "redis".to_string();
@@ -379,29 +384,17 @@ impl ProxyConfig {
             }
         }
 
-        // Redis override
+        // REDIS_URL supplies the connection for a `caching: {cache_type: redis}` section
+        // that names no URL (as LiteLLM uses REDIS_URL / REDIS_HOST for its Redis cache).
+        // It does not turn caching on or change the cache type.
         if let Ok(redis_url) = std::env::var("REDIS_URL") {
-            if self.caching.is_none() {
-                self.caching = Some(CachingConfig {
-                    cache_type: "redis".to_string(),
-                    redis: Some(RedisConfig {
-                        url: redis_url,
-                        db: None,
-                        pool_size: None,
-                    }),
-                    default_ttl: Some(300),
-                    semantic_caching: Some(false),
-                });
-            } else if let Some(ref mut caching) = self.caching {
-                caching.cache_type = "redis".to_string();
-                if caching.redis.is_none() {
+            if let Some(caching) = self.caching.as_mut() {
+                if caching.cache_type.eq_ignore_ascii_case("redis") && caching.redis.is_none() {
                     caching.redis = Some(RedisConfig {
                         url: redis_url,
                         db: None,
                         pool_size: None,
                     });
-                } else if let Some(ref mut redis) = caching.redis {
-                    redis.url = redis_url;
                 }
             }
         }
@@ -686,6 +679,11 @@ impl ProxyConfig {
                 redis: None,
                 default_ttl: Some(300),
                 semantic_caching: Some(false),
+                embedding_model: None,
+                similarity_threshold: None,
+                namespace: None,
+                max_entries: None,
+                disk_cache_dir: None,
             }),
             webhooks: None,
             rate_limiting: Some(RateLimitConfig {

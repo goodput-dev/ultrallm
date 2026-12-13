@@ -18,6 +18,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "002_audit_lineage",
         include_str!("../../../migrations/sqlite/002_audit_lineage.sql"),
     ),
+    (
+        "003_governance",
+        include_str!("../../../migrations/sqlite/003_governance.sql"),
+    ),
 ];
 
 /// PostgreSQL migration files embedded at compile time.
@@ -31,6 +35,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "002_audit_lineage",
         include_str!("../../../migrations/postgres/002_audit_lineage.sql"),
+    ),
+    (
+        "003_governance",
+        include_str!("../../../migrations/postgres/003_governance.sql"),
     ),
 ];
 
@@ -116,8 +124,9 @@ pub async fn run_postgres_migrations(pool: &Pool<Postgres>) -> Result<()> {
 
         tracing::info!("Applying migration: {}", name);
 
-        // Execute migration SQL
-        sqlx::query(*sql)
+        // Execute migration SQL. A migration file holds many statements, which PostgreSQL
+        // refuses in a prepared statement, so it is sent as a simple query.
+        sqlx::raw_sql(*sql)
             .execute(pool)
             .await
             .with_context(|| format!("Failed to execute migration {}", name))?;

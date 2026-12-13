@@ -52,6 +52,9 @@ pub trait DatabaseAdapter: Send + Sync + Debug {
     /// Get team repository
     fn teams(&self) -> Box<dyn TeamRepository>;
 
+    /// Budgets, spend and rate limits of keys, teams, organisations and users
+    fn governance(&self) -> Box<dyn GovernanceRepository>;
+
     /// Get batch file repository
     fn batch_files(&self) -> Box<dyn BatchFileRepository>;
 

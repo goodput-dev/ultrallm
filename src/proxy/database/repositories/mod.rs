@@ -12,6 +12,7 @@ pub mod api_key;
 pub mod audit_lineage;
 pub mod batch;
 pub mod budget;
+pub mod governance;
 pub mod metrics;
 pub mod organization;
 pub mod request_log;
@@ -25,6 +26,9 @@ pub use batch::{
     BatchRequestItemRepository, PostgresBatchFileRepository, PostgresBatchJobRepository,
     PostgresBatchRequestItemRepository, SqliteBatchFileRepository, SqliteBatchJobRepository,
     SqliteBatchRequestItemRepository,
+};
+pub use governance::{
+    EntityKind, EntityLimits, GovernanceRepository, LimitsUpdate, SqlGovernanceRepository,
 };
 pub use metrics::{PostgresMetricsRepository, SqliteMetricsRepository};
 pub use organization::{PostgresOrganizationRepository, SqliteOrganizationRepository};

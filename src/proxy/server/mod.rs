@@ -8,7 +8,7 @@ use tracing::{info, warn};
 
 use super::auth::AuthService;
 use super::batch::BatchProcessor;
-use super::cache::{CacheBackend, CacheConfig, CacheManager};
+use super::cache::CacheManager;
 use super::callbacks::{CallbackManager, DatadogCallback, LangfuseCallback, SentryCallback};
 use super::config::{ProxyConfig, RouterSettings};
 use super::cost::CostService;
@@ -101,6 +101,8 @@ pub struct AppState {
     /// Request-completed events: LLM Prometheus metrics and the
     /// `litellm_settings` success/failure callbacks.
     pub observability: Arc<crate::proxy::observability::ObservabilityHub>,
+    /// Budgets and rate limits of keys, teams, organisations and users.
+    pub governance: Arc<crate::proxy::governance::GovernanceService>,
 }
 
 pub mod init;

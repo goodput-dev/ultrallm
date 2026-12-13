@@ -671,6 +671,9 @@ const LITELLM_SETTINGS: &[&str] = &[
     "redact_user_api_key_info",
     "allowed_fails",
     "cooldown_time",
+    // Read by crate::proxy::cache::settings, which reports unsupported cache_params keys.
+    "cache",
+    "cache_params",
 ];
 
 /// `router_settings` keys that change ultrallm's behaviour.
@@ -692,6 +695,7 @@ const ROUTER_SETTINGS: &[&str] = &[
     "hidden_model_group_aliases",
     "enable_tag_filtering",
     "health_check_interval",
+    "caching_groups",
 ];
 
 /// `general_settings` keys that change ultrallm's behaviour.
