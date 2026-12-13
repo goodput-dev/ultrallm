@@ -1,6 +1,6 @@
 //! Server initialization — database, auth, metrics, cost services, plugins, callbacks, cache
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::sync::Arc;
 
 use super::*;
@@ -116,8 +116,22 @@ impl ProxyServer {
         let feedback_repository = database.feedback_repository();
         let feedback_service = Arc::new(FeedbackService::new(feedback_repository));
 
-        // Initialize guardrail manager with defaults
-        let guardrail_manager = Arc::new(GuardrailManager::with_defaults());
+        // Guardrails come only from the `guardrails:` config; none run by default.
+        let guardrail_manager = Arc::new(
+            GuardrailManager::from_configs(config.guardrails.as_deref().unwrap_or(&[]))
+                .context("invalid `guardrails` configuration")?,
+        );
+        if !guardrail_manager.is_empty() {
+            tracing::info!(
+                "Guardrails configured: {}",
+                guardrail_manager
+                    .list()
+                    .iter()
+                    .map(|g| g.guardrail_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
 
         // Initialize callback manager from config
         let callback_manager = if let Some(callbacks) = &config.callbacks {

@@ -43,6 +43,9 @@ pub async fn chat_completions_pipeline(
     // Build request context
     let params = build_request_params(&request);
     let mut ctx = RequestContext::new(model_name, request.messages.clone(), params, false, headers);
+    ctx.requested_guardrails = crate::proxy::guardrails::manager::requested_guardrails(
+        &serde_json::json!({"guardrails": request.guardrails, "metadata": request.metadata}),
+    );
     if let Some(cache) = &request.cache {
         ctx.cache_control.apply_body(cache);
     }

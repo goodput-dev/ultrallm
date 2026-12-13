@@ -468,8 +468,10 @@ pub struct GuardrailParams {
     /// Guardrail type: "openai_moderation", "lakera", "azure_content_safety", "presidio", etc.
     pub guardrail: String,
 
-    /// Execution mode: "pre_call", "post_call", "during_call", "logging_only"
-    pub mode: String,
+    /// Execution mode: "pre_call", "post_call", "during_call", "logging_only", or a
+    /// list of them (`mode: [pre_call, post_call]`). Defaults to `pre_call`.
+    #[serde(default)]
+    pub mode: GuardrailModeSpec,
 
     /// Enable by default for all requests
     #[serde(default)]
@@ -490,6 +492,45 @@ pub struct GuardrailParams {
     /// Provider-specific additional parameters
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// `mode` of a guardrail: one mode or a list (LiteLLM accepts both).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum GuardrailModeSpec {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Default for GuardrailModeSpec {
+    fn default() -> Self {
+        Self::One("pre_call".to_string())
+    }
+}
+
+impl GuardrailModeSpec {
+    /// The parsed modes; an unknown or empty mode is an error.
+    pub fn modes(&self) -> anyhow::Result<Vec<crate::proxy::guardrails::GuardrailMode>> {
+        let raw: Vec<&str> = match self {
+            Self::One(m) => vec![m.as_str()],
+            Self::Many(ms) => ms.iter().map(String::as_str).collect(),
+        };
+        if raw.is_empty() {
+            anyhow::bail!("`mode` is empty");
+        }
+        let mut out = Vec::new();
+        for m in raw {
+            let mode = crate::proxy::guardrails::GuardrailMode::parse(m).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown mode '{m}' (pre_call, during_call, post_call, logging_only)"
+                )
+            })?;
+            if !out.contains(&mode) {
+                out.push(mode);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Callbacks configuration

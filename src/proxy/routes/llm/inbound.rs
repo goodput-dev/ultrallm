@@ -164,6 +164,8 @@ async fn handle(
 
     let mut ctx = RequestContext::new(model.clone(), messages, params, stream, headers);
     ctx.endpoint = inbound.endpoint();
+    // Per-request guardrail selection (`guardrails` or `metadata.guardrails`), as on chat.
+    ctx.requested_guardrails = crate::proxy::guardrails::manager::requested_guardrails(&parsed);
 
     if stream {
         return stream_response(state, ctx, inbound, model).await;

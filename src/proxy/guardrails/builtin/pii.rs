@@ -1,99 +1,121 @@
-//! PII detection guardrail
-use anyhow::Result;
+//! `ultrallm_pii`: regex-based PII detection and masking.
+//!
+//! Entities (Presidio names): `EMAIL_ADDRESS`, `PHONE_NUMBER` (North American format
+//! with separators), `US_SSN`, `CREDIT_CARD` (13-19 digits passing the Luhn check),
+//! `IP_ADDRESS` (IPv4). Masking replaces each match with `<ENTITY>`, like Presidio's
+//! default anonymizer. This is pattern matching, not NER: it does not find names or
+//! addresses. Use the `presidio` guardrail for that.
+
+use anyhow::{bail, Result};
 use async_trait::async_trait;
 use regex::Regex;
 use std::time::Instant;
 
-use super::super::{
-    Detection, Guardrail, GuardrailAction, GuardrailContext, GuardrailResult, GuardrailType,
-};
+use super::super::{Detection, Guardrail, GuardrailAction, GuardrailContext, GuardrailResult};
 
-/// PII (Personally Identifiable Information) Detection Guardrail
+pub const PII_ENTITIES: &[&str] = &[
+    "EMAIL_ADDRESS",
+    "PHONE_NUMBER",
+    "US_SSN",
+    "CREDIT_CARD",
+    "IP_ADDRESS",
+];
+
+fn pattern(entity: &str) -> Regex {
+    let re = match entity {
+        "EMAIL_ADDRESS" => r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
+        "PHONE_NUMBER" => r"(?:\+1[-.\s]?)?(?:\(\d{3}\)\s?|\b\d{3}[-.\s])\d{3}[-.\s]\d{4}\b",
+        "US_SSN" => r"\b\d{3}-\d{2}-\d{4}\b",
+        "CREDIT_CARD" => r"\b\d(?:[ -]?\d){12,18}\b",
+        "IP_ADDRESS" => {
+            r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b"
+        }
+        _ => unreachable!("validated entity"),
+    };
+    Regex::new(re).expect("static PII regex")
+}
+
+fn luhn_ok(s: &str) -> bool {
+    let digits: Vec<u32> = s.chars().filter_map(|c| c.to_digit(10)).collect();
+    if !(13..=19).contains(&digits.len()) {
+        return false;
+    }
+    let sum: u32 = digits
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, &d)| {
+            if !i.is_multiple_of(2) {
+                let x = d * 2;
+                if x > 9 {
+                    x - 9
+                } else {
+                    x
+                }
+            } else {
+                d
+            }
+        })
+        .sum();
+    sum.is_multiple_of(10)
+}
+
 pub struct PiiGuardrail {
     name: String,
     action: GuardrailAction,
-    // Patterns for different PII types
-    ssn_pattern: Regex,
-    credit_card_pattern: Regex,
-    email_pattern: Regex,
-    phone_pattern: Regex,
-    ip_address_pattern: Regex,
+    patterns: Vec<(&'static str, Regex)>,
 }
 
 impl PiiGuardrail {
-    pub fn new(name: String, action: GuardrailAction) -> Self {
-        Self {
+    /// `entities` limits detection to these entity names (all when `None`).
+    pub fn new(
+        name: String,
+        action: GuardrailAction,
+        entities: Option<Vec<String>>,
+    ) -> Result<Self> {
+        let selected: Vec<&'static str> = match entities {
+            None => PII_ENTITIES.to_vec(),
+            Some(list) => {
+                let mut out = Vec::new();
+                for e in list {
+                    let up = e.to_ascii_uppercase();
+                    match PII_ENTITIES.iter().find(|k| **k == up) {
+                        Some(k) => out.push(*k),
+                        None => bail!(
+                            "guardrail {name}: unknown PII entity {e} (supported: {})",
+                            PII_ENTITIES.join(", ")
+                        ),
+                    }
+                }
+                out
+            }
+        };
+        Ok(Self {
             name,
             action,
-            // US Social Security Number
-            ssn_pattern: Regex::new(r"\b\d{3}-\d{2}-\d{4}\b").unwrap(),
-            // Credit card (simplified - major cards)
-            credit_card_pattern: Regex::new(
-                r"\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13}|6(?:011|5[0-9]{2})[0-9]{12})\b"
-            ).unwrap(),
-            // Email address
-            email_pattern: Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b").unwrap(),
-            // Phone numbers (US format)
-            phone_pattern: Regex::new(r"\b(?:\+1[-.\s]?)?\(?[0-9]{3}\)?[-.\s]?[0-9]{3}[-.\s]?[0-9]{4}\b").unwrap(),
-            // IP addresses
-            ip_address_pattern: Regex::new(r"\b(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\b").unwrap(),
-        }
+            patterns: selected.into_iter().map(|e| (e, pattern(e))).collect(),
+        })
     }
 
-    fn detect_pii(&self, content: &str) -> Vec<Detection> {
-        let mut detections = Vec::new();
-
-        // Check SSN
-        for mat in self.ssn_pattern.find_iter(content) {
-            detections.push(Detection {
-                detection_type: "ssn".to_string(),
-                matched_text: Some("***-**-****".to_string()), // Redacted
-                position: Some((mat.start(), mat.end())),
-                confidence: 1.0,
-            });
+    fn find(&self, content: &str) -> Vec<(usize, usize, &'static str)> {
+        let mut spans: Vec<(usize, usize, &'static str)> = Vec::new();
+        for (entity, re) in &self.patterns {
+            for m in re.find_iter(content) {
+                if *entity == "CREDIT_CARD" && !luhn_ok(m.as_str()) {
+                    continue;
+                }
+                spans.push((m.start(), m.end(), entity));
+            }
         }
-
-        // Check credit cards
-        for mat in self.credit_card_pattern.find_iter(content) {
-            detections.push(Detection {
-                detection_type: "credit_card".to_string(),
-                matched_text: Some("****-****-****-****".to_string()),
-                position: Some((mat.start(), mat.end())),
-                confidence: 0.95,
-            });
+        // Drop overlaps, keeping the earliest and then longest span.
+        spans.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        let mut out: Vec<(usize, usize, &'static str)> = Vec::new();
+        for s in spans {
+            if out.last().is_none_or(|l| s.0 >= l.1) {
+                out.push(s);
+            }
         }
-
-        // Check emails
-        for mat in self.email_pattern.find_iter(content) {
-            detections.push(Detection {
-                detection_type: "email".to_string(),
-                matched_text: Some("***@***.***".to_string()),
-                position: Some((mat.start(), mat.end())),
-                confidence: 1.0,
-            });
-        }
-
-        // Check phone numbers
-        for mat in self.phone_pattern.find_iter(content) {
-            detections.push(Detection {
-                detection_type: "phone".to_string(),
-                matched_text: Some("(***) ***-****".to_string()),
-                position: Some((mat.start(), mat.end())),
-                confidence: 0.9,
-            });
-        }
-
-        // Check IP addresses
-        for mat in self.ip_address_pattern.find_iter(content) {
-            detections.push(Detection {
-                detection_type: "ip_address".to_string(),
-                matched_text: Some("***.***.***.***".to_string()),
-                position: Some((mat.start(), mat.end())),
-                confidence: 1.0,
-            });
-        }
-
-        detections
+        out
     }
 }
 
@@ -103,69 +125,109 @@ impl Guardrail for PiiGuardrail {
         &self.name
     }
 
-    fn guardrail_type(&self) -> GuardrailType {
-        GuardrailType::Pii
+    fn kind(&self) -> &'static str {
+        "ultrallm_pii"
     }
 
-    async fn check_input(
-        &self,
-        content: &str,
-        _context: &GuardrailContext,
-    ) -> Result<GuardrailResult> {
+    async fn check_input(&self, content: &str, _: &GuardrailContext) -> Result<GuardrailResult> {
         let start = Instant::now();
-        let detections = self.detect_pii(content);
-        let passed = detections.is_empty();
-
-        Ok(GuardrailResult {
-            passed,
-            guardrail_name: self.name.clone(),
-            message: if passed {
-                None
-            } else {
-                Some(format!(
-                    "PII detected: {} instance(s) of sensitive information",
-                    detections.len()
-                ))
-            },
+        let spans = self.find(content);
+        let ms = start.elapsed().as_millis() as u64;
+        if spans.is_empty() {
+            return Ok(GuardrailResult::pass(&self.name, ms));
+        }
+        let mut kinds: Vec<&str> = spans.iter().map(|s| s.2).collect();
+        kinds.sort();
+        kinds.dedup();
+        let detections = spans
+            .iter()
+            .map(|(s, e, k)| Detection {
+                detection_type: k.to_string(),
+                matched_text: Some(format!("<{k}>")),
+                position: Some((*s, *e)),
+                confidence: 1.0,
+            })
+            .collect();
+        Ok(GuardrailResult::fail(
+            &self.name,
+            self.action.clone(),
+            format!("PII detected: {}", kinds.join(", ")),
             detections,
-            action: if passed {
-                GuardrailAction::Allow
-            } else {
-                self.action.clone()
-            },
-            latency_ms: start.elapsed().as_millis() as u64,
-        })
+            ms,
+        ))
     }
 
-    async fn transform(&self, content: &str, _context: &GuardrailContext) -> Result<String> {
-        let mut result = content.to_string();
+    async fn mask(&self, content: &str, _: &GuardrailContext) -> Result<String> {
+        let mut out = String::with_capacity(content.len());
+        let mut last = 0;
+        for (s, e, k) in self.find(content) {
+            out.push_str(&content[last..s]);
+            out.push('<');
+            out.push_str(k);
+            out.push('>');
+            last = e;
+        }
+        out.push_str(&content[last..]);
+        Ok(out)
+    }
 
-        // Redact SSNs
-        result = self
-            .ssn_pattern
-            .replace_all(&result, "[SSN REDACTED]")
-            .to_string();
-        // Redact credit cards
-        result = self
-            .credit_card_pattern
-            .replace_all(&result, "[CC REDACTED]")
-            .to_string();
-        // Redact emails
-        result = self
-            .email_pattern
-            .replace_all(&result, "[EMAIL REDACTED]")
-            .to_string();
-        // Redact phones
-        result = self
-            .phone_pattern
-            .replace_all(&result, "[PHONE REDACTED]")
-            .to_string();
-        // Redact IPs
-        result = self
-            .ip_address_pattern
-            .replace_all(&result, "[IP REDACTED]")
-            .to_string();
+    fn supports_mask(&self) -> bool {
+        true
+    }
+}
 
-        Ok(result)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn g() -> PiiGuardrail {
+        PiiGuardrail::new("pii".into(), GuardrailAction::Redact, None).unwrap()
+    }
+
+    #[tokio::test]
+    async fn masks_each_entity() {
+        let ctx = GuardrailContext::default();
+        let text = "Mail a.b@example.com, call (555) 123-4567, SSN 123-45-6789, \
+                    card 4111 1111 1111 1111, host 10.0.0.1.";
+        let r = g().check_input(text, &ctx).await.unwrap();
+        assert!(!r.passed);
+        assert_eq!(r.action, GuardrailAction::Redact);
+        let masked = g().mask(text, &ctx).await.unwrap();
+        assert_eq!(
+            masked,
+            "Mail <EMAIL_ADDRESS>, call <PHONE_NUMBER>, SSN <US_SSN>, \
+             card <CREDIT_CARD>, host <IP_ADDRESS>."
+        );
+    }
+
+    #[tokio::test]
+    async fn no_false_positives_on_plain_numbers() {
+        let ctx = GuardrailContext::default();
+        for text in [
+            "Please give guidance on an abundant harvest",
+            "Order 1234567890123 shipped", // fails Luhn
+            "The year 2024 had 365 days",
+            "Version 1.2.3 is out",
+        ] {
+            assert!(g().check_input(text, &ctx).await.unwrap().passed, "{text}");
+        }
+    }
+
+    #[test]
+    fn entity_selection() {
+        assert!(PiiGuardrail::new(
+            "p".into(),
+            GuardrailAction::Block,
+            Some(vec!["PERSON".into()])
+        )
+        .is_err());
+        let only_email = PiiGuardrail::new(
+            "p".into(),
+            GuardrailAction::Block,
+            Some(vec!["email_address".into()]),
+        )
+        .unwrap();
+        assert_eq!(only_email.find("123-45-6789").len(), 0);
+        assert_eq!(only_email.find("x@y.io").len(), 1);
     }
 }
