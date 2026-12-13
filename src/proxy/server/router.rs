@@ -450,6 +450,17 @@ impl ProxyServer {
             .route("/cache/ping", get(routes::cache::cache_ping))
             .with_state(state.clone());
 
+        // LiteLLM model info (any valid credential may read it; no secrets returned).
+        let model_info_router = Router::new()
+            .route("/model/info", get(routes::model_info::model_info))
+            .route("/v1/model/info", get(routes::model_info::model_info))
+            .route(
+                "/model_group/info",
+                get(routes::model_info::model_group_info),
+            )
+            .route_layer(middleware::from_fn(authenticated_guard_middleware))
+            .with_state(state.clone());
+
         let spend_router = Router::new()
             .route("/spend/analytics", get(routes::spend::get_spend_analytics))
             .route("/spend/trend", get(routes::spend::get_cost_trend))
@@ -534,6 +545,7 @@ impl ProxyServer {
         app = app
             .merge(admin_router)
             .merge(spend_router)
+            .merge(model_info_router)
             .merge(feedback_router)
             .merge(feedback_admin_router)
             .merge(org_team_router)

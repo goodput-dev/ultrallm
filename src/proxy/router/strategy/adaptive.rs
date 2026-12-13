@@ -62,7 +62,7 @@ impl RoutingStrategy for AdaptiveStrategy {
     async fn select_deployment<'a>(
         &self,
         deployments: &'a [&'a ModelConfig],
-        model_name: &str,
+        _model_name: &str,
         input_tokens: Option<u32>,
     ) -> Result<RouteDecision<'a>> {
         if deployments.is_empty() {
@@ -70,8 +70,12 @@ impl RoutingStrategy for AdaptiveStrategy {
         }
 
         let stats = self.tracker.get_all_stats().await;
-        let input_tokens = input_tokens.unwrap_or(1000);
-        let output_tokens = 500;
+        let input_tokens = input_tokens.unwrap_or(super::cost::DEFAULT_INPUT_TOKENS) as u64;
+        // Each deployment is priced by its own litellm_params.model (issue #16).
+        let costs: Vec<f64> = deployments
+            .iter()
+            .map(|d| super::cost::estimate_deployment_cost(d, input_tokens))
+            .collect();
 
         // Calculate scores for each deployment
         let mut scores: Vec<(usize, f64, String)> = Vec::new();
@@ -91,25 +95,9 @@ impl RoutingStrategy for AdaptiveStrategy {
                     max_latency = s.avg_latency_ms;
                 }
             }
-
-            if let Some(ref cost_service) = self.cost_service {
-                let provider = deployment
-                    .litellm_params
-                    .model
-                    .split('/')
-                    .next()
-                    .unwrap_or("openai");
-
-                if let Ok(cost_result) = cost_service
-                    .calculator
-                    .calculate_cost(model_name, provider, input_tokens, output_tokens, None)
-                    .await
-                {
-                    if cost_result.total_cost > max_cost {
-                        max_cost = cost_result.total_cost;
-                    }
-                }
-            }
+        }
+        if self.cost_service.is_some() {
+            max_cost = costs.iter().copied().fold(max_cost, f64::max);
         }
 
         for (i, deployment) in deployments.iter().enumerate() {
@@ -132,20 +120,8 @@ impl RoutingStrategy for AdaptiveStrategy {
                     .unwrap_or(0.9); // Unknown gets 90% assumed success
 
             // Get cost score
-            let cost_score = if let Some(ref cost_service) = self.cost_service {
-                let provider = deployment
-                    .litellm_params
-                    .model
-                    .split('/')
-                    .next()
-                    .unwrap_or("openai");
-
-                cost_service
-                    .calculator
-                    .calculate_cost(model_name, provider, input_tokens, output_tokens, None)
-                    .await
-                    .map(|r| r.total_cost / max_cost)
-                    .unwrap_or(0.5)
+            let cost_score = if self.cost_service.is_some() {
+                costs[i] / max_cost
             } else {
                 0.5
             };

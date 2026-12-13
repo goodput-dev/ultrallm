@@ -417,13 +417,10 @@ mod tests {
 
         let bedrock_factory = registry.get_factory("bedrock").unwrap();
         let reqs = bedrock_factory.requirements();
+        // SigV4 credentials or a Bedrock API key; both may come from the env.
         assert_eq!(
-            reqs.additional.get("access_key_id"),
-            Some(&Requirement::Required)
-        );
-        assert_eq!(
-            reqs.additional.get("secret_access_key"),
-            Some(&Requirement::Required)
+            reqs.additional.get("aws_access_key_id"),
+            Some(&Requirement::Optional)
         );
     }
 }
