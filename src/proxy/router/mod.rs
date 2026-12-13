@@ -1,15 +1,11 @@
-//! Model routing and load balancing
-//!
-//! Provides intelligent routing of requests to LLM providers with:
-//! - Multiple routing strategies (simple, load balancing, lowest cost)
-//! - Automatic fallbacks on failure
-//! - Retry logic with exponential backoff
-//! - Health-based routing decisions
+//! Model routing and load balancing, with LiteLLM's router semantics:
+//! routing strategies, per-deployment `rpm`/`tpm` and `order`, tag routing, wildcard
+//! deployments, retries per error kind, cooldowns and fallbacks (including
+//! context-window and content-policy fallbacks).
 #![allow(dead_code)]
 
 use anyhow::{Context, Result};
-use futures_util::future::join_all;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,10 +15,12 @@ use crate::providers::ProviderTrait;
 use crate::proxy::config::{ModelConfig, RouterSettings};
 use crate::proxy::cost::CostService;
 
+pub mod deployments;
 pub mod health;
 pub mod semantic;
 pub mod strategy;
 
+pub use deployments::{DeploymentLoad, DeploymentTracker, ErrorKind};
 pub use health::{HealthChecker, ProviderHealth};
 pub use semantic::{IntentReference, SemanticRoutingConfig, SemanticRoutingStrategy};
 pub use strategy::{
@@ -37,13 +35,25 @@ pub struct ModelRouter {
     /// Index for O(1) model lookup: model_name -> indices into `models` vector
     model_index: HashMap<String, Vec<usize>>,
 
+    /// Indices of wildcard deployments (`model_name` containing `*`), in config order
+    wildcard_indices: Vec<usize>,
+
     /// Router settings
     settings: RouterSettings,
 
-    /// Routing strategy
+    /// Strategy name as configured (LiteLLM names are handled in `pick`)
+    strategy_name: String,
+
+    /// Routing strategy for ultrallm's own strategy names (round_robin, adaptive, ...)
     strategy: Arc<dyn RoutingStrategy>,
 
-    /// Health checker for providers
+    /// Latency observations shared with the latency-aware ultrallm strategies
+    latency_tracker: Arc<strategy::LatencyTracker>,
+
+    /// Per-deployment load, failures and cooldowns
+    tracker: DeploymentTracker,
+
+    /// Health statistics for `/health/deployments`
     health_checker: Arc<HealthChecker>,
 
     /// Cost service for cost-based routing
@@ -62,6 +72,49 @@ pub struct ModelRouter {
     context_window_fallbacks: HashMap<String, Vec<String>>,
 }
 
+/// LiteLLM's default `cooldown_time` in seconds.
+const DEFAULT_COOLDOWN_SECS: u64 = 5;
+/// LiteLLM's default `allowed_fails` per minute before a cooldown.
+const DEFAULT_ALLOWED_FAILS: u32 = 3;
+/// Retries after the first attempt when `num_retries` is not configured.
+const DEFAULT_NUM_RETRIES: u32 = 2;
+/// LiteLLM's default `max_fallbacks`.
+const DEFAULT_MAX_FALLBACKS: usize = 5;
+
+/// Routing-strategy names handled by the router itself, with LiteLLM's semantics.
+fn is_litellm_strategy(name: &str) -> bool {
+    matches!(
+        name,
+        "simple-shuffle"
+            | "shuffle"
+            | "random"
+            | "least-busy"
+            | "usage-based-routing"
+            | "usage-based-routing-v2"
+            | "latency-based-routing"
+    )
+}
+
+/// Error returned when no deployment of a model group can take the request right now.
+/// Classified as a rate limit, so the client gets a 429 (as with LiteLLM).
+#[derive(Debug)]
+pub struct NoDeploymentAvailable {
+    pub model: String,
+    pub reason: String,
+}
+
+impl std::fmt::Display for NoDeploymentAvailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "No deployments available for model '{}': {} (status 429)",
+            self.model, self.reason
+        )
+    }
+}
+
+impl std::error::Error for NoDeploymentAvailable {}
+
 impl ModelRouter {
     /// Create a new model router
     pub fn new(
@@ -79,23 +132,35 @@ impl ModelRouter {
         cost_service: Option<Arc<CostService>>,
         provider_registry: Option<Arc<ProviderRegistry>>,
     ) -> Self {
-        // Determine routing strategy
-        let strategy_name = settings.routing_strategy.as_deref().unwrap_or("simple");
-        let strategy = strategy::create_strategy(strategy_name, cost_service.clone());
+        // LiteLLM's default strategy is simple-shuffle.
+        let strategy_name = settings
+            .routing_strategy
+            .clone()
+            .unwrap_or_else(|| "simple-shuffle".to_string());
+        let latency_tracker = Arc::new(strategy::LatencyTracker::new());
+        let legacy_name = match strategy_name.as_str() {
+            "cost-based-routing" => "lowest_cost",
+            other => other,
+        };
+        let strategy = if is_litellm_strategy(&strategy_name) {
+            Arc::new(strategy::SimpleStrategy) as Arc<dyn RoutingStrategy>
+        } else {
+            strategy::create_strategy_with_tracker(
+                legacy_name,
+                cost_service.clone(),
+                Some(latency_tracker.clone()),
+            )
+        };
 
-        // Configure health checker with cooldown settings
-        let cooldown_time = settings.cooldown_time.unwrap_or(30);
-        let allowed_fails = settings.allowed_fails.unwrap_or(3);
-        let health_checker = Arc::new(HealthChecker::with_config(cooldown_time, allowed_fails));
+        let health_checker = Arc::new(HealthChecker::with_config(
+            settings.cooldown_time.unwrap_or(DEFAULT_COOLDOWN_SECS),
+            settings.allowed_fails.unwrap_or(DEFAULT_ALLOWED_FAILS),
+        ));
 
-        // Use provided registry or create default
         let provider_registry =
             provider_registry.unwrap_or_else(|| Arc::new(ProviderRegistry::with_defaults()));
 
-        // Extract model aliases from settings
         let model_aliases = settings.model_group_alias.clone().unwrap_or_default();
-
-        // Extract content policy and context window fallbacks
         let content_policy_fallbacks = settings
             .content_policy_fallbacks
             .clone()
@@ -105,20 +170,28 @@ impl ModelRouter {
             .clone()
             .unwrap_or_default();
 
-        // Build model index for O(1) lookup
         let mut model_index: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut wildcard_indices = Vec::new();
         for (idx, model) in models.iter().enumerate() {
-            model_index
-                .entry(model.model_name.clone())
-                .or_default()
-                .push(idx);
+            if model.model_name.contains('*') {
+                wildcard_indices.push(idx);
+            } else {
+                model_index
+                    .entry(model.model_name.clone())
+                    .or_default()
+                    .push(idx);
+            }
         }
 
         Self {
             models,
             model_index,
+            wildcard_indices,
             settings,
+            strategy_name,
             strategy,
+            latency_tracker,
+            tracker: DeploymentTracker::new(),
             health_checker,
             cost_service,
             provider_registry,
@@ -134,119 +207,279 @@ impl ModelRouter {
         model_name: &str,
         input_tokens: Option<u32>,
     ) -> Result<RouteResult> {
-        // Resolve model alias if one exists
-        let resolved_model = self.resolve_model_alias(model_name);
-        let model_name = resolved_model.as_str();
-
-        // Find all deployments of the requested model
-        let deployments = self.find_model_deployments(model_name);
-
-        if deployments.is_empty() {
-            anyhow::bail!("Model '{}' not found in configuration", model_name);
-        }
-
-        // Get deployment health status
-        let healthy_deployments = self.filter_healthy_deployments(&deployments).await;
-
-        if healthy_deployments.is_empty() {
-            tracing::warn!("No healthy deployments for model '{}'", model_name);
-            // Use all deployments as fallback
-            return self
-                .select_deployment(&deployments, model_name, input_tokens)
-                .await;
-        }
-
-        self.select_deployment(&healthy_deployments, model_name, input_tokens)
+        self.route_with(model_name, input_tokens, None, &HashSet::new())
             .await
     }
 
-    /// Route a request with optional tag filtering
-    ///
-    /// When tags are provided and tag filtering is enabled, only deployments
-    /// with matching tags will be considered. Tags match if the deployment
-    /// has any of the requested tags.
+    /// Route a request with optional tag filtering (see [`Self::filter_by_tags`]).
     pub async fn route_request_with_tags(
         &self,
         model_name: &str,
         input_tokens: Option<u32>,
         request_tags: Option<&[String]>,
     ) -> Result<RouteResult> {
-        // If no tags provided or tag filtering disabled, use regular routing
-        if request_tags.is_none()
-            || request_tags.map(|t| t.is_empty()).unwrap_or(true)
-            || !self.settings.enable_tag_filtering.unwrap_or(false)
-        {
-            return self.route_request(model_name, input_tokens).await;
-        }
-
-        let tags = request_tags.unwrap();
-
-        // Resolve model alias if one exists
-        let resolved_model = self.resolve_model_alias(model_name);
-        let model_name = resolved_model.as_str();
-
-        // Find all deployments of the requested model
-        let deployments = self.find_model_deployments(model_name);
-
-        if deployments.is_empty() {
-            anyhow::bail!("Model '{}' not found in configuration", model_name);
-        }
-
-        // Filter by tags first
-        let tagged_deployments = self.filter_deployments_by_tags(&deployments, tags);
-
-        if tagged_deployments.is_empty() {
-            tracing::warn!(
-                "No deployments matching tags {:?} for model '{}', falling back to all deployments",
-                tags,
-                model_name
-            );
-            // Fall back to regular routing without tag filter
-            return self.route_request(model_name, input_tokens).await;
-        }
-
-        // Then filter by health
-        let healthy_deployments = self.filter_healthy_deployments(&tagged_deployments).await;
-
-        if healthy_deployments.is_empty() {
-            tracing::warn!(
-                "No healthy deployments matching tags {:?} for model '{}'",
-                tags,
-                model_name
-            );
-            // Use all tagged deployments as fallback
-            return self
-                .select_deployment(&tagged_deployments, model_name, input_tokens)
-                .await;
-        }
-
-        self.select_deployment(&healthy_deployments, model_name, input_tokens)
+        self.route_with(model_name, input_tokens, request_tags, &HashSet::new())
             .await
     }
 
-    /// Filter deployments by tags
-    ///
-    /// Returns deployments that have at least one matching tag from the requested tags.
-    fn filter_deployments_by_tags<'a>(
+    /// Pick a deployment of `model_name`, skipping `exclude` (deployments already tried
+    /// for this request) when others are available.
+    async fn route_with(
         &self,
-        deployments: &[&'a ModelConfig],
-        request_tags: &[String],
-    ) -> Vec<&'a ModelConfig> {
-        deployments
+        model_name: &str,
+        input_tokens: Option<u32>,
+        request_tags: Option<&[String]>,
+        exclude: &HashSet<String>,
+    ) -> Result<RouteResult> {
+        let group = self.resolve_model_alias(model_name);
+        let mut candidates = self.find_model_deployments_owned(&group);
+        if candidates.is_empty() {
+            anyhow::bail!(crate::providers::error::ProviderError::ModelNotFound(
+                format!("Model '{}' not found in configuration", model_name)
+            ));
+        }
+        let group_size = candidates.len();
+
+        if let Some(tags) = request_tags.filter(|t| !t.is_empty()) {
+            if self.settings.enable_tag_filtering.unwrap_or(false) {
+                candidates = Self::filter_by_tags(candidates, tags, &group);
+            }
+        }
+
+        // Prefer deployments not yet tried for this request.
+        let untried: Vec<ModelConfig> = candidates
             .iter()
-            .filter(|deployment| {
-                if let Some(deployment_tags) = &deployment.tags {
-                    // Check if any of the request tags match the deployment's tags
-                    request_tags.iter().any(|tag| deployment_tags.contains(tag))
-                } else {
-                    false
-                }
+            .filter(|d| !exclude.contains(&Self::deployment_id_of(d)))
+            .cloned()
+            .collect();
+        if !untried.is_empty() {
+            candidates = untried;
+        }
+
+        // Cooldowns.
+        let available: Vec<ModelConfig> = candidates
+            .iter()
+            .filter(|d| !self.tracker.in_cooldown(&Self::deployment_id_of(d)))
+            .cloned()
+            .collect();
+        if available.is_empty() {
+            return Err(NoDeploymentAvailable {
+                model: group.clone(),
+                reason: format!(
+                    "all {} deployment(s) are cooling down after failures",
+                    candidates.len()
+                ),
+            }
+            .into());
+        }
+
+        // Per-deployment rpm / tpm for the current minute.
+        let est = u64::from(input_tokens.unwrap_or(0));
+        let under_limits: Vec<ModelConfig> = available
+            .iter()
+            .filter(|d| {
+                let load = self.tracker.load(&Self::deployment_id_of(d));
+                let rpm = d.litellm_params.rpm.or(d.rpm);
+                let tpm = d.litellm_params.tpm.or(d.tpm);
+                rpm.is_none_or(|r| load.requests_this_minute < u64::from(r))
+                    && tpm.is_none_or(|t| load.tokens_this_minute + est <= u64::from(t))
             })
-            .copied()
+            .cloned()
+            .collect();
+        if under_limits.is_empty() {
+            return Err(NoDeploymentAvailable {
+                model: group.clone(),
+                reason: format!(
+                    "all {} deployment(s) are at their rpm/tpm limit for this minute",
+                    available.len()
+                ),
+            }
+            .into());
+        }
+
+        // `order`: only the deployments with the lowest order value are eligible.
+        let min_order = under_limits
+            .iter()
+            .filter_map(|d| d.litellm_params.order)
+            .min();
+        let eligible: Vec<ModelConfig> = match min_order {
+            Some(min) => under_limits
+                .into_iter()
+                .filter(|d| d.litellm_params.order.unwrap_or(i32::MAX) == min)
+                .collect(),
+            None => under_limits,
+        };
+
+        let chosen = self.pick(&eligible, &group, input_tokens).await?;
+        let deployment_id = Self::deployment_id_of(&chosen);
+        let provider_config = self.create_provider_config(&chosen);
+        let provider = self
+            .provider_registry
+            .create_provider(&provider_config)
+            .context("Failed to create provider")?;
+        let estimated_cost = None;
+
+        Ok(RouteResult {
+            provider,
+            deployment: chosen,
+            deployment_id,
+            estimated_cost,
+            model_group: group,
+            group_size,
+            attempted_retries: 0,
+            attempted_fallbacks: 0,
+        })
+    }
+
+    /// Choose one deployment with the configured strategy.
+    async fn pick(
+        &self,
+        eligible: &[ModelConfig],
+        group: &str,
+        input_tokens: Option<u32>,
+    ) -> Result<ModelConfig> {
+        if eligible.len() == 1 {
+            return Ok(eligible[0].clone());
+        }
+        let loads: Vec<_> = eligible
+            .iter()
+            .map(|d| self.tracker.load(&Self::deployment_id_of(d)))
+            .collect();
+        let random_min = |scores: Vec<f64>| -> usize {
+            let best = scores.iter().cloned().fold(f64::INFINITY, f64::min);
+            let ties: Vec<usize> = (0..scores.len()).filter(|&i| scores[i] <= best).collect();
+            ties[rand::random::<usize>() % ties.len()]
+        };
+        let idx = match self.strategy_name.as_str() {
+            "simple-shuffle" | "shuffle" | "random" => weighted_shuffle(eligible),
+            "least-busy" => random_min(loads.iter().map(|l| l.in_flight as f64).collect()),
+            "usage-based-routing" | "usage-based-routing-v2" => {
+                random_min(loads.iter().map(|l| l.tokens_this_minute as f64).collect())
+            }
+            // Deployments with no latency data yet are tried first.
+            "latency-based-routing" => {
+                random_min(loads.iter().map(|l| l.latency_ms.unwrap_or(0.0)).collect())
+            }
+            _ => {
+                let refs: Vec<&ModelConfig> = eligible.iter().collect();
+                let decision = self
+                    .strategy
+                    .select_deployment(&refs, group, input_tokens)
+                    .await?;
+                return Ok(decision.deployment.clone());
+            }
+        };
+        Ok(eligible[idx].clone())
+    }
+
+    /// Tag routing: deployments carrying any of the request's tags; if none match,
+    /// deployments tagged `default`; if there are none either, all deployments.
+    fn filter_by_tags(
+        deployments: Vec<ModelConfig>,
+        request_tags: &[String],
+        group: &str,
+    ) -> Vec<ModelConfig> {
+        let has_tag = |d: &ModelConfig, wanted: &dyn Fn(&String) -> bool| {
+            d.tags.as_ref().is_some_and(|tags| tags.iter().any(wanted))
+        };
+        let tagged: Vec<ModelConfig> = deployments
+            .iter()
+            .filter(|d| has_tag(d, &|t| request_tags.contains(t)))
+            .cloned()
+            .collect();
+        if !tagged.is_empty() {
+            return tagged;
+        }
+        let defaults: Vec<ModelConfig> = deployments
+            .iter()
+            .filter(|d| has_tag(d, &|t| t == "default"))
+            .cloned()
+            .collect();
+        if !defaults.is_empty() {
+            return defaults;
+        }
+        tracing::warn!(
+            "No deployments of '{}' match tags {:?}; using all deployments",
+            group,
+            request_tags
+        );
+        deployments
+    }
+
+    /// Retries allowed after the first attempt for an error kind: LiteLLM's per-exception
+    /// `retry_policy` count if set, else `num_retries`.
+    fn retries_for(&self, kind: ErrorKind) -> u32 {
+        let policy = self.settings.retry_policy.as_ref();
+        let per_kind = policy.and_then(|p| match kind {
+            ErrorKind::BadRequest => p.bad_request_error_retries,
+            ErrorKind::Authentication | ErrorKind::NotFound => p.authentication_error_retries,
+            ErrorKind::Timeout => p.timeout_error_retries,
+            ErrorKind::RateLimit => p.rate_limit_error_retries,
+            ErrorKind::ContentPolicyViolation => p.content_policy_violation_error_retries,
+            ErrorKind::InternalServer => p.internal_server_error_retries,
+            ErrorKind::ContextWindowExceeded => None,
+        });
+        if let Some(n) = per_kind {
+            return n;
+        }
+        if !kind.is_retryable() {
+            return 0;
+        }
+        self.settings
+            .num_retries
+            .or_else(|| {
+                policy
+                    .and_then(|p| p.max_retries)
+                    .map(|m| m.saturating_sub(1))
+            })
+            .unwrap_or(DEFAULT_NUM_RETRIES)
+    }
+
+    fn backoff(&self, retry: u32, err: &anyhow::Error) -> Duration {
+        use crate::providers::error::ProviderError;
+        let policy = self.settings.retry_policy.as_ref();
+        let max = Duration::from_secs(policy.and_then(|p| p.max_backoff).unwrap_or(10));
+        if let Some(ProviderError::RateLimited {
+            retry_after: Some(secs),
+            ..
+        }) = err.downcast_ref::<ProviderError>()
+        {
+            return Duration::from_secs(*secs).min(max);
+        }
+        let base = policy
+            .and_then(|p| p.backoff_factor)
+            .unwrap_or(0.5)
+            .max(0.0);
+        Duration::from_secs_f64(base * 2f64.powi(retry.saturating_sub(1) as i32)).min(max)
+    }
+
+    /// Fallback model groups for an error, in order.
+    fn fallbacks_for(&self, group: &str, kind: ErrorKind) -> Vec<String> {
+        let list = match kind {
+            ErrorKind::ContextWindowExceeded => self.context_window_fallbacks.get(group).cloned(),
+            ErrorKind::ContentPolicyViolation => self.content_policy_fallbacks.get(group).cloned(),
+            // The same request would be refused by any model.
+            ErrorKind::BadRequest => None,
+            _ => Some(self.get_fallback_chain(group)),
+        };
+        let max = self.settings.max_fallbacks.unwrap_or(DEFAULT_MAX_FALLBACKS);
+        list.unwrap_or_default()
+            .into_iter()
+            .filter(|m| m != group)
+            .take(max)
             .collect()
     }
 
-    /// Execute a request with automatic retries and fallbacks
+    /// Execute a request with retries, cooldowns and fallbacks, with LiteLLM's semantics:
+    ///
+    /// - retryable errors (429, timeouts, 5xx) are retried `num_retries` times (or the
+    ///   per-exception count in `retry_policy`), preferring a deployment not tried yet;
+    /// - other errors are not retried;
+    /// - a deployment is cooled down for `cooldown_time` after a 429/401/404/408, or after
+    ///   more than `allowed_fails` failures in a minute (not when it's the group's only one);
+    /// - when the group is exhausted, a context-window error tries
+    ///   `context_window_fallbacks`, a content-policy error `content_policy_fallbacks`, and
+    ///   any other non-400 error `fallbacks` (or `default_fallbacks`).
     pub async fn execute_with_retries<F, Fut, T>(
         &self,
         model_name: &str,
@@ -257,115 +490,179 @@ impl ModelRouter {
         F: Fn(Arc<dyn ProviderTrait>) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        let retry_policy = self.settings.retry_policy.as_ref();
-        let max_retries = retry_policy.map(|p| p.max_retries).unwrap_or(3);
-        let backoff_factor = retry_policy.and_then(|p| p.backoff_factor).unwrap_or(2.0);
-        let max_backoff = retry_policy.and_then(|p| p.max_backoff).unwrap_or(60);
-
-        let mut last_error = None;
-
-        // Get fallback chain
-        let fallback_models = self.get_fallback_chain(model_name);
-        let models_to_try = if fallback_models.is_empty() {
-            vec![model_name.to_string()]
+        let original_group = self.resolve_model_alias(model_name);
+        let mut groups: Vec<String> = vec![original_group.clone()];
+        let mut fallback_list: Option<Vec<String>> = None;
+        let mut total_retries = 0u32;
+        let mut group_idx = 0usize;
+        let cooldown = if self.settings.disable_cooldowns.unwrap_or(false) {
+            Duration::ZERO
         } else {
-            let mut chain = vec![model_name.to_string()];
-            chain.extend(fallback_models);
-            chain
+            Duration::from_secs(self.settings.cooldown_time.unwrap_or(DEFAULT_COOLDOWN_SECS))
         };
+        let allowed_fails = self.settings.allowed_fails.unwrap_or(DEFAULT_ALLOWED_FAILS);
 
-        // Try each model in the fallback chain
-        for current_model in models_to_try {
-            let mut attempt = 0;
-
-            // Retry logic for current model
-            while attempt < max_retries {
-                match self.route_request(&current_model, input_tokens).await {
-                    Ok(route_result) => {
-                        let provider = route_result.provider.clone();
-                        let deployment_id = route_result.deployment_id.clone();
-
-                        let start = Instant::now();
-                        match request_fn(provider.clone()).await {
-                            Ok(result) => {
-                                let latency = start.elapsed();
-
-                                // Record success
-                                self.health_checker
-                                    .record_success(&deployment_id, latency)
-                                    .await;
-
-                                tracing::info!(
-                                    "Request succeeded: model={}, deployment={}, attempt={}, latency={:?}",
-                                    current_model, deployment_id, attempt + 1, latency
-                                );
-
-                                return Ok((result, route_result));
-                            }
-                            Err(err) => {
-                                let latency = start.elapsed();
-
-                                // Record failure
-                                self.health_checker
-                                    .record_failure(&deployment_id, latency)
-                                    .await;
-
-                                tracing::warn!(
-                                    "Request failed: model={}, deployment={}, attempt={}, error={}",
-                                    current_model,
-                                    deployment_id,
-                                    attempt + 1,
-                                    err
-                                );
-
-                                last_error = Some(err);
-                                attempt += 1;
-
-                                if attempt < max_retries {
-                                    // Calculate backoff delay
-                                    let backoff_secs = (backoff_factor.powi(attempt as i32) as u64)
-                                        .min(max_backoff);
-
-                                    tracing::info!(
-                                        "Retrying after {} seconds (attempt {}/{})",
-                                        backoff_secs,
-                                        attempt,
-                                        max_retries
-                                    );
-
-                                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-                                }
-                            }
-                        }
+        let last_error: anyhow::Error = loop {
+            let group = groups[group_idx].clone();
+            let mut exclude = HashSet::new();
+            let mut retries = 0u32;
+            let (err, kind) = loop {
+                let mut route = match self.route_with(&group, input_tokens, None, &exclude).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let kind = ErrorKind::classify(&e);
+                        break (e, kind);
                     }
-                    Err(err) => {
-                        tracing::error!("Failed to route request: {}", err);
-                        last_error = Some(err);
-                        break; // Move to next model in fallback chain
+                };
+                let id = route.deployment_id.clone();
+                let guard = self
+                    .tracker
+                    .start(&id, u64::from(input_tokens.unwrap_or(0)));
+                let start = Instant::now();
+                let timeout = route
+                    .deployment
+                    .litellm_params
+                    .timeout
+                    .or(self.settings.timeout)
+                    .filter(|t| *t > 0)
+                    .map(Duration::from_secs);
+                let call = request_fn(route.provider.clone());
+                let outcome = match timeout {
+                    Some(t) => match tokio::time::timeout(t, call).await {
+                        Ok(r) => r,
+                        Err(_) => Err(anyhow::Error::new(
+                            crate::providers::error::ProviderError::NetworkError(format!(
+                                "request to '{}' timed out after {}s",
+                                id,
+                                t.as_secs()
+                            )),
+                        )),
+                    },
+                    None => call.await,
+                };
+                drop(guard);
+                let latency = start.elapsed();
+                match outcome {
+                    Ok(result) => {
+                        self.tracker.record_success(&id, latency, 0);
+                        self.health_checker.record_success(&id, latency).await;
+                        self.latency_tracker
+                            .record(&id, latency.as_secs_f64() * 1000.0, true)
+                            .await;
+                        tracing::info!(
+                            "Request succeeded: model={}, deployment={}, retries={}, fallbacks={}, latency={:?}",
+                            group, id, total_retries, group_idx, latency
+                        );
+                        route.attempted_retries = total_retries;
+                        route.attempted_fallbacks = group_idx as u32;
+                        return Ok((result, route));
+                    }
+                    Err(e) => {
+                        let kind = ErrorKind::classify(&e);
+                        self.health_checker.record_failure(&id, latency).await;
+                        self.latency_tracker
+                            .record(&id, latency.as_secs_f64() * 1000.0, false)
+                            .await;
+                        if route.group_size > 1
+                            && self
+                                .tracker
+                                .record_failure(&id, kind, allowed_fails, cooldown)
+                        {
+                            tracing::warn!(
+                                "Deployment '{}' cooling down for {:?} after {:?}",
+                                id,
+                                cooldown,
+                                kind
+                            );
+                        }
+                        tracing::warn!(
+                            "Request failed: model={}, deployment={}, kind={:?}, error={}",
+                            group,
+                            id,
+                            kind,
+                            e
+                        );
+                        if retries < self.retries_for(kind) {
+                            retries += 1;
+                            total_retries += 1;
+                            exclude.insert(id);
+                            // No wait when another deployment can take the retry.
+                            let others =
+                                self.find_model_deployments_owned(&group).iter().any(|d| {
+                                    let did = Self::deployment_id_of(d);
+                                    !exclude.contains(&did) && !self.tracker.in_cooldown(&did)
+                                });
+                            if !others {
+                                tokio::time::sleep(self.backoff(retries, &e)).await;
+                            }
+                            continue;
+                        }
+                        break (e, kind);
                     }
                 }
-            }
+            };
 
-            // Log fallback attempt
-            if current_model != model_name {
-                tracing::info!(
-                    "Exhausted retries for {}, trying fallback model: {}",
-                    model_name,
-                    current_model
-                );
+            // Fallbacks are taken from the original model's lists, in order.
+            if fallback_list.is_none() {
+                let list = self.fallbacks_for(&original_group, kind);
+                if !list.is_empty() {
+                    tracing::info!(
+                        "Model '{}' failed ({:?}); trying fallbacks {:?}",
+                        original_group,
+                        kind,
+                        list
+                    );
+                }
+                groups.extend(list.iter().cloned());
+                fallback_list = Some(list);
             }
-        }
-
-        // All retries and fallbacks exhausted
-        Err(last_error.unwrap_or_else(|| {
-            anyhow::anyhow!(
-                "All retries exhausted for model '{}' and fallbacks",
-                model_name
-            )
-        }))
+            group_idx += 1;
+            if group_idx >= groups.len() {
+                break err;
+            }
+        };
+        Err(last_error)
     }
 
-    /// Find all deployments of a model (O(1) lookup using index)
+    /// Deployments serving `model_name`: exact matches, else the first wildcard
+    /// deployment pattern that matches (with `*` in `litellm_params.model` replaced by the
+    /// matched part, as LiteLLM does for `model_name: "openai/*"` or `"*"`).
+    fn find_model_deployments_owned(&self, model_name: &str) -> Vec<ModelConfig> {
+        if let Some(indices) = self.model_index.get(model_name) {
+            return indices.iter().map(|&i| self.models[i].clone()).collect();
+        }
+        let mut matched = Vec::new();
+        let mut matched_pattern: Option<&str> = None;
+        for &i in &self.wildcard_indices {
+            let d = &self.models[i];
+            if matched_pattern.is_some_and(|p| p != d.model_name) {
+                continue;
+            }
+            if let Some(captured) = wildcard_capture(&d.model_name, model_name) {
+                let mut concrete = d.clone();
+                concrete.model_name = model_name.to_string();
+                if concrete.litellm_params.model.contains('*') {
+                    concrete.litellm_params.model =
+                        concrete.litellm_params.model.replacen('*', &captured, 1);
+                }
+                if concrete
+                    .model_info
+                    .as_ref()
+                    .and_then(|i| i.id.as_ref())
+                    .is_none()
+                {
+                    // Distinct id per concrete model so cooldowns don't spread across models.
+                    concrete.model_info.get_or_insert_with(Default::default).id =
+                        Some(format!("{}:{}", Self::deployment_id_of(d), model_name));
+                }
+                matched_pattern = Some(&d.model_name);
+                matched.push(concrete);
+            }
+        }
+        matched
+    }
+
+    /// Find all deployments of a model (exact names only)
     fn find_model_deployments(&self, model_name: &str) -> Vec<&ModelConfig> {
         self.model_index
             .get(model_name)
@@ -373,78 +670,26 @@ impl ModelRouter {
             .unwrap_or_default()
     }
 
-    /// Filter deployments by health status (parallel health checks)
-    ///
-    /// Uses concurrent health checks instead of sequential for better performance.
-    /// With 10 deployments at 100ms each:
-    /// - Sequential: 1000ms total
-    /// - Parallel: ~100ms total
-    async fn filter_healthy_deployments<'a>(
-        &self,
-        deployments: &[&'a ModelConfig],
-    ) -> Vec<&'a ModelConfig> {
-        if deployments.is_empty() {
-            return Vec::new();
-        }
+    /// Whether `model_name` (or an alias of it) is served by any deployment, wildcards
+    /// included.
+    pub fn has_model(&self, model_name: &str) -> bool {
+        !self
+            .find_model_deployments_owned(&self.resolve_model_alias(model_name))
+            .is_empty()
+    }
 
-        // Create health check futures for all deployments in parallel
-        let health_futures = deployments.iter().map(|deployment| {
-            let deployment_id = self.get_deployment_id(deployment);
-            async move {
-                let is_healthy = self.health_checker.is_healthy(&deployment_id).await;
-                (*deployment, is_healthy)
-            }
-        });
-
-        // Execute all health checks concurrently
-        let results = join_all(health_futures).await;
-
-        // Filter to healthy deployments
-        results
+    /// Fallback models for a model: its own `fallbacks` entry, else `default_fallbacks`.
+    fn get_fallback_chain(&self, model_name: &str) -> Vec<String> {
+        self.settings
+            .fallbacks
+            .as_ref()
+            .and_then(|f| f.get(model_name))
+            .cloned()
+            .or_else(|| self.settings.default_fallbacks.clone())
+            .unwrap_or_default()
             .into_iter()
-            .filter_map(
-                |(deployment, is_healthy)| {
-                    if is_healthy {
-                        Some(deployment)
-                    } else {
-                        None
-                    }
-                },
-            )
+            .filter(|m| m != model_name)
             .collect()
-    }
-
-    /// Select a deployment using the routing strategy
-    async fn select_deployment(
-        &self,
-        deployments: &[&ModelConfig],
-        model_name: &str,
-        input_tokens: Option<u32>,
-    ) -> Result<RouteResult> {
-        // Use routing strategy to select deployment
-        let decision = self
-            .strategy
-            .select_deployment(deployments, model_name, input_tokens)
-            .await?;
-
-        // Create provider instance using the registry
-        let provider_config = self.create_provider_config(decision.deployment);
-        let provider = self
-            .provider_registry
-            .create_provider(&provider_config)
-            .context("Failed to create provider")?;
-
-        Ok(RouteResult {
-            provider,
-            deployment: decision.deployment.clone(),
-            deployment_id: self.get_deployment_id(decision.deployment),
-            estimated_cost: decision.estimated_cost,
-        })
-    }
-
-    /// Get fallback models for a given model
-    fn get_fallback_chain(&self, _model_name: &str) -> Vec<String> {
-        self.settings.fallbacks.clone().unwrap_or_default()
     }
 
     /// Resolve a model alias to the actual model name
@@ -510,8 +755,11 @@ impl ModelRouter {
         }
     }
 
-    /// Get deployment ID (unique identifier for a model deployment)
-    fn get_deployment_id(&self, model_config: &ModelConfig) -> String {
+    /// Deployment id: `model_info.id` when set (LiteLLM), else `name:model:api_base`.
+    pub fn deployment_id_of(model_config: &ModelConfig) -> String {
+        if let Some(id) = model_config.model_info.as_ref().and_then(|i| i.id.as_ref()) {
+            return id.clone();
+        }
         format!(
             "{}:{}:{}",
             model_config.model_name,
@@ -522,6 +770,21 @@ impl ModelRouter {
                 .as_deref()
                 .unwrap_or("default")
         )
+    }
+
+    /// Deployment id of a configured deployment (see [`Self::deployment_id_of`]).
+    fn get_deployment_id(&self, model_config: &ModelConfig) -> String {
+        Self::deployment_id_of(model_config)
+    }
+
+    /// Current-minute load, in-flight requests and latency of a deployment.
+    pub fn deployment_load(&self, deployment_id: &str) -> DeploymentLoad {
+        self.tracker.load(deployment_id)
+    }
+
+    /// Seconds left in a deployment's cooldown, if it is cooling down.
+    pub fn cooldown_remaining(&self, deployment_id: &str) -> Option<Duration> {
+        self.tracker.cooldown_remaining(deployment_id)
     }
 
     /// Get router statistics
@@ -560,6 +823,31 @@ pub struct RouteResult {
 
     /// Estimated cost for this route
     pub estimated_cost: Option<f64>,
+
+    /// Model group that served the request (after alias resolution and fallbacks)
+    pub model_group: String,
+
+    /// Number of deployments in that group
+    pub group_size: usize,
+
+    /// Retries made before this result (across all groups tried)
+    pub attempted_retries: u32,
+
+    /// Fallback groups tried before this result
+    pub attempted_fallbacks: u32,
+}
+
+impl std::fmt::Debug for RouteResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RouteResult")
+            .field("provider", &self.provider.get_provider_name())
+            .field("deployment_id", &self.deployment_id)
+            .field("model_group", &self.model_group)
+            .field("group_size", &self.group_size)
+            .field("attempted_retries", &self.attempted_retries)
+            .field("attempted_fallbacks", &self.attempted_fallbacks)
+            .finish()
+    }
 }
 
 /// Router statistics
@@ -571,9 +859,52 @@ pub struct RouterStats {
     pub deployment_stats: HashMap<String, ProviderHealth>,
 }
 
+/// LiteLLM's simple-shuffle: random, weighted by `weight`, else `rpm`, else `tpm`, else
+/// uniform.
+fn weighted_shuffle(deployments: &[ModelConfig]) -> usize {
+    let pick_weights = |f: &dyn Fn(&ModelConfig) -> Option<f64>| -> Option<Vec<f64>> {
+        let w: Vec<f64> = deployments.iter().map(|d| f(d).unwrap_or(0.0)).collect();
+        (w.iter().any(|x| *x > 0.0)).then_some(w)
+    };
+    let weights = pick_weights(&|d| d.litellm_params.weight)
+        .or_else(|| pick_weights(&|d| d.litellm_params.rpm.or(d.rpm).map(f64::from)))
+        .or_else(|| pick_weights(&|d| d.litellm_params.tpm.or(d.tpm).map(f64::from)));
+    match weights {
+        Some(w) => {
+            let total: f64 = w.iter().sum();
+            let mut r = rand::random::<f64>() * total;
+            for (i, x) in w.iter().enumerate() {
+                if r < *x {
+                    return i;
+                }
+                r -= x;
+            }
+            w.iter().rposition(|x| *x > 0.0).unwrap_or(0)
+        }
+        None => rand::random::<usize>() % deployments.len(),
+    }
+}
+
+/// Match a `model_name` pattern containing `*` against a requested model name, returning
+/// the part matched by the first `*`.
+fn wildcard_capture(pattern: &str, name: &str) -> Option<String> {
+    let (prefix, rest) = pattern.split_once('*')?;
+    let suffix = rest.replace('*', "");
+    if name.len() < prefix.len() + suffix.len()
+        || !name.starts_with(prefix)
+        || !name.ends_with(&suffix)
+    {
+        return None;
+    }
+    let captured = &name[prefix.len()..name.len() - suffix.len()];
+    (!captured.is_empty()).then(|| captured.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::proxy::config::ModelInfo;
 
     fn create_test_model(name: &str, provider: &str) -> ModelConfig {
         use crate::proxy::config::LiteLLMParams;
@@ -615,5 +946,379 @@ mod tests {
 
         let nonexistent = router.find_model_deployments("nonexistent");
         assert_eq!(nonexistent.len(), 0);
+    }
+
+    use crate::providers::error::ProviderError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn deployment(name: &str, model: &str, id: &str) -> ModelConfig {
+        let mut d = create_test_model(name, model);
+        d.model_info = Some(ModelInfo {
+            id: Some(id.to_string()),
+            ..Default::default()
+        });
+        d
+    }
+
+    fn api_error(status: u16, message: &str) -> anyhow::Error {
+        ProviderError::ApiError {
+            provider: "mock".to_string(),
+            status,
+            message: message.to_string(),
+        }
+        .into()
+    }
+
+    fn router(models: Vec<ModelConfig>, settings: RouterSettings) -> ModelRouter {
+        ModelRouter::new(models, settings, None)
+    }
+
+    fn fast_retries() -> RouterSettings {
+        RouterSettings {
+            retry_policy: Some(crate::proxy::config::RetryPolicy {
+                backoff_factor: Some(0.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_server_errors_num_retries_times() {
+        let r = router(
+            vec![deployment("gpt", "openai/gpt-4o", "a")],
+            RouterSettings {
+                num_retries: Some(2),
+                ..fast_retries()
+            },
+        );
+        let calls = AtomicUsize::new(0);
+        let (_, route) = r
+            .execute_with_retries("gpt", None, |_| async {
+                if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Err(api_error(500, "upstream exploded"))
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+            .expect("third attempt succeeds");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(route.attempted_retries, 2);
+
+        let calls = AtomicUsize::new(0);
+        let err = r
+            .execute_with_retries("gpt", None, |_| async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err::<(), _>(api_error(500, "still down"))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "1 attempt + 2 retries");
+        assert!(err.to_string().contains("still down"));
+    }
+
+    #[tokio::test]
+    async fn bad_requests_are_not_retried_or_fallen_back() {
+        let r = router(
+            vec![
+                deployment("gpt", "openai/gpt-4o", "a"),
+                deployment("claude", "anthropic/claude-sonnet-4-5", "b"),
+            ],
+            RouterSettings {
+                num_retries: Some(3),
+                fallbacks: Some(HashMap::from([("gpt".into(), vec!["claude".into()])])),
+                ..fast_retries()
+            },
+        );
+        let calls = AtomicUsize::new(0);
+        r.execute_with_retries("gpt", None, |_| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err::<(), _>(api_error(400, "invalid 'temperature'"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn per_exception_retry_policy() {
+        let r = router(
+            vec![deployment("gpt", "openai/gpt-4o", "a")],
+            RouterSettings {
+                num_retries: Some(5),
+                retry_policy: Some(crate::proxy::config::RetryPolicy {
+                    backoff_factor: Some(0.0),
+                    rate_limit_error_retries: Some(1),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let calls = AtomicUsize::new(0);
+        r.execute_with_retries("gpt", None, |_| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err::<(), _>(anyhow::Error::from(ProviderError::RateLimited {
+                provider: "mock".into(),
+                retry_after: Some(0),
+            }))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "RateLimitErrorRetries: 1");
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_the_next_model_group() {
+        let r = router(
+            vec![
+                deployment("claude", "anthropic/claude-sonnet-4-5", "a"),
+                deployment("gpt", "openai/gpt-4o", "b"),
+            ],
+            RouterSettings {
+                num_retries: Some(0),
+                fallbacks: Some(HashMap::from([("claude".into(), vec!["gpt".into()])])),
+                ..fast_retries()
+            },
+        );
+        let (provider, route) = r
+            .execute_with_retries("claude", None, |p| async move {
+                if p.get_provider_name() == "anthropic" {
+                    Err(api_error(503, "overloaded"))
+                } else {
+                    Ok(p.get_provider_name().to_string())
+                }
+            })
+            .await
+            .expect("fallback succeeds");
+        assert_eq!(provider, "openai");
+        assert_eq!(route.model_group, "gpt");
+        assert_eq!(route.attempted_fallbacks, 1);
+    }
+
+    #[tokio::test]
+    async fn default_fallbacks_apply_to_models_without_their_own() {
+        let r = router(
+            vec![
+                deployment("claude", "anthropic/claude-sonnet-4-5", "a"),
+                deployment("gpt", "openai/gpt-4o", "b"),
+            ],
+            RouterSettings {
+                num_retries: Some(0),
+                default_fallbacks: Some(vec!["gpt".into()]),
+                ..fast_retries()
+            },
+        );
+        let (_, route) = r
+            .execute_with_retries("claude", None, |p| async move {
+                if p.get_provider_name() == "anthropic" {
+                    Err(api_error(500, "boom"))
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(route.model_group, "gpt");
+    }
+
+    #[tokio::test]
+    async fn context_window_and_content_policy_fallbacks() {
+        let models = vec![
+            deployment("small", "anthropic/claude-haiku-4-5", "a"),
+            deployment("big", "openai/gpt-4.1", "b"),
+            deployment("other", "openai/gpt-4o", "c"),
+        ];
+        let settings = RouterSettings {
+            num_retries: Some(2),
+            fallbacks: Some(HashMap::from([("small".into(), vec!["other".into()])])),
+            context_window_fallbacks: Some(HashMap::from([("small".into(), vec!["big".into()])])),
+            content_policy_fallbacks: Some(HashMap::from([("small".into(), vec!["other".into()])])),
+            ..fast_retries()
+        };
+        let r = router(models, settings);
+        let calls = AtomicUsize::new(0);
+        let (model, route) = r
+            .execute_with_retries("small", None, |p| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if p.get_provider_name() == "anthropic" {
+                        Err(api_error(
+                            400,
+                            "This model's maximum context length is 200000 tokens \
+                             (context_length_exceeded)",
+                        ))
+                    } else {
+                        Ok(p.get_provider_name().to_string())
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(model, "openai");
+        assert_eq!(
+            route.model_group, "big",
+            "context window list, not fallbacks"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "no retry of the same group"
+        );
+
+        let (_, route) = r
+            .execute_with_retries("small", None, |p| async move {
+                if p.get_provider_name() == "anthropic" {
+                    Err(api_error(400, "The response was filtered (content_filter)"))
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(route.model_group, "other");
+    }
+
+    #[tokio::test]
+    async fn rate_limited_deployment_cools_down_and_retry_uses_another() {
+        let r = router(
+            vec![
+                deployment("gpt", "anthropic/claude-sonnet-4-5", "a"),
+                deployment("gpt", "openai/gpt-4o", "b"),
+            ],
+            RouterSettings {
+                num_retries: Some(1),
+                cooldown_time: Some(60),
+                ..fast_retries()
+            },
+        );
+        // Whichever deployment is picked first, a 429 from "a" moves the retry to "b".
+        for _ in 0..4 {
+            let (_, route) = r
+                .execute_with_retries("gpt", None, |p| async move {
+                    if p.get_provider_name() == "anthropic" {
+                        Err(anyhow::Error::from(ProviderError::RateLimited {
+                            provider: "mock".into(),
+                            retry_after: None,
+                        }))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await
+                .unwrap();
+            assert_eq!(route.deployment_id, "b");
+        }
+        // Once "a" has failed it is cooling down and never chosen.
+        if r.cooldown_remaining("a").is_some() {
+            for _ in 0..20 {
+                assert_eq!(
+                    r.route_request("gpt", None).await.unwrap().deployment_id,
+                    "b"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn single_deployment_group_is_never_cooled_down() {
+        let r = router(
+            vec![deployment("gpt", "openai/gpt-4o", "a")],
+            RouterSettings {
+                num_retries: Some(0),
+                ..fast_retries()
+            },
+        );
+        let _ = r
+            .execute_with_retries("gpt", None, |_| async {
+                Err::<(), _>(api_error(429, "slow down"))
+            })
+            .await;
+        assert!(r.cooldown_remaining("a").is_none());
+        assert!(r.route_request("gpt", None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn wildcard_deployments_serve_any_matching_model() {
+        let r = router(
+            vec![
+                deployment("gpt", "openai/gpt-4o", "a"),
+                create_test_model("openai/*", "openai/*"),
+            ],
+            RouterSettings::default(),
+        );
+        let route = r.route_request("openai/gpt-4o-mini", None).await.unwrap();
+        assert_eq!(route.deployment.litellm_params.model, "openai/gpt-4o-mini");
+        assert!(r.has_model("openai/o3"));
+        assert!(!r.has_model("anthropic/claude"));
+        assert_eq!(
+            r.route_request("gpt", None).await.unwrap().deployment_id,
+            "a"
+        );
+    }
+
+    #[tokio::test]
+    async fn lowest_order_wins() {
+        let mut first = deployment("gpt", "openai/gpt-4o", "primary");
+        first.litellm_params.order = Some(1);
+        let mut second = deployment("gpt", "openai/gpt-4o", "secondary");
+        second.litellm_params.order = Some(2);
+        let r = router(vec![second, first], RouterSettings::default());
+        for _ in 0..20 {
+            assert_eq!(
+                r.route_request("gpt", None).await.unwrap().deployment_id,
+                "primary"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn deployment_rpm_limit_is_enforced() {
+        let mut d = deployment("gpt", "openai/gpt-4o", "a");
+        d.litellm_params.rpm = Some(2);
+        let r = router(
+            vec![d],
+            RouterSettings {
+                num_retries: Some(0),
+                ..Default::default()
+            },
+        );
+        for _ in 0..2 {
+            r.execute_with_retries("gpt", None, |_| async { Ok(()) })
+                .await
+                .unwrap();
+        }
+        let err = r
+            .execute_with_retries("gpt", None, |_| async { Ok(()) })
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<NoDeploymentAvailable>().is_some());
+        assert_eq!(ErrorKind::classify(&err), ErrorKind::RateLimit);
+    }
+
+    #[test]
+    fn weighted_shuffle_respects_weights() {
+        let mut heavy = create_test_model("gpt", "openai/gpt-4o");
+        heavy.litellm_params.weight = Some(1.0);
+        let mut zero = create_test_model("gpt", "openai/gpt-4o");
+        zero.litellm_params.weight = Some(0.0);
+        let ds = vec![zero, heavy];
+        for _ in 0..50 {
+            assert_eq!(weighted_shuffle(&ds), 1);
+        }
+    }
+
+    #[test]
+    fn wildcard_capture_matches_prefix_and_suffix() {
+        assert_eq!(
+            wildcard_capture("openai/*", "openai/gpt-4o").as_deref(),
+            Some("gpt-4o")
+        );
+        assert_eq!(
+            wildcard_capture("*", "anything").as_deref(),
+            Some("anything")
+        );
+        assert_eq!(wildcard_capture("openai/*", "anthropic/x"), None);
+        assert_eq!(wildcard_capture("openai/*", "openai/"), None);
     }
 }
