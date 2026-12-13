@@ -19,7 +19,7 @@
 
 ultrallm is an open-source alternative to LiteLLM's proxy. Point any OpenAI client at it, keep your `model_list` config, and get one place to issue keys, cap spend and see every request, without a Python dependency tree in production.
 
-ultrallm is early: v0.1.0 is the first release. This README lists only what works today; [Known limitations](#known-limitations) and the [roadmap](ROADMAP.md) cover the rest.
+ultrallm is early: v0.2.0 is its second release, focused on LiteLLM parity. This README lists only what works today; [Known limitations](#known-limitations) and the [roadmap](ROADMAP.md) cover the rest.
 
 ## Why ultrallm
 
@@ -35,7 +35,7 @@ ultrallm is early: v0.1.0 is the first release. This README lists only what work
 curl -fsSL https://raw.githubusercontent.com/goodput-dev/ultrallm/main/install.sh | sh
 ```
 
-The script detects your OS and CPU, downloads the matching archive from the [latest release](https://github.com/goodput-dev/ultrallm/releases/latest), checks its SHA-256 and installs `ultrallm` to `~/.local/bin` (set `INSTALL_DIR` to change it, or `ULTRALLM_VERSION=v0.1.0` to pin a version). On Linux it installs the static musl build by default. That build has no local (ONNX) embeddings; `ULTRALLM_LIBC=gnu` installs the full build.
+The script detects your OS and CPU, downloads the matching archive from the [latest release](https://github.com/goodput-dev/ultrallm/releases/latest), checks its SHA-256 and installs `ultrallm` to `~/.local/bin` (set `INSTALL_DIR` to change it, or `ULTRALLM_VERSION=v0.2.0` to pin a version). On Linux it installs the static musl build by default. That build has no local (ONNX) embeddings; `ULTRALLM_LIBC=gnu` installs the full build.
 
 Other ways to install:
 
