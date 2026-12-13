@@ -146,10 +146,11 @@ impl LangfuseCallback {
             return Ok(());
         }
 
+        let batch_size = events.len();
         let batch = LangfuseBatch {
             batch: events,
             metadata: LangfuseMetadata {
-                batch_size: events.len(),
+                batch_size,
                 sdk_integration: "ultrallm".to_string(),
                 sdk_name: "ultrallm".to_string(),
                 sdk_version: env!("CARGO_PKG_VERSION").to_string(),
