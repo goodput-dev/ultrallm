@@ -330,7 +330,7 @@ impl BudgetRepository for PostgresBudgetRepository {
 
         sqlx::query(
             "INSERT INTO budget_limits (id, entity_type, entity_id, limit_type, limit_value, current_usage, reset_at, created_at, updated_at)
-             VALUES ($1, $2::budget_entity_type, $3, $4::budget_limit_type, $5, $6, $7, $8, $9)"
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
         )
         .bind(budget.id)
         .bind(&entity_type_str)

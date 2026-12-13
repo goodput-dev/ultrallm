@@ -97,6 +97,8 @@ pub struct AppState {
     /// Tamper-evident audit-lineage sink (enterprise; `None` in the community build
     /// or without a valid license). Wired in `create_router`.
     pub audit_sink: Option<Arc<dyn crate::proxy::audit::AuditSink>>,
+    /// Budgets and rate limits of keys, teams, organisations and users.
+    pub governance: Arc<crate::proxy::governance::GovernanceService>,
 }
 
 pub mod init;
