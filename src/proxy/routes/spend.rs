@@ -304,34 +304,44 @@ pub struct ModelPricingQuery {
     pub provider: Option<String>,
 }
 
-/// Get model pricing information
+/// Get model pricing information from the model cost map. `model` is looked up like a
+/// deployment model (`gpt-4o`, `openai/gpt-4o`, `bedrock/anthropic.claude-…`), with
+/// `provider` as an optional hint. 404 when the map does not price the model.
 pub async fn get_model_pricing(
-    State(state): State<AppState>,
+    State(_state): State<AppState>,
     Query(query): Query<ModelPricingQuery>,
 ) -> impl IntoResponse {
-    let provider = query.provider.unwrap_or_else(|| "openai".to_string());
-
-    match state
-        .cost_service
-        .calculator
-        .get_model_pricing_info(&query.model, &provider)
-        .await
-    {
-        Ok((input_cost, output_cost)) => {
+    let overrides = crate::proxy::cost::CostOverrides {
+        provider: query.provider.clone(),
+        ..Default::default()
+    };
+    match crate::proxy::cost::model_map::resolve_pricing(&query.model, &overrides) {
+        Some(entry) => {
             let pricing_info = serde_json::json!({
                 "model": query.model,
-                "provider": provider,
-                "input_cost_per_token": input_cost,
-                "output_cost_per_token": output_cost,
+                "provider": entry.litellm_provider,
+                "matched_key": entry.key,
+                "input_cost_per_token": entry.input_cost_per_token.unwrap_or(0.0),
+                "output_cost_per_token": entry.output_cost_per_token.unwrap_or(0.0),
+                "cache_read_input_token_cost": entry.cache_read_input_token_cost,
+                "cache_creation_input_token_cost": entry.cache_creation_input_token_cost,
+                "max_input_tokens": entry.max_input_tokens,
+                "max_output_tokens": entry.max_output_tokens,
+                "mode": entry.mode,
                 "currency": "USD"
             });
-
             (StatusCode::OK, Json(SuccessResponse::new(pricing_info))).into_response()
         }
-        Err(err) => {
-            let error =
-                ErrorResponse::new("pricing_failed", "INTERNAL_SERVER_ERROR", err.to_string());
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
+        None => {
+            let error = ErrorResponse::new(
+                "model_not_found",
+                "NOT_FOUND",
+                format!(
+                    "No pricing for model '{}' in the model cost map",
+                    query.model
+                ),
+            );
+            (StatusCode::NOT_FOUND, Json(error)).into_response()
         }
     }
 }

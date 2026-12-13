@@ -75,14 +75,45 @@ model_list:
 | xAI | `xai/` | tested | OpenAI SSE | – | – | Bearer | XAI_API_KEY, XAI_API_BASE |
 | Fireworks AI | `fireworks_ai/` | tested | OpenAI SSE | OpenAI-compatible | – | Bearer | FIREWORKS_AI_API_KEY, FIREWORKS_API_KEY, FIREWORKS_AI_API_BASE |
 | OpenRouter | `openrouter/` | tested | OpenAI SSE | – | – | Bearer | OPENROUTER_API_KEY, OR_API_KEY, OPENROUTER_API_BASE |
-| Together AI | `together_ai/` | tested | OpenAI SSE | OpenAI-compatible | – | Bearer | TOGETHERAI_API_KEY, TOGETHER_AI_API_KEY, TOGETHER_API_KEY |
+| Together AI | `together_ai/` | tested | OpenAI SSE | OpenAI-compatible | tested (`/v1/rerank`) | Bearer | TOGETHERAI_API_KEY, TOGETHER_AI_API_KEY, TOGETHER_API_KEY |
+| Voyage AI | `voyage/` | – | – | tested (`input_type`, `dimensions` → `output_dimension`) | tested (`top_n` → `top_k`) | Bearer, `https://api.voyageai.com/v1` | VOYAGE_API_KEY |
+| Jina AI | `jina_ai/`, `jina/` | – | – | OpenAI-compatible | tested | Bearer, `https://api.jina.ai/v1` | JINA_AI_API_KEY, JINA_API_KEY |
 
 "OpenAI SSE" / "OpenAI-compatible": the provider uses the same tested
 OpenAI-compatible code path as the tested rows, but has no provider-specific
 test of its own.
 
 Other registered providers (perplexity, deepinfra, nvidia_nim, cerebras,
-sambanova, voyage, jina, ...) are not covered by these tests.
+sambanova, ...) are not covered by these tests.
+
+## Embeddings and rerank
+
+`/v1/embeddings` forwards `encoding_format`, `dimensions`, `user` and any
+other non-proxy key (`input_type`, `task_type`, ...). Rerank is served at
+`/rerank`, `/v1/rerank` and `/v2/rerank` with the Cohere / LiteLLM body
+(`query`, `documents`, `top_n`, `return_documents`, plus provider keys such
+as `rank_fields` or `max_tokens_per_doc`). Responses are normalised to
+`{id, results: [{index, relevance_score, document?}], meta}`. Upstream
+errors keep their status (`tests/provider_embed_rerank_test.rs`).
+
+## Images and audio
+
+`/v1/images/generations`, `/v1/audio/speech`, `/v1/audio/transcriptions` and
+`/v1/audio/translations` resolve `model` against the `model_list` (like
+chat) and call the deployment's provider through the router, so retries,
+fallbacks and per-deployment keys apply. Every OpenAI parameter the client
+sends is forwarded and the deployment sets the model. Speech returns the
+upstream audio bytes and content type; transcriptions return the upstream
+body as is (JSON, text, SRT or VTT). Upstream errors keep their status and
+error code (for example `content_policy_violation`).
+
+Supported providers: OpenAI (and any `openai/` + `api_base` server), Azure
+OpenAI (`/openai/deployments/{deployment}/images/generations`,
+`audio/speech`, `audio/transcriptions`, `audio/translations`) and the
+OpenAI-compatible providers (Groq, Together, Fireworks, ...). Tested in
+`tests/provider_media_test.rs`: OpenAI and Azure images, OpenAI speech,
+OpenAI / Groq transcriptions (multipart) and Azure translations. Other
+providers answer `501` for these endpoints.
 
 ## Known gaps
 
@@ -95,6 +126,8 @@ sambanova, voyage, jina, ...) are not covered by these tests.
 - Ollama: `ollama/` uses `/api/chat` like `ollama_chat/` (LiteLLM uses
   `/api/generate` for `ollama/`).
 - `drop_params` is not implemented.
+- Images / audio: no Bedrock, Vertex (Imagen), Gemini, Deepgram or ElevenLabs
+  routing; image edits and variations are not implemented.
 
 ## Error classification (for routing)
 

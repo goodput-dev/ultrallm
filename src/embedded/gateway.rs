@@ -749,7 +749,7 @@ async fn start_stream(
 }
 
 /// A complete response as the chunks a stream would have carried.
-fn completion_as_chunks(response: &Value) -> Vec<anyhow::Result<Value>> {
+pub(crate) fn completion_as_chunks(response: &Value) -> Vec<anyhow::Result<Value>> {
     let message = &response["choices"][0]["message"];
     let mut delta = json!({"role": "assistant"});
     for key in ["content", "reasoning_content"] {

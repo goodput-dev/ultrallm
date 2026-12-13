@@ -26,8 +26,9 @@ license = "MIT"
 repository = "https://github.com/goodput-dev/ultrallm"
 homepage = "https://github.com/goodput-dev/ultrallm"
 readme = "README.md"
-# Only what the crate needs to build: sources, SQL migrations, the pricing table, licences.
-include = ["/src/**/*", "/migrations/**/*.sql", "/data/pricing.json", "/README.md", "/LICENSE", "/LICENSE-BSL", "/LICENSING.md", "/CHANGELOG.md"]
+# Only what the crate needs to build: sources, SQL migrations, the pricing tables (including
+# the LiteLLM model cost map and its attribution in data/README.md), licences.
+include = ["/src/**/*", "/migrations/**/*.sql", "/data/pricing.json", "/data/model_prices_and_context_window.json", "/data/README.md", "/README.md", "/LICENSE", "/LICENSE-BSL", "/LICENSING.md", "/CHANGELOG.md"]
 keywords = ["llm", "gateway", "proxy", "provenance", "audit"]
 categories = ["web-programming::http-server", "api-bindings"]
 
@@ -46,6 +47,9 @@ server = [
     "dep:jsonwebtoken", "dep:bcrypt", "dep:mimalloc", "axum/multipart", "dep:zip",
     # SAML response verification (src/proxy/auth/sso/saml.rs) is always compiled.
     "dep:x509-parser", "dep:sha1",
+    # The server's /v1/messages and /v1/responses reuse the embedded gateway's pure format
+    # translators (src/embedded/formats); `embedded` adds no dependencies.
+    "embedded",
 ]
 
 # A gateway to embed in another program (a desktop app, an agent, a multi-tenant

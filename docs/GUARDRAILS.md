@@ -27,11 +27,13 @@ There are no default **output** guardrails, so the output check is currently a n
 - `POST /v1/chat/completions` (streaming and non-streaming): the text content of every
   message is joined and checked before the cache lookup and provider call. Only messages
   whose `content` is a plain string are checked; array (multi-part) content is skipped.
+- `POST /v1/responses` and `POST /v1/messages`: translated to chat completions first, then
+  checked exactly like `/v1/chat/completions` (input checks always, output checks on
+  non-streaming requests). Blocks are reported in each API's own error shape.
 - `POST /v1/moderations`: each input is run through the same guardrails and the detections
   are mapped onto OpenAI moderation categories.
 
-Other endpoints (`/v1/completions`, `/v1/messages`, `/v1/responses`, embeddings, etc.) are
-not checked.
+Other endpoints (`/v1/completions`, embeddings, pass-through routes, etc.) are not checked.
 
 ### Blocked requests
 

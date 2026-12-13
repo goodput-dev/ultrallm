@@ -85,7 +85,7 @@ impl PipelineStage for LoggingStage {
             api_key_id: user_context.as_ref().and_then(|uc| uc.api_key_id),
             model: ctx.model_name.clone(),
             provider: provider_name,
-            endpoint: "/v1/chat/completions".to_string(),
+            endpoint: ctx.endpoint.to_string(),
             method: "POST".to_string(),
             status_code: ctx.status_code as i32,
             request_body,

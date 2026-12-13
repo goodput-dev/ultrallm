@@ -79,6 +79,12 @@ pub const PROXY_ONLY_PARAMS: &[&str] = &[
     "additional_drop_params",
 ];
 
+/// Whether a client request key is forwarded to the provider (not proxy-only,
+/// not `litellm_*`, not null).
+pub fn is_forwardable_param(key: &str, value: &Value) -> bool {
+    !PROXY_ONLY_PARAMS.contains(&key) && !key.starts_with("litellm_") && !value.is_null()
+}
+
 impl ChatCompletionRequest {
     /// The parameters sent to the provider: the named OpenAI fields that are
     /// set, plus every key in [`Self::extra`] that is not proxy-only. `model`
@@ -87,11 +93,7 @@ impl ChatCompletionRequest {
         let mut params: HashMap<String, Value> = self
             .extra
             .iter()
-            .filter(|(k, v)| {
-                !PROXY_ONLY_PARAMS.contains(&k.as_str())
-                    && !k.starts_with("litellm_")
-                    && !v.is_null()
-            })
+            .filter(|(k, v)| is_forwardable_param(k, v))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let mut put = |key: &str, value: Option<Value>| {
@@ -168,6 +170,14 @@ pub struct EmbeddingRequest {
     pub input: Value,
     pub encoding_format: Option<String>,
     pub dimensions: Option<i32>,
+    /// End-user id, forwarded upstream.
+    #[serde(default)]
+    pub user: Option<String>,
+    /// Other provider parameters (`input_type`, `task_type`, ...), forwarded
+    /// unless proxy-only.
+    #[serde(flatten)]
+    #[schema(ignore)]
+    pub extra: HashMap<String, Value>,
 }
 
 impl EmbeddingRequest {
@@ -224,6 +234,11 @@ pub struct RerankRequest {
     pub return_documents: Option<bool>,
     /// Maximum chunks per document (for long documents)
     pub max_chunks_per_doc: Option<usize>,
+    /// Other provider parameters (`rank_fields`, `max_tokens_per_doc`, ...),
+    /// forwarded unless proxy-only.
+    #[serde(flatten)]
+    #[schema(ignore)]
+    pub extra: HashMap<String, Value>,
 }
 
 impl RerankRequest {

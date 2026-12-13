@@ -289,6 +289,175 @@ pub fn join_url(base: &str, path: &str) -> String {
     )
 }
 
+/// An OpenAI JSON body for images / speech: the client's params with the
+/// deployment's model.
+pub fn openai_model_body(model: &str, params: &HashMap<String, Value>) -> Value {
+    let mut body: serde_json::Map<String, Value> = params
+        .iter()
+        .filter(|(k, v)| k.as_str() != "model" && !v.is_null())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if !model.is_empty() {
+        body.insert("model".into(), Value::String(model.to_string()));
+    } else if let Some(m) = params.get("model") {
+        body.insert("model".into(), m.clone());
+    }
+    Value::Object(body)
+}
+
+/// An OpenAI multipart form for transcriptions / translations.
+pub fn openai_audio_form(
+    model: &str,
+    file: super::AudioFile,
+    fields: Vec<(String, String)>,
+) -> anyhow::Result<reqwest::multipart::Form> {
+    let mut part = reqwest::multipart::Part::bytes(file.bytes).file_name(file.filename);
+    if let Some(ct) = file.content_type.as_deref() {
+        part = part.mime_str(ct)?;
+    }
+    let mut form = reqwest::multipart::Form::new().part("file", part);
+    let mut has_model = false;
+    for (k, v) in fields {
+        if k == "model" {
+            if model.is_empty() {
+                has_model = true;
+                form = form.text(k, v);
+            }
+            continue;
+        }
+        form = form.text(k, v);
+    }
+    if !has_model {
+        form = form.text("model", model.to_string());
+    }
+    Ok(form)
+}
+
+/// Send a request and return the body as-is with its content type.
+pub async fn send_raw(
+    builder: reqwest::RequestBuilder,
+    opts: &RequestOptions,
+    provider_name: &str,
+) -> anyhow::Result<super::RawResponse> {
+    let response = send_checked(builder, opts, provider_name, false).await?;
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let body = response
+        .bytes()
+        .await
+        .map_err(|e| ProviderError::from_reqwest(provider_name, e))?
+        .to_vec();
+    Ok(super::RawResponse { content_type, body })
+}
+
+/// Text of a rerank document (a string, or an object's `text`).
+pub fn rerank_doc_text(doc: &Value) -> String {
+    match doc {
+        Value::String(s) => s.clone(),
+        other => other
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| other.to_string()),
+    }
+}
+
+/// A Cohere-style rerank body (`model`, `query`, `documents`, `top_n` under
+/// `top_field`) plus every other client parameter.
+pub fn rerank_body(
+    model: &str,
+    query: &str,
+    documents: &[Value],
+    params: &HashMap<String, Value>,
+    top_field: &str,
+) -> Value {
+    let docs: Vec<Value> = if top_field == "top_k" {
+        // Voyage takes plain strings.
+        documents
+            .iter()
+            .map(|d| Value::String(rerank_doc_text(d)))
+            .collect()
+    } else {
+        documents.to_vec()
+    };
+    let mut body = serde_json::Map::new();
+    for (k, v) in params {
+        if v.is_null()
+            || matches!(
+                k.as_str(),
+                "model" | "query" | "documents" | "max_chunks_per_doc"
+            )
+        {
+            continue;
+        }
+        let key = if k == "top_n" { top_field } else { k.as_str() };
+        body.insert(key.to_string(), v.clone());
+    }
+    body.insert("model".into(), Value::String(model.to_string()));
+    body.insert("query".into(), Value::String(query.to_string()));
+    body.insert("documents".into(), Value::Array(docs));
+    Value::Object(body)
+}
+
+/// Normalise a rerank answer (`results` from Cohere / Jina / Together,
+/// `data` from Voyage) to `{id, results: [{index, relevance_score,
+/// document?}], meta}`.
+pub fn normalize_rerank_response(
+    resp: &Value,
+    documents: &[Value],
+    params: &HashMap<String, Value>,
+    model: &str,
+) -> Value {
+    let return_documents = params
+        .get("return_documents")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let items = resp
+        .get("results")
+        .or_else(|| resp.get("data"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let results: Vec<Value> = items
+        .iter()
+        .map(|r| {
+            let index = r.get("index").and_then(Value::as_u64).unwrap_or(0);
+            let mut out = serde_json::json!({
+                "index": index,
+                "relevance_score": r.get("relevance_score").cloned().unwrap_or(serde_json::json!(0.0)),
+            });
+            match r.get("document") {
+                Some(Value::String(s)) => out["document"] = serde_json::json!({"text": s}),
+                Some(doc @ Value::Object(_)) => out["document"] = doc.clone(),
+                _ if return_documents => {
+                    if let Some(d) = documents.get(index as usize) {
+                        out["document"] = serde_json::json!({"text": rerank_doc_text(d)});
+                    }
+                }
+                _ => {}
+            }
+            out
+        })
+        .collect();
+    let meta =
+        resp.get("meta")
+            .cloned()
+            .unwrap_or_else(|| match resp.pointer("/usage/total_tokens") {
+                Some(t) => serde_json::json!({"billed_units": {"total_tokens": t}}),
+                None => Value::Null,
+            });
+    serde_json::json!({
+        "id": resp.get("id").cloned().unwrap_or_else(|| Value::String(uuid::Uuid::new_v4().to_string())),
+        "model": model,
+        "results": results,
+        "meta": meta,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
