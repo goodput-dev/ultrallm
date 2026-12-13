@@ -96,7 +96,7 @@ impl Gateway {
             .register(
                 "user@example.com".into(),
                 "user".into(),
-                random_secret("pw"),
+                uuid::Uuid::new_v4().simple().to_string(),
                 false,
             )
             .await
@@ -539,7 +539,7 @@ async fn governance_repository_on_postgres() {
         .create(CreateUser {
             email: format!("{tag}@example.com"),
             username: tag.clone(),
-            password: random_secret("pw"),
+            password: uuid::Uuid::new_v4().simple().to_string(),
             is_admin: Some(false),
         })
         .await
