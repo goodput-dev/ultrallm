@@ -557,8 +557,12 @@ async fn streaming_requests_are_served_from_and_stored_in_the_cache() {
     assert!(chunks
         .iter()
         .all(|c| c["object"] == "chat.completion.chunk"));
+    // `include_usage`: the last chunk carries the usage and no choices, as from OpenAI.
+    let last = chunks.last().unwrap();
+    assert_eq!(last["choices"], json!([]));
+    assert!(last["usage"]["total_tokens"].is_number(), "{last}");
     assert_eq!(
-        chunks.last().unwrap()["choices"][0]["finish_reason"],
+        chunks[chunks.len() - 2]["choices"][0]["finish_reason"],
         "stop"
     );
     assert_eq!(streamed.cache_key, plain.cache_key);
