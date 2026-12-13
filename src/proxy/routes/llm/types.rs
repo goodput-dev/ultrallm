@@ -29,11 +29,89 @@ pub struct ChatCompletionRequest {
     pub metadata: Option<HashMap<String, Value>>,
     /// Episode ID for feedback tracking (UltraLLM extension)
     pub episode_id: Option<Uuid>,
-    /// User identifier for conditional routing (UltraLLM extension)
+    /// End-user identifier (OpenAI `user`; also used for conditional routing).
     pub user: Option<String>,
+    /// Every other request parameter (`response_format`, `seed`, `n`,
+    /// `logprobs`, `top_logprobs`, `parallel_tool_calls`,
+    /// `max_completion_tokens`, `reasoning_effort`, `stream_options`,
+    /// `logit_bias`, `modalities`, `audio`, `prediction`, `service_tier`,
+    /// provider-specific keys such as `top_k` or `thinking`, ...). Forwarded
+    /// to the provider as is, minus the proxy-only keys in
+    /// [`PROXY_ONLY_PARAMS`].
+    #[serde(flatten)]
+    #[schema(ignore)]
+    pub extra: HashMap<String, Value>,
 }
 
+/// Request-body keys that steer the proxy (LiteLLM's request-level
+/// controls, credentials, logging metadata) and are never sent upstream.
+pub const PROXY_ONLY_PARAMS: &[&str] = &[
+    "metadata",
+    "episode_id",
+    "tags",
+    "fallbacks",
+    "context_window_fallbacks",
+    "content_policy_fallbacks",
+    "num_retries",
+    "max_retries",
+    "timeout",
+    "stream_timeout",
+    "mock_response",
+    "mock_testing_fallbacks",
+    "caching",
+    "cache",
+    "no-cache",
+    "ttl",
+    "guardrails",
+    "api_key",
+    "api_base",
+    "base_url",
+    "api_version",
+    "organization",
+    "custom_llm_provider",
+    "extra_headers",
+    "litellm_metadata",
+    "litellm_logging_obj",
+    "proxy_server_request",
+    "user_api_key",
+    "model_list",
+    "drop_params",
+    "additional_drop_params",
+];
+
 impl ChatCompletionRequest {
+    /// The parameters sent to the provider: the named OpenAI fields that are
+    /// set, plus every key in [`Self::extra`] that is not proxy-only. `model`
+    /// and `messages` are not included (the deployment sets the upstream model).
+    pub fn provider_params(&self) -> HashMap<String, Value> {
+        let mut params: HashMap<String, Value> = self
+            .extra
+            .iter()
+            .filter(|(k, v)| {
+                !PROXY_ONLY_PARAMS.contains(&k.as_str())
+                    && !k.starts_with("litellm_")
+                    && !v.is_null()
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut put = |key: &str, value: Option<Value>| {
+            if let Some(v) = value {
+                params.insert(key.to_string(), v);
+            }
+        };
+        put("temperature", self.temperature.map(Value::from));
+        put("max_tokens", self.max_tokens.map(Value::from));
+        put("top_p", self.top_p.map(Value::from));
+        put("frequency_penalty", self.frequency_penalty.map(Value::from));
+        put("presence_penalty", self.presence_penalty.map(Value::from));
+        put("stop", self.stop.clone());
+        put("stream", self.stream.map(Value::from));
+        put("tools", self.tools.clone());
+        put("tool_choice", self.tool_choice.clone());
+        put("user", self.user.clone().map(Value::from));
+        params
+    }
+
     /// Get the model to use, falling back to the default from config
     pub fn get_model(&self, state: &AppState) -> String {
         self.model.clone().unwrap_or_else(|| {

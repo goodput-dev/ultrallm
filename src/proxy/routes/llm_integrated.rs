@@ -464,7 +464,7 @@ pub async fn chat_completions_integrated(
 
                     plugin_context.response = Some(PluginResponse {
                         data: serde_json::json!({"error": err.to_string()}),
-                        status_code: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                        status_code: provider_error_status(&err).as_u16(),
                         headers: std::collections::HashMap::new(),
                         latency_ms: start_time.elapsed().as_millis() as i64,
                     });
@@ -493,11 +493,7 @@ pub async fn chat_completions_integrated(
                     )
                     .await;
 
-                    return create_error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "streaming_error",
-                        &format!("Streaming error: {}", err),
-                    );
+                    return provider_error_response(&err, "streaming_error");
                 }
             }
         }
@@ -718,7 +714,7 @@ pub async fn chat_completions_integrated(
         }
         Err(err) => {
             let error_message = err.to_string();
-            let error_status = infer_status_code_from_error(&error_message);
+            let error_status = provider_error_status(&err);
             let latency_ms = start_time.elapsed().as_millis() as i32;
             plugin_context.response = Some(PluginResponse {
                 data: serde_json::json!({"error": error_message}),
@@ -777,7 +773,7 @@ pub async fn chat_completions_integrated(
             )
             .await;
 
-            create_error_response(error_status, "completion_error", &error_message)
+            provider_error_response(&err, "completion_error")
         }
     }
 }
@@ -810,6 +806,29 @@ fn create_error_response(
 ) -> axum::response::Response {
     let error = ErrorResponse::new(error_code, error_code.to_uppercase(), message);
     (status, Json(error)).into_response()
+}
+
+/// HTTP status for a failed provider call: the typed upstream status when
+/// the error is a `ProviderError`, else a `status NNN` found in the message,
+/// else 500.
+fn provider_error_status(err: &anyhow::Error) -> StatusCode {
+    match crate::providers::error::ProviderError::find(err) {
+        Some(pe) => StatusCode::from_u16(pe.status_code()).unwrap_or(StatusCode::BAD_GATEWAY),
+        None => infer_status_code_from_error(&err.to_string()),
+    }
+}
+
+/// OpenAI-shaped error response for a failed provider call, keeping the
+/// upstream status and error code.
+fn provider_error_response(err: &anyhow::Error, fallback_code: &str) -> axum::response::Response {
+    match crate::providers::error::ProviderError::find(err) {
+        Some(pe) => (provider_error_status(err), Json(pe.openai_error_body())).into_response(),
+        None => create_error_response(
+            infer_status_code_from_error(&err.to_string()),
+            fallback_code,
+            &err.to_string(),
+        ),
+    }
 }
 
 fn infer_status_code_from_error(message: &str) -> StatusCode {
@@ -1010,49 +1029,12 @@ async fn trigger_webhook(
     });
 }
 
+/// Build the provider parameters from a ChatCompletionRequest: every
+/// OpenAI parameter the client sent (named or not), minus proxy-only keys.
 fn build_request_params(
     request: &ChatCompletionRequest,
 ) -> std::collections::HashMap<String, serde_json::Value> {
-    let mut params = std::collections::HashMap::new();
-
-    if let Some(temp) = request.temperature {
-        params.insert("temperature".to_string(), serde_json::Value::from(temp));
-    }
-    if let Some(max_tokens) = request.max_tokens {
-        params.insert(
-            "max_tokens".to_string(),
-            serde_json::Value::from(max_tokens),
-        );
-    }
-    if let Some(top_p) = request.top_p {
-        params.insert("top_p".to_string(), serde_json::Value::from(top_p));
-    }
-    if let Some(freq_penalty) = request.frequency_penalty {
-        params.insert(
-            "frequency_penalty".to_string(),
-            serde_json::Value::from(freq_penalty),
-        );
-    }
-    if let Some(pres_penalty) = request.presence_penalty {
-        params.insert(
-            "presence_penalty".to_string(),
-            serde_json::Value::from(pres_penalty),
-        );
-    }
-    if let Some(ref stop) = request.stop {
-        params.insert("stop".to_string(), stop.clone());
-    }
-    if let Some(stream) = request.stream {
-        params.insert("stream".to_string(), serde_json::Value::from(stream));
-    }
-    if let Some(ref tools) = request.tools {
-        params.insert("tools".to_string(), tools.clone());
-    }
-    if let Some(ref tool_choice) = request.tool_choice {
-        params.insert("tool_choice".to_string(), tool_choice.clone());
-    }
-
-    params
+    request.provider_params()
 }
 
 fn headers_to_map(headers: &HeaderMap) -> std::collections::HashMap<String, String> {
