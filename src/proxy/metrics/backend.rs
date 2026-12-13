@@ -14,6 +14,14 @@ use std::sync::Arc;
 /// Labels for metrics (key-value pairs)
 pub type Labels = HashMap<String, String>;
 
+/// `labels` as the name-to-value map Prometheus vectors look series up by.
+fn by_name(labels: &Labels) -> HashMap<&str, &str> {
+    labels
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect()
+}
+
 /// Telemetry backend trait for pluggable metrics collection
 // async_trait rewrites method spans, so the lint must be allowed at trait level.
 #[allow(clippy::too_many_arguments)]
@@ -270,8 +278,12 @@ impl TelemetryBackend for PrometheusBackend {
         }
 
         let counter = self.get_or_create_counter(name, labels).await;
-        let label_values: Vec<&str> = labels.values().map(|s| s.as_str()).collect();
-        counter.with_label_values(&label_values).inc_by(value);
+        // Look the series up by label NAME: `labels` is a HashMap, so the order of its
+        // values() need not match the order of the names the metric was created with.
+        match counter.get_metric_with(&by_name(labels)) {
+            Ok(m) => m.inc_by(value),
+            Err(e) => tracing::debug!("metric {}: label mismatch: {}", name, e),
+        }
     }
 
     async fn set_gauge(&self, name: &str, value: f64, labels: &Labels) {
@@ -293,8 +305,12 @@ impl TelemetryBackend for PrometheusBackend {
         }
 
         let gauge = self.get_or_create_gauge(name, labels).await;
-        let label_values: Vec<&str> = labels.values().map(|s| s.as_str()).collect();
-        gauge.with_label_values(&label_values).set(value);
+        // Look the series up by label NAME: `labels` is a HashMap, so the order of its
+        // values() need not match the order of the names the metric was created with.
+        match gauge.get_metric_with(&by_name(labels)) {
+            Ok(m) => m.set(value),
+            Err(e) => tracing::debug!("metric {}: label mismatch: {}", name, e),
+        }
     }
 
     async fn observe_histogram(&self, name: &str, value: f64, labels: &Labels) {
@@ -316,8 +332,12 @@ impl TelemetryBackend for PrometheusBackend {
         }
 
         let histogram = self.get_or_create_histogram(name, labels).await;
-        let label_values: Vec<&str> = labels.values().map(|s| s.as_str()).collect();
-        histogram.with_label_values(&label_values).observe(value);
+        // Look the series up by label NAME: `labels` is a HashMap, so the order of its
+        // values() need not match the order of the names the metric was created with.
+        match histogram.get_metric_with(&by_name(labels)) {
+            Ok(m) => m.observe(value),
+            Err(e) => tracing::debug!("metric {}: label mismatch: {}", name, e),
+        }
     }
 
     fn name(&self) -> &str {
@@ -561,6 +581,47 @@ mod tests {
 
         assert!(backend.is_available().await);
         assert_eq!(backend.name(), "prometheus");
+    }
+
+    /// Each value stays on its own label name, however the HashMap orders the labels.
+    /// Before the fix, `http_requests_total` showed series such as
+    /// `{method="200",path="/v1/chat/completions",status="POST"}`.
+    #[tokio::test]
+    async fn label_values_stay_on_their_names() {
+        let backend = PrometheusBackend::default();
+        for i in 0..50 {
+            // Fresh maps with many entries make a different iteration order likely.
+            let mut labels = Labels::new();
+            labels.insert("method".to_string(), "POST".to_string());
+            labels.insert("path".to_string(), "/v1/chat/completions".to_string());
+            labels.insert("status".to_string(), "200".to_string());
+            for j in 0..i % 5 {
+                labels.insert(format!("pad_{j}"), "x".to_string());
+                labels.remove(&format!("pad_{j}"));
+            }
+            backend
+                .increment_counter("http_requests_total", 1, &labels)
+                .await;
+            backend
+                .observe_histogram("http_request_duration_ms", 12.0, &labels)
+                .await;
+        }
+        let text = prometheus::TextEncoder::new()
+            .encode_to_string(&backend.registry().gather())
+            .unwrap();
+        for line in text
+            .lines()
+            .filter(|l| l.starts_with("http_requests_total{"))
+        {
+            assert!(line.contains(r#"method="POST""#), "{line}");
+            assert!(line.contains(r#"path="/v1/chat/completions""#), "{line}");
+            assert!(line.contains(r#"status="200""#), "{line}");
+        }
+        assert!(text.contains("http_requests_total{"), "{text}");
+        assert!(
+            text.contains(" 50"),
+            "all 50 increments on one series: {text}"
+        );
     }
 
     #[tokio::test]
