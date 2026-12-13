@@ -84,12 +84,54 @@ fn error_response(status: StatusCode, error_code: &str, message: impl Into<Strin
     (status, Json(error)).into_response()
 }
 
+/// Headers other API clients put the proxy key in: Anthropic SDKs send `x-api-key`,
+/// Azure-style clients `api-key`, Google GenAI SDKs `x-goog-api-key`.
+pub const ALTERNATE_KEY_HEADERS: [&str; 3] = ["x-api-key", "api-key", "x-goog-api-key"];
+
+/// Marker in the request extensions: the `Authorization` header was not sent by the
+/// client but built by [`auth_middleware`] from one of [`ALTERNATE_KEY_HEADERS`].
+#[derive(Clone, Debug)]
+pub struct SynthesizedAuthorization {
+    /// The header the key came from.
+    pub source: &'static str,
+}
+
+/// When a request has no `Authorization` header but carries its key in one of
+/// [`ALTERNATE_KEY_HEADERS`], add `Authorization: Bearer <key>` so authentication, rate
+/// limiting and the handlers all see the same credential (LiteLLM accepts these headers too).
+fn normalize_credentials(request: &mut Request) {
+    if request.headers().contains_key("authorization") {
+        return;
+    }
+    for name in ALTERNATE_KEY_HEADERS {
+        let Some(key) = request
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        else {
+            continue;
+        };
+        let key = key.strip_prefix("Bearer ").unwrap_or(key);
+        if let Ok(value) = HeaderValue::from_str(&format!("Bearer {key}")) {
+            request.headers_mut().insert("authorization", value);
+            request
+                .extensions_mut()
+                .insert(SynthesizedAuthorization { source: name });
+        }
+        return;
+    }
+}
+
 /// Authentication middleware
 pub async fn auth_middleware(
     State(state): State<AppState>,
     mut request: Request,
     next: Next,
 ) -> Response {
+    normalize_credentials(&mut request);
+
     // Extract authorization header
     let auth_header = request
         .headers()
@@ -152,30 +194,16 @@ pub async fn rate_limit_middleware(
     // Extract auth result from request extensions (set by auth_middleware)
     let auth_result = request.extensions().get::<super::auth::AuthResult>();
 
-    // Determine rate limits from auth result
+    // Keys, users and the master key are limited only by the limits set on them
+    // (`governance_middleware`), as in LiteLLM; there is no default per-key limit.
+    // Unauthenticated requests are limited per client IP.
     let (rate_limit_rpm, identifier) = match auth_result {
-        Some(super::auth::AuthResult::ApiKey(api_key, _user)) => {
-            // Use API key's rate limit if set, otherwise use global default
-            let rpm = api_key.rate_limit_rpm.unwrap_or(60);
-            let id = format!("api_key:{}", api_key.id);
-            (rpm as u32, id)
-        }
-        Some(super::auth::AuthResult::User(user)) => {
-            // Use global default for authenticated users
-            let rpm = 60; // Default 60 requests per minute
-            let id = format!("user:{}", user.id);
-            (rpm, id)
-        }
-        Some(super::auth::AuthResult::MasterKey) => {
-            // Master key is used for trusted internal/admin traffic.
-            (1000, "master_key".to_string())
-        }
+        Some(super::auth::AuthResult::ApiKey(..))
+        | Some(super::auth::AuthResult::User(_))
+        | Some(super::auth::AuthResult::MasterKey) => return next.run(request).await,
         _ => {
-            // For unauthenticated requests, use IP-based rate limiting
             let client_ip = extract_client_ip(&request);
-            let rpm = 10; // Stricter limit for unauthenticated requests
-            let id = format!("ip:{}", client_ip);
-            (rpm, id)
+            (10, format!("ip:{}", client_ip))
         }
     };
 

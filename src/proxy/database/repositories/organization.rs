@@ -440,7 +440,7 @@ impl OrganizationRepository for PostgresOrganizationRepository {
         let member_id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO organization_members (id, organization_id, user_id, role, is_active, joined_at, created_at)
-             VALUES ($1, $2, $3, $4::organization_role, $5, $6, $7)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(member_id)
         .bind(id)
@@ -621,7 +621,7 @@ impl OrganizationRepository for PostgresOrganizationRepository {
 
         sqlx::query(
             "INSERT INTO organization_members (id, organization_id, user_id, role, is_active, joined_at, created_at)
-             VALUES ($1, $2, $3, $4::organization_role, $5, $6, $7)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(id)
         .bind(organization_id)
@@ -662,7 +662,7 @@ impl OrganizationRepository for PostgresOrganizationRepository {
         let role_str = Self::role_to_string(role);
 
         sqlx::query(
-            "UPDATE organization_members SET role = $1::organization_role WHERE organization_id = $2 AND user_id = $3",
+            "UPDATE organization_members SET role = $1 WHERE organization_id = $2 AND user_id = $3",
         )
         .bind(role_str)
         .bind(organization_id)

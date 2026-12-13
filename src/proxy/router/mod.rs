@@ -531,7 +531,7 @@ impl ModelRouter {
                     Some(t) => match tokio::time::timeout(t, call).await {
                         Ok(r) => r,
                         Err(_) => Err(anyhow::Error::new(
-                            crate::providers::error::ProviderError::NetworkError(format!(
+                            crate::providers::error::ProviderError::Timeout(format!(
                                 "request to '{}' timed out after {}s",
                                 id,
                                 t.as_secs()

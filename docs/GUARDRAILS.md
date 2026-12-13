@@ -62,6 +62,10 @@ configured returns 400 (`invalid_guardrail`). A request cannot turn off a
 | `post_call` | Checks the generated text. It can block, or mask the returned text. | yes | **no** (not supported on streaming responses) | yes |
 | `logging_only` | Checks the input and the output in the background after the response. It never blocks. The verdict is logged (`tracing`, `warn` when it would flag). | yes | input only | yes |
 
+`/v1/responses` and `/v1/messages` are translated to chat completions and run the same
+guardrails, with the per-request selection read from their own body. Non-streaming
+requests behave like non-streaming chat. Streaming requests run `pre_call` only.
+
 Text is taken from string `content` and from `text`/`input_text` parts of multi-part
 `content` arrays. Images, audio and files are not checked. Masking rewrites those text
 parts in place, so the masked text is what the provider receives. Each guardrail sees

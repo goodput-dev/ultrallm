@@ -397,7 +397,7 @@ async fn deployment_timeout_applies_to_the_upstream_call() {
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(openai_chat_response("x", "late"))
-                .set_delay(std::time::Duration::from_secs(5)),
+                .set_delay(std::time::Duration::from_secs(60)),
         )
         .mount(&upstream)
         .await;
@@ -415,7 +415,9 @@ async fn deployment_timeout_applies_to_the_upstream_call() {
         )
         .await;
     assert_eq!(status, 408, "{body}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    // Three 1 s attempts (timeouts are retried); far below the upstream's 60 s delay
+    // even on a slow, coverage-instrumented run.
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
 }
 
 #[tokio::test]

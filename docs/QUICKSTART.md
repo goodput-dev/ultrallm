@@ -134,15 +134,17 @@ ultrallm verify      # print supply-chain provenance and how to verify this buil
 |----------|-------|
 | `GET /health`, `GET /ready` | Liveness and readiness checks |
 | `POST /v1/chat/completions` | OpenAI-compatible, supports streaming |
+| `POST /v1/responses`, `POST /v1/messages` | OpenAI Responses API and Anthropic Messages API for every model, streaming included; see [RESPONSES_AND_MESSAGES.md](RESPONSES_AND_MESSAGES.md) |
 | `POST /v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/moderations` | |
 | `GET /v1/models` | Lists the configured model names (requires auth) |
 | `/v1/images/generations`, `/v1/audio/*`, `/v1/files`, `/v1/batches` | OpenAI-compatible |
 | `GET /metrics` | Prometheus text format; see [TELEMETRY.md](TELEMETRY.md) |
 | `/admin/*` | Users, API keys, budgets, webhooks, logs (admin only) |
+| `/openai/*`, `/anthropic/*`, `/gemini/*`, `/cohere/*`, `/mistral/*` | Provider pass-through with the proxy's credentials; see [PASS_THROUGH.md](PASS_THROUGH.md) |
 | `/swagger-ui`, `/redoc` | Only when `server.enable_swagger` / `server.enable_redoc` is true |
 
-`/v1/messages` and `/v1/responses` exist only in the embedded library, not in the server
-binary ([#8](https://github.com/goodput-dev/ultrallm/issues/8)).
+`/v1/responses` is stateless: `previous_response_id` and the stored-response routes
+(`GET`/`DELETE /v1/responses/{id}`) are not supported.
 
 ## Config sections
 

@@ -104,34 +104,36 @@ in total.
 
 | LiteLLM | v0.1.0 | now | Notes |
 |---|---|---|---|
-| Virtual keys with allowed models | present | present | |
-| Key `max_budget` / `budget_duration` | missing | missing | Stored, never enforced ([#6](https://github.com/goodput-dev/ultrallm/issues/6)) |
-| Key `tpm_limit` | missing | missing | |
-| Key `rpm_limit` | partial | partial | Enforced, but every key defaults to 60 RPM and the master key to 1,000 RPM |
-| Per-model limits on a key (`model_rpm_limit`, `model_tpm_limit`) | missing | missing | |
-| Team budgets and TPM/RPM limits | missing | missing | `/admin/budgets` accepts team budgets but never checks them ([#17](https://github.com/goodput-dev/ultrallm/issues/17)) |
-| Organisation budgets **[ENT]** | missing | missing | Same as teams |
-| User budgets | present | present | Through `/admin/budgets` |
+| Virtual keys with allowed models | missing | present | v0.1.0 stored `allowed_models` but never checked it. Now `models` on keys, teams and organisations are enforced on every LLM request |
+| Key `max_budget` / `budget_duration` | missing | present | 402 once spend reaches the budget (LiteLLM's default status is 422); spend resets each `budget_duration` |
+| Key `tpm_limit` | missing | present | Tokens counted from the response `usage`, per minute |
+| Key `rpm_limit`, `max_parallel_requests` | partial | present | No default limit; 429 with `retry-after` |
+| Per-model limits on a key (`model_rpm_limit`, `model_tpm_limit`) | missing | present | Also on teams |
+| Team budgets and TPM/RPM limits | missing | present | Set with `/team/new` and `/team/update` |
+| Organisation budgets **[ENT]** | missing | present | Applies to keys of the organisation and of its teams |
+| User budgets | present | present | `/user/new` / `/user/update` limits, and `/admin/budgets` |
 | Customer / end-user budgets | missing | missing | |
 | `/budget/*` | missing | missing | ultrallm has `/admin/budgets` instead |
-| `x-ratelimit-*` response headers | missing | missing | |
-| Spend recorded per request | partial | partial | Request logs have cost; spend analytics stay empty ([#6](https://github.com/goodput-dev/ultrallm/issues/6)) |
+| `x-ratelimit-*` response headers | missing | present | `x-ratelimit-{limit,remaining}-{requests,tokens}`; limits are per process (no Redis sharing) |
+| Spend recorded per request | partial | present | Added to the key, team, organisation and user when the request is logged |
 
 ## Admin API paths
 
 | LiteLLM | v0.1.0 | now | Notes |
 |---|---|---|---|
-| `/key/generate` | partial | partial | ultrallm's body (`key_name`, `user_id` required), not LiteLLM's |
-| `/key/info`, `/key/list` | partial | partial | `/key/info` lists all keys; no `/key/list` |
-| `/key/update`, `/key/delete` | partial | partial | Update only toggles `is_active`; delete always fails ([#17](https://github.com/goodput-dev/ultrallm/issues/17)) |
-| `/key/regenerate` **[ENT]**, `/key/block` | missing | missing | |
-| `/team/*` | missing | missing | ultrallm has `/v1/organizations/{id}/teams` and `/v1/teams/{id}` instead; the master key can't create them ([#8](https://github.com/goodput-dev/ultrallm/issues/8)) |
-| `/organization/*` **[ENT]** | missing | missing | ultrallm has `/v1/organizations` |
-| `/user/new`, `/user/info` | partial | partial | ultrallm's body |
-| `/user/update`, `/user/delete` | partial | partial | Always fail ([#17](https://github.com/goodput-dev/ultrallm/issues/17)) |
+| `/key/generate` | partial | present | LiteLLM's body; `user_id` optional (matched by id, email or username, created if missing) |
+| `/key/info`, `/key/list` | partial | present | |
+| `/key/update`, `/key/delete` | partial | present | Keys by secret or token id; delete by `keys` or `key_aliases` |
+| `/key/block`, `/key/unblock` | missing | present | |
+| `/key/regenerate` **[ENT]** | missing | missing | |
+| `/team/*` | missing | partial | `new`, `update`, `delete`, `info`, `list`, `member_add`, `member_delete`, `block`, `unblock`; not `/team/model/*`, callbacks or per-member budgets. Teams without `organization_id` go in a `default` organisation |
+| `/organization/*` **[ENT]** | missing | partial | `new`, `update`, `delete`, `info`, `list`; not members |
+| `/user/new`, `/user/info`, `/user/list` | partial | present | LiteLLM's body; `auto_create_key` |
+| `/user/update`, `/user/delete` | partial | present | |
 | `/customer/*`, `/end_user/*` | missing | missing | |
 | `/model/new`, `/model/update`, `/model/delete` | missing | missing | Models come from the config file only |
-| `/spend/logs`, `/spend/keys`, `/spend/users`, `/spend/tags`, `/global/spend/*` | missing | missing | ultrallm has `/spend/analytics`, which is empty |
+| `/spend/keys`, `/spend/users`, `/global/spend`, `/global/spend/{keys,teams}` | missing | present | |
+| `/spend/logs`, `/spend/tags`, other `/global/spend/*` | missing | missing | |
 | `/health`, `/health/liveliness`, `/health/readiness` | present | present | |
 | `/cache/ping` | present | present | |
 | `/cache/delete` | partial | partial | Returns success without deleting |
