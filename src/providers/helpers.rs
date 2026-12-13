@@ -289,95 +289,6 @@ pub fn join_url(base: &str, path: &str) -> String {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chat_bodies_keep_everything_the_caller_sent() {
-        let messages = serde_json::json!([{"role": "user", "content": [
-            {"type": "text", "text": "What's this?"},
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]);
-        let params: HashMap<String, Value> = [
-            ("model", serde_json::json!("ignored")),
-            ("max_completion_tokens", serde_json::json!(500)),
-            ("reasoning_effort", serde_json::json!("high")),
-            ("parallel_tool_calls", serde_json::json!(false)),
-            (
-                "thinking",
-                serde_json::json!({"type": "enabled", "budget_tokens": 2048}),
-            ),
-            (
-                "stream_options",
-                serde_json::json!({"include_obfuscation": false}),
-            ),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v))
-        .collect();
-        let body = openai_chat_body("gpt-x", messages.clone(), &params, true);
-        assert_eq!(body["model"], "gpt-x");
-        assert_eq!(body["messages"], messages);
-        assert_eq!(body["max_completion_tokens"], 500);
-        assert_eq!(body["reasoning_effort"], "high");
-        assert_eq!(body["parallel_tool_calls"], false);
-        assert!(body.get("thinking").is_none(), "Anthropic-only");
-        assert_eq!(
-            body["stream_options"],
-            serde_json::json!({"include_obfuscation": false, "include_usage": true})
-        );
-        let plain = openai_chat_body("gpt-x", messages, &params, false);
-        assert_eq!(plain["stream"], false);
-        assert!(plain.get("stream_options").is_none());
-    }
-
-    #[test]
-    fn test_parse_model_id_with_prefix() {
-        assert_eq!(
-            parse_model_id("groq/llama-3.1-70b", &["groq/"]),
-            "llama-3.1-70b"
-        );
-    }
-
-    #[test]
-    fn test_parse_model_id_without_prefix() {
-        assert_eq!(parse_model_id("llama-3.1-70b", &["groq/"]), "llama-3.1-70b");
-    }
-
-    #[test]
-    fn test_parse_model_id_multiple_prefixes() {
-        assert_eq!(
-            parse_model_id("fireworks_ai/llama", &["fireworks_ai/", "fireworks/"]),
-            "llama"
-        );
-        assert_eq!(
-            parse_model_id("fireworks/llama", &["fireworks_ai/", "fireworks/"]),
-            "llama"
-        );
-    }
-
-    #[test]
-    fn test_build_openai_request_basic() {
-        let messages = serde_json::json!([{"role": "user", "content": "hello"}]);
-        let params = HashMap::new();
-        let req = build_openai_request("gpt-4", messages.clone(), &params, None);
-        assert_eq!(req.model, "gpt-4");
-        assert_eq!(req.stream, None);
-    }
-
-    #[test]
-    fn test_build_openai_request_with_params() {
-        let messages = serde_json::json!([{"role": "user", "content": "hello"}]);
-        let mut params = HashMap::new();
-        params.insert("temperature".to_string(), serde_json::json!(0.7));
-        params.insert("max_tokens".to_string(), serde_json::json!(100));
-        let req = build_openai_request("gpt-4", messages, &params, Some(true));
-        assert_eq!(req.temperature, Some(0.7));
-        assert_eq!(req.max_tokens, Some(100));
-        assert_eq!(req.stream, Some(true));
-    }
-}
-
 /// An OpenAI JSON body for images / speech: the client's params with the
 /// deployment's model.
 pub fn openai_model_body(model: &str, params: &HashMap<String, Value>) -> Value {
@@ -545,4 +456,93 @@ pub fn normalize_rerank_response(
         "results": results,
         "meta": meta,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_bodies_keep_everything_the_caller_sent() {
+        let messages = serde_json::json!([{"role": "user", "content": [
+            {"type": "text", "text": "What's this?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]);
+        let params: HashMap<String, Value> = [
+            ("model", serde_json::json!("ignored")),
+            ("max_completion_tokens", serde_json::json!(500)),
+            ("reasoning_effort", serde_json::json!("high")),
+            ("parallel_tool_calls", serde_json::json!(false)),
+            (
+                "thinking",
+                serde_json::json!({"type": "enabled", "budget_tokens": 2048}),
+            ),
+            (
+                "stream_options",
+                serde_json::json!({"include_obfuscation": false}),
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let body = openai_chat_body("gpt-x", messages.clone(), &params, true);
+        assert_eq!(body["model"], "gpt-x");
+        assert_eq!(body["messages"], messages);
+        assert_eq!(body["max_completion_tokens"], 500);
+        assert_eq!(body["reasoning_effort"], "high");
+        assert_eq!(body["parallel_tool_calls"], false);
+        assert!(body.get("thinking").is_none(), "Anthropic-only");
+        assert_eq!(
+            body["stream_options"],
+            serde_json::json!({"include_obfuscation": false, "include_usage": true})
+        );
+        let plain = openai_chat_body("gpt-x", messages, &params, false);
+        assert_eq!(plain["stream"], false);
+        assert!(plain.get("stream_options").is_none());
+    }
+
+    #[test]
+    fn test_parse_model_id_with_prefix() {
+        assert_eq!(
+            parse_model_id("groq/llama-3.1-70b", &["groq/"]),
+            "llama-3.1-70b"
+        );
+    }
+
+    #[test]
+    fn test_parse_model_id_without_prefix() {
+        assert_eq!(parse_model_id("llama-3.1-70b", &["groq/"]), "llama-3.1-70b");
+    }
+
+    #[test]
+    fn test_parse_model_id_multiple_prefixes() {
+        assert_eq!(
+            parse_model_id("fireworks_ai/llama", &["fireworks_ai/", "fireworks/"]),
+            "llama"
+        );
+        assert_eq!(
+            parse_model_id("fireworks/llama", &["fireworks_ai/", "fireworks/"]),
+            "llama"
+        );
+    }
+
+    #[test]
+    fn test_build_openai_request_basic() {
+        let messages = serde_json::json!([{"role": "user", "content": "hello"}]);
+        let params = HashMap::new();
+        let req = build_openai_request("gpt-4", messages.clone(), &params, None);
+        assert_eq!(req.model, "gpt-4");
+        assert_eq!(req.stream, None);
+    }
+
+    #[test]
+    fn test_build_openai_request_with_params() {
+        let messages = serde_json::json!([{"role": "user", "content": "hello"}]);
+        let mut params = HashMap::new();
+        params.insert("temperature".to_string(), serde_json::json!(0.7));
+        params.insert("max_tokens".to_string(), serde_json::json!(100));
+        let req = build_openai_request("gpt-4", messages, &params, Some(true));
+        assert_eq!(req.temperature, Some(0.7));
+        assert_eq!(req.max_tokens, Some(100));
+        assert_eq!(req.stream, Some(true));
+    }
 }
