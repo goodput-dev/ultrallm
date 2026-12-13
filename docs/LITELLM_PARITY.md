@@ -80,24 +80,24 @@ in total.
 
 | LiteLLM | v0.1.0 | now | Notes |
 |---|---|---|---|
-| `simple-shuffle` | partial | partial | Uniform random; `weight` is ignored ([#16](https://github.com/goodput-dev/ultrallm/issues/16)) |
-| `least-busy` | partial | partial | Mapped to round robin |
-| `usage-based-routing`(-v2) | partial | partial | Mapped to a weighted strategy whose weights can't be set from config |
-| `latency-based-routing` | partial | partial | Latency is never recorded, so it always picks the first deployment ([#16](https://github.com/goodput-dev/ultrallm/issues/16)) |
+| `simple-shuffle` | partial | present | Default strategy; weighted by `weight`, else `rpm`, else `tpm` |
+| `least-busy` | partial | present | Fewest in-flight requests |
+| `usage-based-routing`(-v2) | partial | present | Fewest tokens this minute, within each deployment's `rpm`/`tpm`; per process (no Redis sharing) |
+| `latency-based-routing` | partial | present | Lowest moving-average latency; untried deployments first |
 | `cost-based-routing` | missing | missing | ultrallm's `lowest_cost` prices the model group name, not the deployment |
 | `fallbacks` (list of `{model: [fallbacks]}`) | partial | present | Per-model lists, from `litellm_settings` or `router_settings` |
 | `default_fallbacks` | partial | present | Used for any model without its own entry |
-| `context_window_fallbacks`, `content_policy_fallbacks` | missing | missing | LiteLLM's list form now parses; not yet used by the router |
-| `num_retries`, `retry_policy` | partial | partial | Both parse, and `num_retries` sets the attempt count; every error is still retried, including 4xx, and per-exception counts are not applied yet |
-| `allowed_fails`, `cooldown_time` | partial | partial | Cooldown is hard-coded to 30 s; a tripped deployment stays excluded |
-| `allowed_fails_policy` | missing | missing | Parses; not applied yet |
-| `timeout`, `stream_timeout` | partial | partial | |
-| Tag routing (`tags`, `enable_tag_filtering`) | partial | partial | Tags must be on the `model_list` entry, not in `litellm_params`; requests can't send tags |
-| Per-deployment `rpm` / `tpm` | missing | missing | Parsed, not enforced or used for routing |
-| `order` (deployment priority) | missing | missing | |
+| `context_window_fallbacks`, `content_policy_fallbacks` | missing | present | Chosen by the error: context-length errors and content-policy refusals; detected from provider status and wording |
+| `num_retries`, `retry_policy` | partial | present | 429, timeouts and 5xx are retried (on another deployment when there is one); other 4xx are not; per-exception counts apply; `Retry-After` is honoured |
+| `allowed_fails`, `cooldown_time` | partial | present | Default 3 fails a minute and 5 s; 429/401/404/408 cool down at once; a group's only deployment never cools down; `disable_cooldowns` |
+| `allowed_fails_policy` | missing | missing | Parses; not applied |
+| `timeout`, `stream_timeout` | partial | partial | `timeout` (router or deployment) bounds each attempt; `stream_timeout` is not used |
+| Tag routing (`tags`, `enable_tag_filtering`) | partial | partial | `litellm_params.tags` and the `default` tag work in the router; requests can't send tags yet |
+| Per-deployment `rpm` / `tpm` | missing | present | Deployments at their limit for the minute are skipped; 429 when all are |
+| `order` (deployment priority) | missing | present | Lowest `order` among available deployments |
 | `model_group_alias` | partial | present | String and `{model, hidden}` forms; hidden aliases are left out of `/v1/models` |
-| Wildcard deployments (`model_name: "*"`, `openai/*`) | missing | missing | |
-| `max_parallel_requests` | missing | missing | |
+| Wildcard deployments (`model_name: "*"`, `openai/*`) | missing | present | The matched part replaces `*` in `litellm_params.model` |
+| `max_parallel_requests` (per deployment) | missing | missing | Per key and team: see below |
 | Team-based routing **[ENT]** | missing | missing | |
 
 ## Keys, teams, orgs, users, budgets and rate limits
