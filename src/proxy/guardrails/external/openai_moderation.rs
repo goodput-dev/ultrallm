@@ -1,330 +1,141 @@
-//! OpenAI Moderation API Guardrail
+//! `openai_moderation`: OpenAI's moderation endpoint.
 //!
-//! Uses OpenAI's moderation endpoint to check for harmful content.
-//! Categories include: hate, harassment, self-harm, sexual, violence, etc.
+//! `POST {api_base}/moderations` (default `https://api.openai.com/v1`) with
+//! `Authorization: Bearer <api_key>` and `{"model": <model>, "input": <text>}` (model
+//! default `omni-moderation-latest`). The content fails when a result is `flagged`
+//! (restricted to `categories` when set), or when a category score reaches
+//! `threshold` (when set).
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use serde_json::{json, Value};
+use std::time::Instant;
 
-use super::{ExternalGuardrailProvider, GuardrailContext, GuardrailResult};
-use crate::proxy::guardrails::{Detection, GuardrailAction};
+use super::{http_client, vendor_error};
+use crate::proxy::guardrails::{
+    Detection, Guardrail, GuardrailAction, GuardrailContext, GuardrailResult,
+};
 
-const OPENAI_MODERATION_URL: &str = "https://api.openai.com/v1/moderations";
+pub const OPENAI_DEFAULT_BASE: &str = "https://api.openai.com/v1";
+pub const OPENAI_DEFAULT_MODERATION_MODEL: &str = "omni-moderation-latest";
 
-/// OpenAI Moderation guardrail
 pub struct OpenAIModerationGuardrail {
+    name: String,
+    action: GuardrailAction,
     client: Client,
     api_key: String,
+    api_base: String,
+    model: String,
     categories: Option<Vec<String>>,
-    threshold: f64,
-    timeout_ms: u64,
+    threshold: Option<f64>,
 }
 
 impl OpenAIModerationGuardrail {
-    /// Create a new OpenAI Moderation guardrail
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
+        name: String,
+        action: GuardrailAction,
         api_key: String,
+        api_base: Option<String>,
+        model: Option<String>,
         categories: Option<Vec<String>>,
         threshold: Option<f64>,
         timeout_ms: Option<u64>,
     ) -> Self {
-        let timeout = timeout_ms.unwrap_or(5000);
-        let client = Client::builder()
-            .timeout(Duration::from_millis(timeout))
-            .build()
-            .expect("Failed to create HTTP client");
-
         Self {
-            client,
+            name,
+            action,
+            client: http_client(timeout_ms),
             api_key,
+            api_base: api_base
+                .unwrap_or_else(|| OPENAI_DEFAULT_BASE.into())
+                .trim_end_matches('/')
+                .to_string(),
+            model: model.unwrap_or_else(|| OPENAI_DEFAULT_MODERATION_MODEL.into()),
             categories,
-            threshold: threshold.unwrap_or(0.5),
-            timeout_ms: timeout,
+            threshold,
         }
     }
 
-    /// Get the list of categories to check
-    fn get_categories(&self) -> Vec<&str> {
-        if let Some(ref cats) = self.categories {
-            cats.iter().map(|s| s.as_str()).collect()
-        } else {
-            // Default categories
-            vec![
-                "hate",
-                "hate/threatening",
-                "harassment",
-                "harassment/threatening",
-                "self-harm",
-                "self-harm/intent",
-                "self-harm/instructions",
-                "sexual",
-                "sexual/minors",
-                "violence",
-                "violence/graphic",
-            ]
-        }
-    }
-}
-
-/// OpenAI Moderation API request
-#[derive(Debug, Serialize)]
-struct ModerationRequest {
-    input: String,
-}
-
-/// OpenAI Moderation API response
-#[derive(Debug, Deserialize)]
-struct ModerationResponse {
-    id: String,
-    model: String,
-    results: Vec<ModerationResult>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ModerationResult {
-    flagged: bool,
-    categories: ModerationCategories,
-    category_scores: ModerationScores,
-}
-
-#[derive(Debug, Deserialize)]
-struct ModerationCategories {
-    hate: bool,
-    #[serde(rename = "hate/threatening")]
-    hate_threatening: bool,
-    harassment: bool,
-    #[serde(rename = "harassment/threatening")]
-    harassment_threatening: bool,
-    #[serde(rename = "self-harm")]
-    self_harm: bool,
-    #[serde(rename = "self-harm/intent")]
-    self_harm_intent: bool,
-    #[serde(rename = "self-harm/instructions")]
-    self_harm_instructions: bool,
-    sexual: bool,
-    #[serde(rename = "sexual/minors")]
-    sexual_minors: bool,
-    violence: bool,
-    #[serde(rename = "violence/graphic")]
-    violence_graphic: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct ModerationScores {
-    hate: f64,
-    #[serde(rename = "hate/threatening")]
-    hate_threatening: f64,
-    harassment: f64,
-    #[serde(rename = "harassment/threatening")]
-    harassment_threatening: f64,
-    #[serde(rename = "self-harm")]
-    self_harm: f64,
-    #[serde(rename = "self-harm/intent")]
-    self_harm_intent: f64,
-    #[serde(rename = "self-harm/instructions")]
-    self_harm_instructions: f64,
-    sexual: f64,
-    #[serde(rename = "sexual/minors")]
-    sexual_minors: f64,
-    violence: f64,
-    #[serde(rename = "violence/graphic")]
-    violence_graphic: f64,
-}
-
-impl ModerationResult {
-    fn get_flagged_categories(&self, check_categories: &[&str], threshold: f64) -> Vec<Detection> {
-        let mut detections = Vec::new();
-
-        let category_data = [
-            ("hate", self.categories.hate, self.category_scores.hate),
-            (
-                "hate/threatening",
-                self.categories.hate_threatening,
-                self.category_scores.hate_threatening,
-            ),
-            (
-                "harassment",
-                self.categories.harassment,
-                self.category_scores.harassment,
-            ),
-            (
-                "harassment/threatening",
-                self.categories.harassment_threatening,
-                self.category_scores.harassment_threatening,
-            ),
-            (
-                "self-harm",
-                self.categories.self_harm,
-                self.category_scores.self_harm,
-            ),
-            (
-                "self-harm/intent",
-                self.categories.self_harm_intent,
-                self.category_scores.self_harm_intent,
-            ),
-            (
-                "self-harm/instructions",
-                self.categories.self_harm_instructions,
-                self.category_scores.self_harm_instructions,
-            ),
-            (
-                "sexual",
-                self.categories.sexual,
-                self.category_scores.sexual,
-            ),
-            (
-                "sexual/minors",
-                self.categories.sexual_minors,
-                self.category_scores.sexual_minors,
-            ),
-            (
-                "violence",
-                self.categories.violence,
-                self.category_scores.violence,
-            ),
-            (
-                "violence/graphic",
-                self.categories.violence_graphic,
-                self.category_scores.violence_graphic,
-            ),
-        ];
-
-        for (name, flagged, score) in category_data {
-            if check_categories.contains(&name) && (flagged || score >= threshold) {
-                detections.push(Detection {
-                    detection_type: format!("openai_moderation:{}", name),
-                    matched_text: None,
-                    position: None,
-                    confidence: score,
-                });
-            }
-        }
-
-        detections
+    fn counts(&self, category: &str) -> bool {
+        self.categories
+            .as_ref()
+            .is_none_or(|c| c.iter().any(|x| x == category))
     }
 }
 
 #[async_trait]
-impl ExternalGuardrailProvider for OpenAIModerationGuardrail {
+impl Guardrail for OpenAIModerationGuardrail {
     fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> &'static str {
         "openai_moderation"
     }
 
-    async fn check_content(
-        &self,
-        content: &str,
-        _context: &GuardrailContext,
-    ) -> Result<GuardrailResult> {
+    async fn check_input(&self, content: &str, _: &GuardrailContext) -> Result<GuardrailResult> {
         let start = Instant::now();
-
-        let request = ModerationRequest {
-            input: content.to_string(),
-        };
-
-        let response = self
+        let resp = self
             .client
-            .post(OPENAI_MODERATION_URL)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .json(&request)
+            .post(format!("{}/moderations", self.api_base))
+            .bearer_auth(&self.api_key)
+            .json(&json!({"model": self.model, "input": content}))
             .send()
-            .await
-            .context("Failed to send request to OpenAI Moderation API")?;
-
-        let latency_ms = start.elapsed().as_millis() as u64;
-
-        if !response.status().is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            return Ok(GuardrailResult {
-                passed: true, // Fail open
-                guardrail_name: self.name().to_string(),
-                message: Some(format!("OpenAI Moderation API error: {}", error_text)),
-                detections: vec![],
-                action: GuardrailAction::Allow,
-                latency_ms,
-            });
+            .await?;
+        if !resp.status().is_success() {
+            return Err(vendor_error("openai moderation", resp).await);
         }
-
-        let moderation_response: ModerationResponse = response
-            .json()
-            .await
-            .context("Failed to parse OpenAI Moderation response")?;
-
-        // Check if any content was flagged
-        if let Some(result) = moderation_response.results.first() {
-            let check_categories = self.get_categories();
-            let detections = result.get_flagged_categories(&check_categories, self.threshold);
-            let passed = detections.is_empty();
-
-            return Ok(GuardrailResult {
-                passed,
-                guardrail_name: self.name().to_string(),
-                message: if passed {
-                    None
-                } else {
-                    Some(format!(
-                        "Content flagged for: {}",
-                        detections
-                            .iter()
-                            .map(|d| d.detection_type.clone())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ))
-                },
-                detections,
-                action: if passed {
-                    GuardrailAction::Allow
-                } else {
-                    GuardrailAction::Block
-                },
-                latency_ms,
-            });
+        let v: Value = resp.json().await?;
+        let results = v
+            .get("results")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow::anyhow!("moderation response has no `results`"))?;
+        let mut detections = Vec::new();
+        for r in results {
+            let scores = r.get("category_scores").and_then(Value::as_object);
+            if let Some(cats) = r.get("categories").and_then(Value::as_object) {
+                for (cat, on) in cats {
+                    if !self.counts(cat) {
+                        continue;
+                    }
+                    let score = scores
+                        .and_then(|s| s.get(cat))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let hit = match self.threshold {
+                        Some(t) => score >= t,
+                        None => on.as_bool() == Some(true),
+                    };
+                    if hit {
+                        detections.push(Detection {
+                            detection_type: cat.clone(),
+                            matched_text: None,
+                            position: None,
+                            confidence: score,
+                        });
+                    }
+                }
+            }
         }
-
-        Ok(GuardrailResult {
-            passed: true,
-            guardrail_name: self.name().to_string(),
-            message: None,
-            detections: vec![],
-            action: GuardrailAction::Allow,
-            latency_ms,
-        })
-    }
-
-    fn timeout_ms(&self) -> u64 {
-        self.timeout_ms
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_default_categories() {
-        let guardrail = OpenAIModerationGuardrail::new("test-key".to_string(), None, None, None);
-
-        let categories = guardrail.get_categories();
-        assert!(categories.contains(&"hate"));
-        assert!(categories.contains(&"violence"));
-        assert!(categories.contains(&"sexual"));
-    }
-
-    #[test]
-    fn test_custom_categories() {
-        let guardrail = OpenAIModerationGuardrail::new(
-            "test-key".to_string(),
-            Some(vec!["hate".to_string(), "violence".to_string()]),
-            None,
-            None,
-        );
-
-        let categories = guardrail.get_categories();
-        assert_eq!(categories.len(), 2);
-        assert!(categories.contains(&"hate"));
-        assert!(categories.contains(&"violence"));
+        let ms = start.elapsed().as_millis() as u64;
+        if detections.is_empty() {
+            return Ok(GuardrailResult::pass(&self.name, ms));
+        }
+        let mut kinds: Vec<&str> = detections
+            .iter()
+            .map(|d| d.detection_type.as_str())
+            .collect();
+        kinds.sort();
+        kinds.dedup();
+        let msg = format!("Flagged by OpenAI moderation: {}", kinds.join(", "));
+        Ok(GuardrailResult::fail(
+            &self.name,
+            self.action.clone(),
+            msg,
+            detections,
+            ms,
+        ))
     }
 }

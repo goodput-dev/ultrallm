@@ -31,6 +31,10 @@ pub struct ChatCompletionRequest {
     pub episode_id: Option<Uuid>,
     /// End-user identifier (OpenAI `user`; also used for conditional routing).
     pub user: Option<String>,
+    /// Guardrails to run for this request, by `guardrail_name` (LiteLLM: a list of
+    /// names, or an object keyed by name). Not forwarded upstream.
+    #[serde(default)]
+    pub guardrails: Option<Value>,
     /// LiteLLM per-request cache controls: `{"no-cache", "no-store", "ttl", "s-maxage",
     /// "namespace", "use-cache"}`. Never sent upstream.
     #[serde(default)]
@@ -307,6 +311,12 @@ pub struct CompletionRequest {
     pub suffix: Option<String>,
     /// A unique identifier representing your end-user
     pub user: Option<String>,
+    /// Guardrails to run for this request, by name (LiteLLM). Not forwarded upstream.
+    #[serde(default)]
+    pub guardrails: Option<Value>,
+    /// Request metadata; `metadata.guardrails` also selects guardrails.
+    #[serde(default)]
+    pub metadata: Option<Value>,
 }
 
 impl CompletionRequest {
