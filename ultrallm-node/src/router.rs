@@ -85,6 +85,7 @@ impl From<&ModelDeployment> for ultrallm::proxy::config::ModelConfig {
                 ..Default::default()
             },
             model_info: Some(ultrallm::proxy::config::ModelInfo {
+                id: None,
                 max_tokens: None,
                 input_cost_per_token: None,
                 output_cost_per_token: None,
@@ -156,17 +157,18 @@ impl Router {
         let model_configs: Vec<ultrallm::proxy::config::ModelConfig> =
             deployments.iter().map(|dep| dep.into()).collect();
 
-        // Build retry policy manually (no Default impl)
         let retry_policy = ultrallm::proxy::config::RetryPolicy {
-            max_retries: 3,
+            max_retries: Some(3),
             backoff_factor: Some(2.0),
             max_backoff: Some(60),
+            ..Default::default()
         };
 
         // Build router settings
         let settings = ultrallm::proxy::config::RouterSettings {
             routing_strategy: options.strategy.clone(),
-            fallbacks: options.fallbacks.clone(),
+            // A flat list of fallbacks applies to every model (LiteLLM's default_fallbacks).
+            default_fallbacks: options.fallbacks.clone(),
             retry_policy: Some(retry_policy),
             timeout: Some(120),
             cooldown_time: Some(30),

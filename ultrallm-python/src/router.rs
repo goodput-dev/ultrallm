@@ -94,6 +94,7 @@ impl From<&ModelDeployment> for ultrallm::proxy::config::ModelConfig {
                 ..Default::default()
             },
             model_info: Some(ultrallm::proxy::config::ModelInfo {
+                id: None,
                 max_tokens: None,
                 input_cost_per_token: None,
                 output_cost_per_token: None,
@@ -190,15 +191,16 @@ impl Router {
 
         // Extract retry policy from kwargs
         let mut retry_policy = ultrallm::proxy::config::RetryPolicy {
-            max_retries: 3,
+            max_retries: Some(3),
             backoff_factor: Some(2.0),
             max_backoff: Some(60),
+            ..Default::default()
         };
         if let Some(dict) = kwargs {
             if let Some(retry_dict) = dict.get_item("retry_policy")? {
                 if let Ok(rp) = retry_dict.cast::<PyDict>() {
                     if let Some(max_retries) = rp.get_item("max_retries")? {
-                        retry_policy.max_retries = max_retries.extract().unwrap_or(3);
+                        retry_policy.max_retries = Some(max_retries.extract().unwrap_or(3));
                     }
                     if let Some(backoff) = rp.get_item("backoff_factor")? {
                         retry_policy.backoff_factor = Some(backoff.extract().unwrap_or(2.0));
@@ -213,7 +215,8 @@ impl Router {
         // Build router settings
         let settings = ultrallm::proxy::config::RouterSettings {
             routing_strategy: Some(strategy.to_string()),
-            fallbacks,
+            // A flat list of fallbacks applies to every model (LiteLLM's default_fallbacks).
+            default_fallbacks: fallbacks,
             retry_policy: Some(retry_policy),
             timeout: Some(120),
             cooldown_time: Some(30),
