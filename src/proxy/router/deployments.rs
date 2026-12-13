@@ -413,9 +413,10 @@ mod tests {
     #[test]
     fn cooldown_expires() {
         let t = DeploymentTracker::new();
-        t.record_failure("d", ErrorKind::RateLimit, 0, Duration::from_millis(30));
+        // Long enough that a slow (coverage-instrumented) run still sees the cooldown.
+        t.record_failure("d", ErrorKind::RateLimit, 0, Duration::from_millis(500));
         assert!(t.in_cooldown("d"));
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(700));
         assert!(!t.in_cooldown("d"));
     }
 
