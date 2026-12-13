@@ -19,7 +19,7 @@ use crate::plugins::hooks::{HookResult, PluginHook};
 use crate::plugins::PluginContext;
 use crate::proxy::{
     auth::{Permission, UserContext},
-    cache::{CachedResponse, TokenUsage as CacheTokenUsage},
+    cache::{CacheControl, CachedResponse, ChatCacheRequest, TokenUsage as CacheTokenUsage},
     callbacks::{
         CallbackContext, CallbackRequestData, CallbackResponseData, CallbackStatus, TokenUsage,
     },
@@ -164,79 +164,6 @@ pub async fn chat_completions_integrated(
         }
     }
 
-    // 3. CACHE CHECK (if not streaming, using shared cache_manager)
-    if !is_streaming {
-        if let Some(cache_manager) = &state.cache_manager {
-            // Generate cache key
-            let mut params = std::collections::HashMap::new();
-            if let Some(temp) = request.temperature {
-                params.insert("temperature".to_string(), serde_json::Value::from(temp));
-            }
-            if let Some(max_tokens) = request.max_tokens {
-                params.insert(
-                    "max_tokens".to_string(),
-                    serde_json::Value::from(max_tokens),
-                );
-            }
-
-            let cache_key =
-                cache_manager
-                    .key_generator()
-                    .generate_chat_key(&model_name, &messages, &params);
-
-            // Check cache
-            if let Ok(Some(cached)) = cache_manager.get(&cache_key).await {
-                tracing::info!(
-                    "Cache hit for request_id={}, model={}",
-                    request_id,
-                    model_name
-                );
-
-                plugin_context.response = Some(PluginResponse {
-                    data: cached.response.clone(),
-                    status_code: StatusCode::OK.as_u16(),
-                    headers: std::collections::HashMap::new(),
-                    latency_ms: start_time.elapsed().as_millis() as i64,
-                });
-                plugin_context = match invoke_plugin_hook(
-                    &state.plugin_manager,
-                    PluginHook::OnResponse,
-                    plugin_context,
-                )
-                .await
-                {
-                    Ok(ctx) => ctx,
-                    Err(response) => return response,
-                };
-                fire_plugin_hook(
-                    &state.plugin_manager,
-                    PluginHook::OnComplete,
-                    plugin_context.clone(),
-                )
-                .await;
-
-                // Log cached response
-                log_request(
-                    &state,
-                    &user_context,
-                    &request,
-                    &model_name,
-                    &cached.provider,
-                    Some(&cached.response),
-                    None,
-                    start_time.elapsed().as_millis() as i32,
-                    cached.tokens.as_ref().map(|t| t.input_tokens as i32),
-                    cached.tokens.as_ref().map(|t| t.output_tokens as i32),
-                    cached.cost,
-                    200,
-                )
-                .await;
-
-                return (StatusCode::OK, Json(cached.response.clone())).into_response();
-            }
-        }
-    }
-
     // 4. BUDGET ENFORCEMENT
     // Estimate cost for budget check
     let estimated_input_tokens = estimate_tokens(&messages);
@@ -344,6 +271,94 @@ pub async fn chat_completions_integrated(
         }
     }
 
+    // 4.5 CACHE LOOKUP (after the budget check, like the pipeline). Streaming requests
+    // share entries with non-streaming ones; a hit is replayed as an SSE stream.
+    let cache_lookup = match &state.cache_manager {
+        Some(cache_manager) => {
+            let (no_cache, no_store, ttl) =
+                crate::proxy::pipeline::context::parse_cache_control_headers(&headers);
+            let mut control = CacheControl::from_header_parts(no_cache, no_store, ttl);
+            if let Some(cache) = &request.cache {
+                control.apply_body(cache);
+            }
+            cache_manager
+                .lookup_chat(ChatCacheRequest {
+                    model: &model_name,
+                    messages: &messages,
+                    params: &params,
+                    user: Some(&user_context),
+                    control: &control,
+                })
+                .await
+        }
+        None => None,
+    };
+    if let Some(hit) = cache_lookup.as_ref().and_then(|l| l.hit.clone()) {
+        tracing::info!(
+            "Cache hit for request_id={}, model={}, streaming={}",
+            request_id,
+            model_name,
+            is_streaming
+        );
+        let cached = hit.response.clone();
+
+        plugin_context.response = Some(PluginResponse {
+            data: cached.response.clone(),
+            status_code: StatusCode::OK.as_u16(),
+            headers: std::collections::HashMap::new(),
+            latency_ms: start_time.elapsed().as_millis() as i64,
+        });
+        plugin_context = match invoke_plugin_hook(
+            &state.plugin_manager,
+            PluginHook::OnResponse,
+            plugin_context,
+        )
+        .await
+        {
+            Ok(ctx) => ctx,
+            Err(response) => return response,
+        };
+        fire_plugin_hook(
+            &state.plugin_manager,
+            PluginHook::OnComplete,
+            plugin_context.clone(),
+        )
+        .await;
+
+        // Log the cached response (nothing was spent upstream).
+        log_request(
+            &state,
+            &user_context,
+            &request,
+            &model_name,
+            &cached.provider,
+            Some(&cached.response),
+            None,
+            start_time.elapsed().as_millis() as i32,
+            cached.tokens.as_ref().map(|t| t.input_tokens as i32),
+            cached.tokens.as_ref().map(|t| t.output_tokens as i32),
+            Some(0.0),
+            200,
+        )
+        .await;
+
+        let mut response = if is_streaming {
+            let include_usage = params
+                .get("stream_options")
+                .and_then(|o| o.get("include_usage"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            crate::streaming::sse_from_chunks(crate::proxy::cache::stream::completion_to_chunks(
+                &cached.response,
+                include_usage,
+            ))
+        } else {
+            (StatusCode::OK, Json(cached.response.clone())).into_response()
+        };
+        set_cache_key_header(&mut response, &hit.key);
+        return response;
+    }
+
     // 5. PREPARE REQUEST PARAMETERS (already collected in `params`)
 
     // 5.5 FIRE CALLBACK ON_REQUEST_START
@@ -404,11 +419,63 @@ pub async fn chat_completions_integrated(
                 let provider_name = route_result.provider.get_provider_name().to_string();
                 let handler = StreamingChatHandler::new(provider_name.clone());
 
+                // Store the finished stream in the cache, rebuilt as a chat completion.
+                let collector = match (&state.cache_manager, &cache_lookup) {
+                    (Some(cache_manager), Some(lookup)) if lookup.store_allowed => {
+                        let (tx, rx) = tokio::sync::oneshot::channel::<Vec<Value>>();
+                        let cache_manager = cache_manager.clone();
+                        let lookup = lookup.clone();
+                        let model = model_name.clone();
+                        let provider = provider_name.clone();
+                        tokio::spawn(async move {
+                            let Ok(chunks) = rx.await else {
+                                return;
+                            };
+                            let Some(completion) =
+                                crate::proxy::cache::stream::chunks_to_completion(&chunks)
+                            else {
+                                tracing::debug!("stream did not finish cleanly; not cached");
+                                return;
+                            };
+                            let tokens = completion.get("usage").and_then(|u| {
+                                Some(CacheTokenUsage {
+                                    input_tokens: u.get("prompt_tokens")?.as_u64()? as u32,
+                                    output_tokens: u.get("completion_tokens")?.as_u64()? as u32,
+                                    total_tokens: u.get("total_tokens")?.as_u64()? as u32,
+                                })
+                            });
+                            cache_manager
+                                .store_chat(
+                                    &lookup,
+                                    CachedResponse {
+                                        response: completion,
+                                        cached_at: Utc::now(),
+                                        model,
+                                        provider,
+                                        cost: None,
+                                        tokens,
+                                    },
+                                )
+                                .await;
+                        });
+                        Some(tx)
+                    }
+                    _ => None,
+                };
+
                 match handler
-                    .create_streaming_response(response, model_name.clone(), request_id.to_string())
+                    .create_streaming_response_with_collector(
+                        response,
+                        model_name.clone(),
+                        request_id.to_string(),
+                        collector,
+                    )
                     .await
                 {
-                    Ok(sse_response) => {
+                    Ok(mut sse_response) => {
+                        if let Some(lookup) = &cache_lookup {
+                            set_cache_key_header(&mut sse_response, &lookup.key);
+                        }
                         trigger_webhook(
                             &state,
                             WebhookEvent::StreamingStarted,
@@ -557,19 +624,28 @@ pub async fn chat_completions_integrated(
                 }
             }
 
-            // 11. CACHE RESPONSE (if not streaming)
-            if !is_streaming {
-                cache_response(
-                    &state,
-                    &request,
-                    &model_name,
-                    &response,
-                    &provider_name,
-                    input_tokens,
-                    output_tokens,
-                    cost,
-                )
-                .await;
+            // 11. CACHE RESPONSE
+            if let (Some(cache_manager), Some(lookup)) = (&state.cache_manager, &cache_lookup) {
+                cache_manager
+                    .store_chat(
+                        lookup,
+                        CachedResponse {
+                            response: response.clone(),
+                            cached_at: Utc::now(),
+                            model: model_name.clone(),
+                            provider: provider_name.clone(),
+                            cost,
+                            tokens: match (input_tokens, output_tokens) {
+                                (Some(input), Some(output)) => Some(CacheTokenUsage {
+                                    input_tokens: input.max(0) as u32,
+                                    output_tokens: output.max(0) as u32,
+                                    total_tokens: (input.max(0) + output.max(0)) as u32,
+                                }),
+                                _ => None,
+                            },
+                        },
+                    )
+                    .await;
             }
             plugin_context.response = Some(PluginResponse {
                 data: response.clone(),
@@ -900,68 +976,11 @@ fn extract_output_text(response: &Value) -> String {
         .to_string()
 }
 
-///// Helper: Cache the response using shared cache_manager
-async fn cache_response(
-    state: &AppState,
-    request: &ChatCompletionRequest,
-    model_name: &str,
-    response: &Value,
-    provider_name: &str,
-    input_tokens: Option<i32>,
-    output_tokens: Option<i32>,
-    cost: Option<f64>,
-) {
-    let Some(cache_manager) = &state.cache_manager else {
-        return; // No cache manager configured
-    };
-
-    let mut params = std::collections::HashMap::new();
-    if let Some(temp) = request.temperature {
-        params.insert("temperature".to_string(), serde_json::Value::from(temp));
-    }
-    if let Some(max_tokens) = request.max_tokens {
-        params.insert(
-            "max_tokens".to_string(),
-            serde_json::Value::from(max_tokens),
-        );
-    }
-
-    let cache_key =
-        cache_manager
-            .key_generator()
-            .generate_chat_key(model_name, &request.messages, &params);
-
-    let default_ttl = state
-        .config
-        .caching
-        .as_ref()
-        .and_then(|c| c.default_ttl)
-        .unwrap_or(300);
-
-    let cached_response = CachedResponse {
-        response: response.clone(),
-        cached_at: Utc::now(),
-        model: model_name.to_string(),
-        provider: provider_name.to_string(),
-        cost,
-        tokens: if let (Some(input), Some(output)) = (input_tokens, output_tokens) {
-            Some(CacheTokenUsage {
-                input_tokens: input as u32,
-                output_tokens: output as u32,
-                total_tokens: (input + output) as u32,
-            })
-        } else {
-            None
-        },
-    };
-
-    if let Err(err) = cache_manager
-        .set(&cache_key, cached_response, default_ttl)
-        .await
-    {
-        tracing::warn!("Failed to cache response: {}", err);
-    } else {
-        tracing::debug!("Cached response for key: {}", cache_key);
+/// Helper: tell the client which cache key the request used (LiteLLM's
+/// `x-litellm-cache-key`, usable with `POST /cache/delete`).
+fn set_cache_key_header(response: &mut axum::response::Response, key: &str) {
+    if let Ok(value) = axum::http::HeaderValue::from_str(key) {
+        response.headers_mut().insert("x-litellm-cache-key", value);
     }
 }
 

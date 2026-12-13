@@ -43,6 +43,9 @@ pub async fn chat_completions_pipeline(
     // Build request context
     let params = build_request_params(&request);
     let mut ctx = RequestContext::new(model_name, request.messages.clone(), params, false, headers);
+    if let Some(cache) = &request.cache {
+        ctx.cache_control.apply_body(cache);
+    }
     // Pre-request cost estimate from the cost map, priced by the group's deployments.
     ctx.estimated_cost = state.cost_service.estimate_request_cost(
         state.router.models(),
@@ -57,7 +60,15 @@ pub async fn chat_completions_pipeline(
     match pipeline.execute(ctx, &state).await {
         Ok(ctx) => {
             if let Some(response) = ctx.response {
-                (StatusCode::OK, Json(response)).into_response()
+                let mut resp = (StatusCode::OK, Json(response)).into_response();
+                if let Some(value) = ctx
+                    .cache_key
+                    .as_deref()
+                    .and_then(|k| axum::http::HeaderValue::from_str(k).ok())
+                {
+                    resp.headers_mut().insert("x-litellm-cache-key", value);
+                }
+                resp
             } else if let Some(error) = ctx.error {
                 create_error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,

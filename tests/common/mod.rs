@@ -44,6 +44,9 @@ impl Proxy {
         let master_key = random_secret("sk-proxy-master");
         let mut config = ProxyConfig::default_dev();
         config.model_list = model_list;
+        // Provider tests send the same prompt more than once and must reach the upstream
+        // every time; the dev config's in-memory cache would answer repeats.
+        config.caching = None;
         if let Some(db) = config.ultrallm_database.as_mut() {
             db.url = "sqlite::memory:".to_string();
             db.pool = Some(PoolConfig {

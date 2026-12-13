@@ -62,6 +62,23 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
+      # Redis with the search module, for the redis-semantic cache tests.
+      redis-stack:
+        image: redis/redis-stack-server:7.4.0-v1
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      # Qdrant (REST on 6333), for the qdrant-semantic cache tests.
+      qdrant:
+        image: qdrant/qdrant:v1.12.6
+        ports:
+          - 6333:6333
+
     steps:
       - uses: actions/checkout@v7
 
@@ -86,6 +103,9 @@ jobs:
         env:
           DATABASE_URL: postgres://ultrallm:ultrallm_test@localhost:5432/ultrallm_test
           REDIS_URL: redis://localhost:6379
+          ULTRALLM_TEST_REDIS_URL: redis://localhost:6379
+          ULTRALLM_TEST_REDIS_STACK_URL: redis://localhost:6380
+          ULTRALLM_TEST_QDRANT_URL: http://localhost:6333
 
   security:
     name: Security Audit

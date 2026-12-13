@@ -253,8 +253,10 @@ impl PipelineBuilder {
             .add_stage(Arc::new(AuthStage))
             .add_stage(Arc::new(AuthorizationStage))
             .add_stage(Arc::new(InputGuardrailStage))
-            .add_stage(Arc::new(CacheReadStage))
+            // Budgets are checked before the cache, so a caller over budget is refused
+            // even when the answer is cached (as in LiteLLM).
             .add_stage(Arc::new(BudgetCheckStage))
+            .add_stage(Arc::new(CacheReadStage))
             .add_stage(Arc::new(CallbackStartStage))
             .add_stage(Arc::new(ProviderExecuteStage))
             .add_stage(Arc::new(CostCalculateStage))

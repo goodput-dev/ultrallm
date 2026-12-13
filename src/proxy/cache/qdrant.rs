@@ -1,544 +1,259 @@
-//! Qdrant Semantic Cache
+//! Qdrant semantic cache store, over Qdrant's REST API (the `qdrant_api_base` LiteLLM
+//! users configure, e.g. `http://localhost:6333`).
 //!
-//! Uses Qdrant vector database for semantic similarity caching.
-//! Provides efficient semantic caching with configurable similarity thresholds.
+//! Points carry the payload fields `scope` (keyword, filtered on), `cache_key`,
+//! `response` (JSON string), `prompt` and `expires_at` (unix seconds; expired points are
+//! filtered out on search and overwritten on re-store). The collection is created on
+//! first use (cosine distance), with the configured vector size or the size of the first
+//! embedding.
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
-use qdrant_client::qdrant::{
-    value::Kind, vectors_config::Config as VectorConfig, CreateCollectionBuilder,
-    DeletePointsBuilder, Distance, PointId, PointStruct, SearchPointsBuilder, UpsertPointsBuilder,
-    VectorParamsBuilder, VectorsConfig,
-};
-use qdrant_client::Qdrant;
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use reqwest::{Method, RequestBuilder, StatusCode};
+use serde_json::{json, Value};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use super::semantic::EmbeddingProvider;
-use super::{Cache, CacheStats, CachedResponse};
+use super::semantic_store::{SemanticHit, SemanticStore};
+use super::CachedResponse;
 
-/// Qdrant Semantic Cache configuration
-#[derive(Debug, Clone)]
-pub struct QdrantCacheConfig {
-    /// Qdrant URL (gRPC endpoint)
-    pub url: String,
-    /// API key for Qdrant (optional for local instances)
-    pub api_key: Option<String>,
-    /// Collection name for cache entries
-    pub collection_name: String,
-    /// Similarity threshold (0.0 - 1.0)
-    pub similarity_threshold: f32,
-    /// Default TTL in seconds
-    pub default_ttl: u64,
-    /// Embedding dimension (must match embedding provider)
-    pub embedding_dimension: u64,
-    /// Distance metric
-    pub distance_metric: QdrantDistanceMetric,
+/// Qdrant semantic cache store.
+pub struct QdrantSemanticStore {
+    client: reqwest::Client,
+    api_base: String,
+    api_key: Option<String>,
+    collection: String,
+    vector_size: Option<usize>,
+    /// Vector size of the collection once it is known to exist.
+    ready: Mutex<Option<usize>>,
 }
 
-impl Default for QdrantCacheConfig {
-    fn default() -> Self {
-        Self {
-            url: "http://localhost:6334".to_string(),
-            api_key: None,
-            collection_name: "ultrallm_semantic_cache".to_string(),
-            similarity_threshold: 0.95,
-            default_ttl: 3600,
-            embedding_dimension: 1536,
-            distance_metric: QdrantDistanceMetric::Cosine,
-        }
-    }
-}
-
-/// Distance metric for Qdrant vector search
-#[derive(Debug, Clone, Copy)]
-pub enum QdrantDistanceMetric {
-    /// Cosine similarity
-    Cosine,
-    /// Euclidean distance
-    Euclid,
-    /// Dot product
-    Dot,
-}
-
-impl From<QdrantDistanceMetric> for Distance {
-    fn from(metric: QdrantDistanceMetric) -> Self {
-        match metric {
-            QdrantDistanceMetric::Cosine => Distance::Cosine,
-            QdrantDistanceMetric::Euclid => Distance::Euclid,
-            QdrantDistanceMetric::Dot => Distance::Dot,
-        }
-    }
-}
-
-/// Qdrant Semantic Cache with vector search
-pub struct QdrantCache {
-    client: Arc<Qdrant>,
-    embedding_provider: Arc<dyn EmbeddingProvider>,
-    config: QdrantCacheConfig,
-    stats: Arc<RwLock<QdrantCacheStatsInternal>>,
-}
-
-#[derive(Default)]
-struct QdrantCacheStatsInternal {
-    hits: u64,
-    misses: u64,
-    semantic_hits: u64,
-    inserts: u64,
-}
-
-impl QdrantCache {
-    /// Create a new Qdrant semantic cache
-    pub async fn new(
-        config: QdrantCacheConfig,
-        embedding_provider: Arc<dyn EmbeddingProvider>,
+impl QdrantSemanticStore {
+    pub fn new(
+        api_base: &str,
+        api_key: Option<String>,
+        collection: &str,
+        vector_size: Option<usize>,
     ) -> Result<Self> {
-        let mut client_builder = Qdrant::from_url(&config.url);
-
-        if let Some(api_key) = &config.api_key {
-            client_builder = client_builder.api_key(api_key.clone());
-        }
-
-        let client = client_builder
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
             .build()
-            .context("Failed to create Qdrant client")?;
+            .context("building HTTP client")?;
+        Ok(Self {
+            client,
+            api_base: api_base.trim_end_matches('/').to_string(),
+            api_key,
+            collection: collection.to_string(),
+            vector_size,
+            ready: Mutex::new(None),
+        })
+    }
 
-        let cache = Self {
-            client: Arc::new(client),
-            embedding_provider,
-            config,
-            stats: Arc::new(RwLock::new(QdrantCacheStatsInternal::default())),
-        };
-
-        // Try to create the collection (will skip if already exists)
-        if let Err(e) = cache.ensure_collection().await {
-            tracing::warn!("Failed to ensure Qdrant collection: {}", e);
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        let mut req = self
+            .client
+            .request(method, format!("{}{}", self.api_base, path));
+        if let Some(key) = &self.api_key {
+            req = req.header("api-key", key);
         }
-
-        Ok(cache)
+        req
     }
 
-    /// Ensure the collection exists with proper configuration
-    async fn ensure_collection(&self) -> Result<()> {
-        let collection_name = &self.config.collection_name;
-
-        // Check if collection exists
-        let collections = self.client.list_collections().await?;
-        let exists = collections
-            .collections
-            .iter()
-            .any(|c| c.name == *collection_name);
-
-        if exists {
-            tracing::debug!("Qdrant collection {} already exists", collection_name);
-            return Ok(());
-        }
-
-        // Create collection with vector configuration
-        let vectors_config = VectorsConfig {
-            config: Some(VectorConfig::Params(
-                VectorParamsBuilder::new(
-                    self.config.embedding_dimension,
-                    self.config.distance_metric.into(),
-                )
-                .build(),
-            )),
-        };
-
-        self.client
-            .create_collection(
-                CreateCollectionBuilder::new(collection_name.clone())
-                    .vectors_config(vectors_config),
-            )
-            .await
-            .context("Failed to create Qdrant collection")?;
-
-        tracing::info!("Created Qdrant collection: {}", collection_name);
-        Ok(())
+    fn collection_path(&self) -> String {
+        format!(
+            "/collections/{}",
+            url::form_urlencoded::byte_serialize(self.collection.as_bytes()).collect::<String>()
+        )
     }
 
-    /// Generate embedding for request text
-    async fn get_embedding(&self, text: &str) -> Result<Vec<f32>> {
-        self.embedding_provider.embed(text).await
-    }
-
-    /// Generate a deterministic UUID from a cache key
-    fn key_to_uuid(key: &str) -> String {
+    /// Deterministic point id for a cache key.
+    pub fn point_id(key: &str) -> String {
         Uuid::new_v5(&Uuid::NAMESPACE_OID, key.as_bytes()).to_string()
     }
 
-    /// Search for similar cached responses
-    pub async fn search_similar(
-        &self,
-        request_text: &str,
-        limit: u64,
-    ) -> Result<Vec<(String, f32, CachedResponse)>> {
-        let embedding = self.get_embedding(request_text).await?;
-        let now = chrono::Utc::now().timestamp();
-
-        // Search for similar vectors
-        let search_result = self
-            .client
-            .search_points(
-                SearchPointsBuilder::new(&self.config.collection_name, embedding, limit)
-                    .with_payload(true),
-            )
-            .await
-            .context("Failed to search Qdrant")?;
-
-        let mut results = Vec::new();
-        for point in search_result.result {
-            let score = point.score;
-
-            // Only include results above threshold
-            if score < self.config.similarity_threshold {
-                continue;
-            }
-
-            // Check TTL
-            if let Some(expires_at) = point.payload.get("expires_at") {
-                if let Some(Kind::IntegerValue(exp)) = &expires_at.kind {
-                    if *exp < now {
-                        continue; // Expired
-                    }
-                }
-            }
-
-            // Extract payload
-            if let Some(response_value) = point.payload.get("response") {
-                if let Some(Kind::StringValue(response_json)) = &response_value.kind {
-                    if let Ok(cached_response) =
-                        serde_json::from_str::<CachedResponse>(response_json)
-                    {
-                        let cache_key = point
-                            .payload
-                            .get("cache_key")
-                            .and_then(|v| v.kind.as_ref())
-                            .and_then(|k| match k {
-                                Kind::StringValue(s) => Some(s.clone()),
-                                _ => None,
-                            })
-                            .unwrap_or_default();
-
-                        results.push((cache_key, score, cached_response));
-                    }
-                }
-            }
+    async fn check(resp: reqwest::Response, what: &str) -> Result<Value> {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!("Qdrant {what} failed: {status} {body}"));
         }
-
-        Ok(results)
+        Ok(serde_json::from_str(&body).unwrap_or(Value::Null))
     }
 
-    /// Store a response with its embedding
-    pub async fn store(
-        &self,
-        key: &str,
-        request_text: &str,
-        response: &CachedResponse,
-        ttl: u64,
-    ) -> Result<()> {
-        let embedding = self.get_embedding(request_text).await?;
-        let now = chrono::Utc::now();
-        let expires_at = now.timestamp() + ttl as i64;
-
-        // Serialize response
-        let response_json = serde_json::to_string(response)?;
-
-        // Create payload
-        let mut payload: HashMap<String, qdrant_client::qdrant::Value> = HashMap::new();
-        payload.insert(
-            "cache_key".to_string(),
-            qdrant_client::qdrant::Value {
-                kind: Some(Kind::StringValue(key.to_string())),
-            },
-        );
-        payload.insert(
-            "response".to_string(),
-            qdrant_client::qdrant::Value {
-                kind: Some(Kind::StringValue(response_json)),
-            },
-        );
-        payload.insert(
-            "request_text".to_string(),
-            qdrant_client::qdrant::Value {
-                kind: Some(Kind::StringValue(request_text.to_string())),
-            },
-        );
-        payload.insert(
-            "model".to_string(),
-            qdrant_client::qdrant::Value {
-                kind: Some(Kind::StringValue(response.model.clone())),
-            },
-        );
-        payload.insert(
-            "provider".to_string(),
-            qdrant_client::qdrant::Value {
-                kind: Some(Kind::StringValue(response.provider.clone())),
-            },
-        );
-        payload.insert(
-            "cached_at".to_string(),
-            qdrant_client::qdrant::Value {
-                kind: Some(Kind::StringValue(response.cached_at.to_rfc3339())),
-            },
-        );
-        payload.insert(
-            "expires_at".to_string(),
-            qdrant_client::qdrant::Value {
-                kind: Some(Kind::IntegerValue(expires_at)),
-            },
-        );
-
-        if let Some(cost) = response.cost {
-            payload.insert(
-                "cost".to_string(),
-                qdrant_client::qdrant::Value {
-                    kind: Some(Kind::DoubleValue(cost)),
-                },
-            );
+    /// Make sure the collection exists, creating it for `dim`-sized vectors if not.
+    async fn ensure_collection(&self, dim: usize) -> Result<()> {
+        let mut ready = self.ready.lock().await;
+        if let Some(size) = *ready {
+            if size != dim {
+                return Err(anyhow!(
+                    "embedding has {dim} dimensions but collection {} holds {size}",
+                    self.collection
+                ));
+            }
+            return Ok(());
         }
-
-        // Generate a unique point ID from the cache key
-        let point_id = Self::key_to_uuid(key);
-
-        let point = PointStruct::new(point_id, embedding, payload);
-
-        self.client
-            .upsert_points(UpsertPointsBuilder::new(
-                &self.config.collection_name,
-                vec![point],
-            ))
+        let path = self.collection_path();
+        let resp = self
+            .request(Method::GET, &path)
+            .send()
             .await
-            .context("Failed to upsert point in Qdrant")?;
-
-        let mut stats = self.stats.write().await;
-        stats.inserts += 1;
-
+            .context("Qdrant unreachable")?;
+        let size = if resp.status() == StatusCode::NOT_FOUND {
+            let size = self.vector_size.unwrap_or(dim);
+            let resp = self
+                .request(Method::PUT, &path)
+                .json(&json!({"vectors": {"size": size, "distance": "Cosine"}}))
+                .send()
+                .await?;
+            Self::check(resp, "create collection").await?;
+            let resp = self
+                .request(Method::PUT, &format!("{path}/index?wait=true"))
+                .json(&json!({"field_name": "scope", "field_schema": "keyword"}))
+                .send()
+                .await?;
+            if let Err(e) = Self::check(resp, "create payload index").await {
+                tracing::warn!("semantic cache: {e}");
+            }
+            tracing::info!(
+                "semantic cache: created Qdrant collection {} (size {size})",
+                self.collection
+            );
+            size
+        } else {
+            let info = Self::check(resp, "get collection").await?;
+            info.pointer("/result/config/params/vectors/size")
+                .and_then(Value::as_u64)
+                .map(|s| s as usize)
+                .unwrap_or(dim)
+        };
+        if size != dim {
+            return Err(anyhow!(
+                "embedding has {dim} dimensions but collection {} holds {size}",
+                self.collection
+            ));
+        }
+        *ready = Some(size);
         Ok(())
     }
 }
 
 #[async_trait]
-impl Cache for QdrantCache {
-    async fn get(&self, key: &str) -> Result<Option<Arc<CachedResponse>>> {
-        // For semantic cache, we search by exact key match
-        let point_id = Self::key_to_uuid(key);
-
-        // Use retrieve for exact match
-        let retrieve_result = self
-            .client
-            .get_points(
-                qdrant_client::qdrant::GetPointsBuilder::new(
-                    &self.config.collection_name,
-                    vec![PointId::from(point_id)],
-                )
-                .with_payload(true),
+impl SemanticStore for QdrantSemanticStore {
+    async fn lookup(
+        &self,
+        scope: &str,
+        embedding: &[f32],
+        threshold: f32,
+    ) -> Result<Option<SemanticHit>> {
+        self.ensure_collection(embedding.len()).await?;
+        let now = chrono::Utc::now().timestamp();
+        let resp = self
+            .request(
+                Method::POST,
+                &format!("{}/points/search", self.collection_path()),
             )
-            .await;
-
-        if let Ok(result) = retrieve_result {
-            if let Some(point) = result.result.first() {
-                // Check TTL
-                let now = chrono::Utc::now().timestamp();
-                if let Some(expires_at) = point.payload.get("expires_at") {
-                    if let Some(Kind::IntegerValue(exp)) = &expires_at.kind {
-                        if *exp < now {
-                            // Expired, count as miss
-                            let mut stats = self.stats.write().await;
-                            stats.misses += 1;
-                            return Ok(None);
-                        }
-                    }
-                }
-
-                // Extract response
-                if let Some(response_value) = point.payload.get("response") {
-                    if let Some(Kind::StringValue(response_json)) = &response_value.kind {
-                        if let Ok(cached_response) =
-                            serde_json::from_str::<CachedResponse>(response_json)
-                        {
-                            let mut stats = self.stats.write().await;
-                            stats.hits += 1;
-                            return Ok(Some(Arc::new(cached_response)));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Not found
-        let mut stats = self.stats.write().await;
-        stats.misses += 1;
-        Ok(None)
-    }
-
-    async fn set(&self, key: &str, value: CachedResponse, ttl: u64) -> Result<()> {
-        // For semantic cache, we store with the key as both cache key and request text
-        self.store(key, key, &value, ttl).await
-    }
-
-    async fn delete(&self, key: &str) -> Result<()> {
-        let point_id = Self::key_to_uuid(key);
-
-        self.client
-            .delete_points(
-                DeletePointsBuilder::new(&self.config.collection_name)
-                    .points(vec![PointId::from(point_id)]),
-            )
+            .json(&json!({
+                "vector": embedding,
+                "limit": 1,
+                "with_payload": true,
+                "score_threshold": threshold,
+                "filter": {"must": [
+                    {"key": "scope", "match": {"value": scope}},
+                    {"key": "expires_at", "range": {"gt": now}}
+                ]}
+            }))
+            .send()
             .await
-            .context("Failed to delete point from Qdrant")?;
-
-        Ok(())
-    }
-
-    async fn exists(&self, key: &str) -> Result<bool> {
-        let point_id = Self::key_to_uuid(key);
-
-        let result = self
-            .client
-            .get_points(
-                qdrant_client::qdrant::GetPointsBuilder::new(
-                    &self.config.collection_name,
-                    vec![PointId::from(point_id)],
-                )
-                .with_payload(true),
-            )
-            .await?;
-
-        if let Some(point) = result.result.first() {
-            // Check TTL if available
-            if let Some(expires_at) = point.payload.get("expires_at") {
-                if let Some(Kind::IntegerValue(exp)) = &expires_at.kind {
-                    let now = chrono::Utc::now().timestamp();
-                    return Ok(*exp >= now);
-                }
-            }
-            return Ok(true);
-        }
-
-        Ok(false)
-    }
-
-    async fn clear(&self) -> Result<()> {
-        // Delete the entire collection and recreate it
-        let _ = self
-            .client
-            .delete_collection(&self.config.collection_name)
-            .await;
-        self.ensure_collection().await?;
-
-        let mut stats = self.stats.write().await;
-        *stats = QdrantCacheStatsInternal::default();
-
-        Ok(())
-    }
-
-    async fn stats(&self) -> Result<CacheStats> {
-        let stats = self.stats.read().await;
-        let total = stats.hits + stats.misses;
-        let hit_rate = if total > 0 {
-            stats.hits as f64 / total as f64
-        } else {
-            0.0
+            .context("Qdrant unreachable")?;
+        let body = Self::check(resp, "search").await?;
+        let Some(point) = body
+            .get("result")
+            .and_then(Value::as_array)
+            .and_then(|r| r.first())
+        else {
+            return Ok(None);
         };
-
-        // Get collection info for size estimate
-        let collection_info = self
-            .client
-            .collection_info(&self.config.collection_name)
-            .await
-            .ok();
-
-        let size = collection_info
-            .and_then(|info| info.result)
-            .map(|r| r.points_count.unwrap_or(0))
-            .unwrap_or(0);
-
-        Ok(CacheStats {
-            hits: stats.hits,
-            misses: stats.misses,
-            size,
-            hit_rate,
-        })
-    }
-}
-
-/// Semantic cache wrapper that provides a nicer API for semantic search
-pub struct QdrantSemanticCache {
-    inner: QdrantCache,
-}
-
-impl QdrantSemanticCache {
-    /// Create a new semantic cache
-    pub async fn new(
-        config: QdrantCacheConfig,
-        embedding_provider: Arc<dyn EmbeddingProvider>,
-    ) -> Result<Self> {
-        let inner = QdrantCache::new(config, embedding_provider).await?;
-        Ok(Self { inner })
-    }
-
-    /// Get a cached response by semantic similarity
-    pub async fn get_similar(
-        &self,
-        request_text: &str,
-    ) -> Result<Option<(String, f32, CachedResponse)>> {
-        let results = self.inner.search_similar(request_text, 1).await?;
-
-        if let Some(result) = results.into_iter().next() {
-            let mut stats = self.inner.stats.write().await;
-            stats.hits += 1;
-            stats.semantic_hits += 1;
-            Ok(Some(result))
-        } else {
-            let mut stats = self.inner.stats.write().await;
-            stats.misses += 1;
-            Ok(None)
+        let similarity = point.get("score").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        if similarity < threshold {
+            return Ok(None);
         }
+        let payload = point.get("payload").cloned().unwrap_or(Value::Null);
+        let response: CachedResponse = payload
+            .get("response")
+            .and_then(Value::as_str)
+            .and_then(|s| serde_json::from_str(s).ok())
+            .ok_or_else(|| anyhow!("Qdrant point has no readable response payload"))?;
+        Ok(Some(SemanticHit {
+            key: payload
+                .get("cache_key")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            similarity,
+            response,
+        }))
     }
 
-    /// Store a response with semantic indexing
-    pub async fn store(
+    async fn store(
         &self,
+        scope: &str,
         key: &str,
-        request_text: &str,
+        prompt: &str,
+        embedding: &[f32],
         response: &CachedResponse,
         ttl: u64,
     ) -> Result<()> {
-        self.inner.store(key, request_text, response, ttl).await
+        self.ensure_collection(embedding.len()).await?;
+        let expires_at = chrono::Utc::now().timestamp() + ttl as i64;
+        let resp = self
+            .request(
+                Method::PUT,
+                &format!("{}/points?wait=true", self.collection_path()),
+            )
+            .json(&json!({"points": [{
+                "id": Self::point_id(key),
+                "vector": embedding,
+                "payload": {
+                    "scope": scope,
+                    "cache_key": key,
+                    "prompt": prompt,
+                    "response": serde_json::to_string(response)?,
+                    "expires_at": expires_at,
+                }
+            }]}))
+            .send()
+            .await
+            .context("Qdrant unreachable")?;
+        Self::check(resp, "upsert").await?;
+        Ok(())
     }
 
-    /// Get cache statistics
-    pub async fn stats(&self) -> Result<QdrantSemanticCacheStats> {
-        let stats = self.inner.stats.read().await;
-        let total = stats.hits + stats.misses;
-        let hit_rate = if total > 0 {
-            stats.hits as f64 / total as f64
-        } else {
-            0.0
-        };
-
-        Ok(QdrantSemanticCacheStats {
-            hits: stats.hits,
-            misses: stats.misses,
-            semantic_hits: stats.semantic_hits,
-            inserts: stats.inserts,
-            hit_rate,
-        })
+    async fn delete(&self, key: &str) -> Result<bool> {
+        let resp = self
+            .request(
+                Method::POST,
+                &format!("{}/points/delete?wait=true", self.collection_path()),
+            )
+            .json(&json!({"points": [Self::point_id(key)]}))
+            .send()
+            .await
+            .context("Qdrant unreachable")?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        Self::check(resp, "delete").await?;
+        // Qdrant does not say whether the point existed.
+        Ok(true)
     }
-}
 
-/// Statistics for Qdrant semantic cache
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QdrantSemanticCacheStats {
-    pub hits: u64,
-    pub misses: u64,
-    pub semantic_hits: u64,
-    pub inserts: u64,
-    pub hit_rate: f64,
+    async fn ping(&self) -> Result<()> {
+        let resp = self
+            .request(Method::GET, "/collections")
+            .send()
+            .await
+            .context("Qdrant unreachable")?;
+        Self::check(resp, "list collections").await.map(|_| ())
+    }
 }
 
 #[cfg(test)]
@@ -546,41 +261,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_config_default() {
-        let config = QdrantCacheConfig::default();
-        assert_eq!(config.url, "http://localhost:6334");
-        assert_eq!(config.collection_name, "ultrallm_semantic_cache");
-        assert_eq!(config.similarity_threshold, 0.95);
-        assert_eq!(config.embedding_dimension, 1536);
+    fn point_ids_are_stable_uuids() {
+        let a = QdrantSemanticStore::point_id("ns:ultrallm:chat:abc:p");
+        assert_eq!(a, QdrantSemanticStore::point_id("ns:ultrallm:chat:abc:p"));
+        assert_ne!(a, QdrantSemanticStore::point_id("other"));
+        assert!(Uuid::parse_str(&a).is_ok());
     }
 
-    #[test]
-    fn test_distance_metric_conversion() {
-        assert!(matches!(
-            Distance::from(QdrantDistanceMetric::Cosine),
-            Distance::Cosine
-        ));
-        assert!(matches!(
-            Distance::from(QdrantDistanceMetric::Euclid),
-            Distance::Euclid
-        ));
-        assert!(matches!(
-            Distance::from(QdrantDistanceMetric::Dot),
-            Distance::Dot
-        ));
-    }
-
-    #[test]
-    fn test_key_to_uuid() {
-        let key = "test-cache-key";
-        let uuid1 = QdrantCache::key_to_uuid(key);
-        let uuid2 = QdrantCache::key_to_uuid(key);
-
-        // Same key should generate same UUID
-        assert_eq!(uuid1, uuid2);
-
-        // Different key should generate different UUID
-        let uuid3 = QdrantCache::key_to_uuid("other-key");
-        assert_ne!(uuid1, uuid3);
+    /// Runs against a real Qdrant when `ULTRALLM_TEST_QDRANT_URL` is set (CI runs a
+    /// qdrant service).
+    #[tokio::test]
+    async fn qdrant_round_trip() {
+        let Ok(url) = std::env::var("ULTRALLM_TEST_QDRANT_URL") else {
+            eprintln!("ULTRALLM_TEST_QDRANT_URL not set; skipping");
+            return;
+        };
+        let collection = format!("ultrallm_test_{}", Uuid::new_v4().simple());
+        let store = QdrantSemanticStore::new(&url, None, &collection, None).unwrap();
+        // Qdrant may still be starting in CI.
+        let mut ok = false;
+        for _ in 0..30 {
+            if store.ping().await.is_ok() {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        assert!(ok, "Qdrant at {url} did not answer");
+        let response = CachedResponse {
+            response: json!({"answer": 42}),
+            cached_at: chrono::Utc::now(),
+            model: "m".into(),
+            provider: "p".into(),
+            cost: None,
+            tokens: None,
+        };
+        store
+            .store("scopea", "k1", "prompt", &[1.0, 0.0, 0.0], &response, 60)
+            .await
+            .unwrap();
+        let hit = store
+            .lookup("scopea", &[0.95, 0.05, 0.0], 0.9)
+            .await
+            .unwrap()
+            .expect("similar vector hits");
+        assert_eq!(hit.key, "k1");
+        assert_eq!(hit.response.response["answer"], 42);
+        assert!(store
+            .lookup("scopeb", &[1.0, 0.0, 0.0], 0.5)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .lookup("scopea", &[0.0, 1.0, 0.0], 0.9)
+            .await
+            .unwrap()
+            .is_none());
+        store.delete("k1").await.unwrap();
+        assert!(store
+            .lookup("scopea", &[1.0, 0.0, 0.0], 0.5)
+            .await
+            .unwrap()
+            .is_none());
+        let _ = store
+            .request(Method::DELETE, &store.collection_path())
+            .send()
+            .await;
     }
 }
