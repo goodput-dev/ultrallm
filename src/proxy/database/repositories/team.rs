@@ -592,14 +592,12 @@ impl TeamRepository for PostgresTeamRepository {
     ) -> Result<TeamMember> {
         let role_str = Self::role_to_string(role);
 
-        sqlx::query(
-            "UPDATE team_members SET role = $1 WHERE team_id = $2 AND user_id = $3",
-        )
-        .bind(role_str)
-        .bind(team_id)
-        .bind(user_id)
-        .execute(&self.pool)
-        .await?;
+        sqlx::query("UPDATE team_members SET role = $1 WHERE team_id = $2 AND user_id = $3")
+            .bind(role_str)
+            .bind(team_id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
 
         let row = sqlx::query(
             "SELECT id, team_id, user_id, role::text, is_active, joined_at, created_at
