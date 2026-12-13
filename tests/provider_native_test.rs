@@ -486,7 +486,9 @@ fn assert_sigv4(r: &Request, akid: &str, secret: &str, region: &str) {
     let time = chrono::NaiveDateTime::parse_from_str(&amz_date, "%Y%m%dT%H%M%SZ")
         .unwrap()
         .and_utc();
-    let host = format!("{}:{}", r.url.host_str().unwrap(), r.url.port().unwrap());
+    // wiremock rebuilds the URL without the port, so sign against the Host
+    // header the client actually sent.
+    let host = h("host").expect("host header");
     let mut signed = vec![];
     if let Some(v) = h("content-type") {
         signed.push(("content-type".to_string(), v));
