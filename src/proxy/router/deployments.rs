@@ -45,13 +45,23 @@ impl ErrorKind {
         if is_content_policy_text(&text) {
             return Self::ContentPolicyViolation;
         }
-        if let Some(pe) = err.downcast_ref::<ProviderError>() {
+        if let Some(pe) = ProviderError::find(err) {
+            if pe.is_context_window_exceeded() {
+                return Self::ContextWindowExceeded;
+            }
+            if pe.is_content_policy_violation() {
+                return Self::ContentPolicyViolation;
+            }
             return match pe {
+                ProviderError::Upstream(_) => {
+                    Self::from_status(pe.upstream_status().unwrap_or(500))
+                }
                 ProviderError::AuthFailed(_) => Self::Authentication,
                 ProviderError::RateLimited { .. } => Self::RateLimit,
                 ProviderError::ModelNotFound(_) => Self::NotFound,
                 ProviderError::RequestTooLarge(_) => Self::BadRequest,
                 ProviderError::ApiError { status, .. } => Self::from_status(*status),
+                ProviderError::Timeout(_) => Self::Timeout,
                 ProviderError::NetworkError(m) if m.to_lowercase().contains("timed out") => {
                     Self::Timeout
                 }
