@@ -7,6 +7,7 @@ use super::*;
 impl ProxyServer {
     /// Create a new proxy server instance
     pub async fn new(config: ProxyConfig) -> Result<Self> {
+        crate::proxy::routes::health::mark_started();
         let config = Arc::new(config);
 
         // Get resolved configs using accessor methods

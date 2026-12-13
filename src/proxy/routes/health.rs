@@ -3,10 +3,45 @@
 use axum::{extract::State, response::Json};
 use serde::Serialize;
 use std::collections::HashMap;
+use std::sync::OnceLock;
+use std::time::Instant;
 use utoipa::ToSchema;
 
 use crate::proxy::router::health::CircuitState;
 use crate::proxy::server::AppState;
+
+/// When the server started. Set by [`mark_started`] from `ProxyServer::new`; if it was
+/// never called (embedders that build a router by hand), the first health check sets it.
+static STARTED_AT: OnceLock<Instant> = OnceLock::new();
+
+/// Record the server start time used for `uptime_seconds`. Later calls are no-ops.
+pub fn mark_started() {
+    STARTED_AT.get_or_init(Instant::now);
+}
+
+/// Seconds since the server started.
+pub fn uptime_seconds() -> u64 {
+    STARTED_AT.get_or_init(Instant::now).elapsed().as_secs()
+}
+
+/// `90061` -> `"1d 1h 1m 1s"`; the leading zero units are dropped.
+fn format_uptime(total: u64) -> String {
+    let (d, h, m, s) = (
+        total / 86_400,
+        (total % 86_400) / 3_600,
+        (total % 3_600) / 60,
+        total % 60,
+    );
+    if d > 0 {
+        format!("{d}d {h}h {m}m {s}s")
+    } else if h > 0 {
+        format!("{h}h {m}m {s}s")
+    } else if m > 0 {
+        format!("{m}m {s}s")
+    } else {
+        format!("{s}s")
+    }
+}
 
 /// Health check response
 #[derive(Serialize, ToSchema)]
@@ -14,7 +49,10 @@ pub struct HealthResponse {
     pub status: String,
     pub timestamp: chrono::DateTime<chrono::Utc>,
     pub version: String,
+    /// Human-readable uptime, for example `"2h 5m 13s"`.
     pub uptime: String,
+    /// Seconds since the server started.
+    pub uptime_seconds: u64,
 }
 
 /// Readiness check response
@@ -35,11 +73,13 @@ pub struct ReadinessResponse {
     tag = "health"
 )]
 pub async fn health_check(State(_state): State<AppState>) -> Json<HealthResponse> {
+    let uptime_seconds = uptime_seconds();
     Json(HealthResponse {
         status: "healthy".to_string(),
         timestamp: chrono::Utc::now(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        uptime: "unknown".to_string(), // Would implement proper uptime tracking
+        uptime: format_uptime(uptime_seconds),
+        uptime_seconds,
     })
 }
 
@@ -282,4 +322,26 @@ pub async fn deployments_health(State(state): State<AppState>) -> Json<Deploymen
         deployments,
         timestamp: chrono::Utc::now(),
     })
+}
+
+#[cfg(test)]
+mod uptime_tests {
+    use super::*;
+
+    #[test]
+    fn formats_uptime() {
+        assert_eq!(format_uptime(0), "0s");
+        assert_eq!(format_uptime(59), "59s");
+        assert_eq!(format_uptime(61), "1m 1s");
+        assert_eq!(format_uptime(3_600), "1h 0m 0s");
+        assert_eq!(format_uptime(90_061), "1d 1h 1m 1s");
+    }
+
+    #[test]
+    fn uptime_is_monotonic() {
+        mark_started();
+        let a = uptime_seconds();
+        let b = uptime_seconds();
+        assert!(b >= a);
+    }
 }

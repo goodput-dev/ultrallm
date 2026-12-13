@@ -284,8 +284,9 @@ export interface ModelHealth {
 export interface HealthStatus {
   status: 'healthy' | 'degraded' | 'unhealthy'
   version: string
-  uptime_seconds: number
-  database: 'connected' | 'disconnected'
+  uptime?: string
+  uptime_seconds?: number
+  database?: 'connected' | 'disconnected'
   providers: ProviderHealth[]
 }
 

@@ -785,9 +785,9 @@ class ApiService {
     return unwrapSuccessPayload<HealthStatus>(response.data)
   }
 
-  async getReady(): Promise<{ ready: boolean }> {
+  async getReady(): Promise<{ ready: boolean; checks?: Record<string, boolean> }> {
     const response = await this.client.get('/ready')
-    return unwrapSuccessPayload<{ ready: boolean }>(response.data)
+    return unwrapSuccessPayload<{ ready: boolean; checks?: Record<string, boolean> }>(response.data)
   }
 
   // Chat completions (for playground)
