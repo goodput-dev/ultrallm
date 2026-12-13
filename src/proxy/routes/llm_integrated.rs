@@ -240,11 +240,14 @@ pub async fn chat_completions_integrated(
     // 4. BUDGET ENFORCEMENT
     // Estimate cost for budget check
     let estimated_input_tokens = estimate_tokens(&messages);
-    let estimated_output_tokens = request.max_tokens.unwrap_or(500);
-
-    // Rough cost estimation (will be refined with actual usage)
-    let estimated_cost =
-        (estimated_input_tokens as f64 * 0.00001) + (estimated_output_tokens as f64 * 0.00003);
+    // Pre-request cost estimate from the model cost map, priced by the deployments of
+    // the requested model group (refined with actual usage after the response).
+    let estimated_cost = state.cost_service.estimate_request_cost(
+        state.router.models(),
+        &model_name,
+        estimated_input_tokens as u64,
+        request.max_tokens.map(u64::from),
+    );
 
     // Check user budget
     match state
