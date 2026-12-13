@@ -64,3 +64,7 @@ start_ultrallm() {
 server_log() { sed -E -e 's/\r$//' -e 's/^\x1b\[2m[0-9T:.-]+Z\x1b\[0m //' "$1" | grep -v -e '^Script '; }
 
 shot() { python3 "$ROOT/scripts/screenshots/termshot.py" "$@"; }
+
+# mask_keys: shorten every sk-... key in stdin to its first 7 and last 4 characters,
+# so captures never show a usable key.
+mask_keys() { sed -E 's#(sk-[A-Za-z0-9_+/=-]{4})[A-Za-z0-9_+/=-]{8,}([A-Za-z0-9_+/=-]{4})#\1…\2#g'; }

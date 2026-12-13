@@ -1,45 +1,33 @@
 #!/usr/bin/env bash
-# Virtual key with a budget: create a user and a key, attach a daily budget to the key,
+# Virtual key with a budget: generate a key limited to one model with a daily budget,
 # spend it through the gateway, and watch requests get refused once it runs out.
+# The key is shown masked; KEYS_BUDGET sets the budget (default: about four requests).
 source "$(dirname "$0")/lib.sh"
 
 start_simllm
 start_ultrallm "$WORK/server.log"
 API="http://127.0.0.1:$PORT"
 H=(-H "Authorization: Bearer $MASTER_KEY" -H 'Content-Type: application/json')
-BUDGET="${KEYS_BUDGET:-0.00024}"
+BUDGET="${KEYS_BUDGET:-0.00002}"
 OUT="$WORK/keys.ansi"
 {
-  prompt "curl -s localhost:$PORT/admin/users -H \"Authorization: Bearer \$MASTER_KEY\" \\"
-  printf '\033[1m%s\033[0m\n' "    -d '{\"email\":\"search@acme.test\",\"username\":\"search\",\"password\":\"…\"}' | jq -c '.data | {id, email}'"
-  USER_JSON=$(curl -s "$API/admin/users" "${H[@]}" \
-    -d '{"email":"search@acme.test","username":"search","password":"Search-team-2026!"}')
-  echo "$USER_JSON" | jq -C -c '.data | {id, email}'
-  USER_ID=$(echo "$USER_JSON" | jq -r .data.id)
+  prompt "curl -s localhost:$PORT/key/generate -H \"Authorization: Bearer \$MASTER_KEY\" \\"
+  printf '\033[1m%s\033[0m\n' "    -d '{\"key_alias\":\"search-team\",\"models\":[\"gpt-4o-mini\"],\"max_budget\":$BUDGET,\"budget_duration\":\"1d\"}'"
+  KEY_JSON=$(curl -s "$API/key/generate" "${H[@]}" \
+    -d "{\"key_alias\":\"search-team\",\"models\":[\"gpt-4o-mini\"],\"max_budget\":$BUDGET,\"budget_duration\":\"1d\"}")
+  KEY=$(echo "$KEY_JSON" | jq -r .key)
+  echo "$KEY_JSON" | mask_keys | jq -C '{key, key_alias, models, max_budget, budget_duration}'
 
-  prompt "curl -s localhost:$PORT/admin/api-keys -H \"Authorization: Bearer \$MASTER_KEY\" \\"
-  printf '\033[1m%s\033[0m\n' "    -d '{\"user_id\":\"'\$USER_ID'\",\"key_name\":\"search-team\",\"permissions\":[\"chat_completions\"]}' | jq '.data | {id, key_name, key}'"
-  KEY_JSON=$(curl -s "$API/admin/api-keys" "${H[@]}" \
-    -d "{\"user_id\":\"$USER_ID\",\"key_name\":\"search-team\",\"permissions\":[\"chat_completions\"]}")
-  echo "$KEY_JSON" | jq -C '.data | {id, key_name, key}'
-  KEY_ID=$(echo "$KEY_JSON" | jq -r .data.id)
-  KEY=$(echo "$KEY_JSON" | jq -r .data.key)
-
-  prompt "curl -s localhost:$PORT/admin/budgets -H \"Authorization: Bearer \$MASTER_KEY\" \\"
-  printf '\033[1m%s\033[0m\n' "    -d '{\"limit_type\":\"api_key\",\"entity_id\":\"'\$KEY_ID'\",\"limit_amount\":$BUDGET,\"period\":\"daily\"}' | jq -c '.data | {limit_amount, period}'"
-  curl -s "$API/admin/budgets" "${H[@]}" \
-    -d "{\"limit_type\":\"api_key\",\"entity_id\":\"$KEY_ID\",\"limit_amount\":$BUDGET,\"period\":\"daily\"}" \
-    | jq -C -c '.data | {limit_amount, period}'
-
-  prompt "for i in 1 2 3 4 5 6 7; do curl -s localhost:$PORT/v1/chat/completions -H \"Authorization: Bearer \$KEY\" \\"
-  printf '\033[1m%s\033[0m\n' "    -d '{\"model\":\"gpt-4o-mini\",\"max_tokens\":5,\"messages\":[…]}' | jq -c '{tokens: .usage.total_tokens, error: .error.code}'; done"
-  for _ in $(seq 7); do
+  prompt "for i in \$(seq 6); do curl -s localhost:$PORT/v1/chat/completions -H \"Authorization: Bearer \$KEY\" \\"
+  printf '\033[1m%s\033[0m\n' "    -d '{\"model\":\"gpt-4o-mini\",\"max_tokens\":5,\"messages\":[…]}' | jq -c '{tokens: .usage.total_tokens, error: .error.message}'; sleep 1.2; done"
+  for i in $(seq 6); do
     curl -s "$API/v1/chat/completions" -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
-      -d '{"model":"gpt-4o-mini","max_tokens":5,"messages":[{"role":"user","content":"Hi"}]}' \
-      | jq -C -c '{tokens: .usage.total_tokens, error: .error.code}'
+      -d "{\"model\":\"gpt-4o-mini\",\"max_tokens\":5,\"messages\":[{\"role\":\"user\",\"content\":\"Summarise ticket $i\"}]}" \
+      | jq -C -c '{tokens: .usage.total_tokens, error: .error.message}'
+    sleep 1.2
   done
 
-  prompt "curl -s localhost:$PORT/admin/budgets -H \"Authorization: Bearer \$MASTER_KEY\" | jq -c '.data[] | {limit_amount, current_spend}'"
-  curl -s "$API/admin/budgets" "${H[@]}" | jq -C -c '.data[] | {limit_amount, current_spend}'
+  prompt "curl -s -G localhost:$PORT/key/info --data-urlencode \"key=\$KEY\" -H \"Authorization: Bearer \$MASTER_KEY\" | jq -c '.info | {key_alias, spend, max_budget}'"
+  curl -s -G "$API/key/info" --data-urlencode "key=$KEY" -H "Authorization: Bearer $MASTER_KEY" | jq -C -c '.info | {key_alias, spend, max_budget}'
 } > "$OUT"
-shot -o "$ASSETS/virtual-keys.png" -t "ultrallm: a virtual key with a budget" --cols 136 --max-lines 50 --ansi "$OUT"
+shot -o "$ASSETS/virtual-keys.png" -t "ultrallm: a virtual key with a budget" --cols 140 --max-lines 50 --ansi "$OUT"
