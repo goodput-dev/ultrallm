@@ -1,243 +1,253 @@
-//! Cohere provider implementation
-//! Enterprise-grade models with advanced RAG and embedding capabilities
+//! Cohere provider (API v2).
+//!
+//! - Chat: `POST {base}/v2/chat` (plain and SSE streaming), for `cohere_chat/<model>`
+//!   and `cohere/<model>`. <https://docs.cohere.com/reference/chat>
+//! - Embeddings: `POST {base}/v2/embed`. <https://docs.cohere.com/reference/embed>
+//! - Rerank: `POST {base}/v2/rerank`. <https://docs.cohere.com/reference/rerank>
+//!
+//! Default base `https://api.cohere.com`; `Authorization: Bearer <COHERE_API_KEY>`.
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
-use crate::providers::ProviderTrait;
+use crate::providers::helpers::{bearer, send_checked, send_json, RequestOptions};
+use crate::providers::registry::ProviderConfig;
+use crate::providers::{http_client, ProviderTrait};
+
+/// Default Cohere API base.
+pub const COHERE_DEFAULT_BASE: &str = "https://api.cohere.com";
 
 /// Cohere provider
 pub struct CohereProvider {
-    client: Client,
+    client: &'static Client,
     api_key: String,
     model_id: String,
+    base_url: String,
+    opts: RequestOptions,
 }
 
-#[derive(Debug, Serialize)]
-struct CohereChatRequest {
-    model: String,
-    message: String,
-    chat_history: Option<Vec<CohereMessage>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    temperature: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_tokens: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    p: Option<f64>, // top_p
-    #[serde(skip_serializing_if = "Option::is_none")]
-    k: Option<u32>, // top_k
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stream: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tools: Option<Vec<Value>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_results: Option<Vec<Value>>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct CohereMessage {
-    role: String,
-    message: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct CohereChatResponse {
-    text: String,
-    generation_id: Option<String>,
-    citations: Option<Vec<Value>>,
-    documents: Option<Vec<Value>>,
-    is_search_required: Option<bool>,
-    search_queries: Option<Vec<Value>>,
-    search_results: Option<Vec<Value>>,
-    finish_reason: Option<String>,
-    tool_calls: Option<Vec<Value>>,
-    chat_history: Option<Vec<CohereMessage>>,
-    meta: Option<Value>,
-}
-
-#[derive(Debug, Serialize)]
-struct CohereEmbedRequest {
-    model: String,
-    texts: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    input_type: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    embedding_types: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    truncate: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct CohereRerankRequest {
-    model: String,
-    query: String,
-    documents: Vec<CohereRerankDocument>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    top_n: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    return_documents: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_chunks_per_doc: Option<usize>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-enum CohereRerankDocument {
-    Text(String),
-    Object { text: String },
-}
-
-#[derive(Debug, Deserialize)]
-struct CohereRerankResponse {
-    id: Option<String>,
-    results: Vec<CohereRerankResult>,
-    meta: Option<Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CohereRerankResult {
-    index: usize,
-    relevance_score: f64,
-    document: Option<Value>,
+/// Normalise a Cohere api_base: accept `https://api.cohere.com`, `.../v1`,
+/// `.../v2` or a full endpoint URL, return the host base.
+pub fn cohere_base(api_base: &str) -> String {
+    let mut base = api_base.trim_end_matches('/').to_string();
+    for suffix in ["/chat", "/embed", "/rerank", "/v2", "/v1"] {
+        if let Some(stripped) = base.strip_suffix(suffix) {
+            base = stripped.to_string();
+        }
+    }
+    base
 }
 
 impl CohereProvider {
     pub fn new(api_key: String, model_id: String) -> Self {
         Self {
-            client: Client::new(),
+            client: http_client::get_client(),
             api_key,
             model_id,
+            base_url: COHERE_DEFAULT_BASE.to_string(),
+            opts: RequestOptions::default(),
         }
     }
 
     pub fn from_model_string(model: &str, api_key: String) -> Result<Self> {
-        let model_id = if model.starts_with("cohere/") {
-            model.strip_prefix("cohere/").unwrap().to_string()
-        } else {
-            model.to_string()
-        };
+        let model_id =
+            crate::providers::helpers::parse_model_id(model, &["cohere_chat/", "cohere/"]);
         Ok(Self::new(api_key, model_id))
     }
 
-    fn get_base_url(&self) -> &str {
-        "https://api.cohere.ai/v1"
-    }
-
-    /// List of supported Cohere models
-    pub fn supported_models() -> Vec<&'static str> {
-        vec![
-            // Chat models
-            "command-r-plus",
-            "command-r",
-            "command",
-            "command-nightly",
-            "command-light",
-            "command-light-nightly",
-            // Embedding models
-            "embed-english-v3.0",
-            "embed-multilingual-v3.0",
-            "embed-english-v2.0",
-            "embed-english-light-v2.0",
-            "embed-multilingual-v2.0",
-            // Rerank models
-            "rerank-english-v3.0",
-            "rerank-multilingual-v3.0",
-            "rerank-english-v2.0",
-            "rerank-multilingual-v2.0",
-            // Legacy models
-            "large",
-            "medium",
-            "small",
-        ]
-    }
-
-    fn convert_openai_to_cohere_messages(
-        &self,
-        messages: &Value,
-    ) -> Result<(String, Option<Vec<CohereMessage>>)> {
-        let messages_array = messages
-            .as_array()
-            .ok_or_else(|| anyhow!("Messages must be an array"))?;
-
-        if messages_array.is_empty() {
-            return Err(anyhow!("Messages array cannot be empty"));
+    /// Create a provider for a deployment.
+    pub fn from_config(cfg: &ProviderConfig) -> Result<Self> {
+        let mut p = Self::from_model_string(&cfg.model, cfg.require_api_key("cohere")?)?;
+        if let Some(base) = cfg.api_base.as_deref().filter(|b| !b.is_empty()) {
+            p.base_url = cohere_base(base);
         }
-
-        let mut chat_history = Vec::new();
-        let mut current_message = String::new();
-
-        for (i, msg) in messages_array.iter().enumerate() {
-            let role = msg
-                .get("role")
-                .and_then(|r| r.as_str())
-                .ok_or_else(|| anyhow!("Message must have a role"))?;
-
-            let content = msg
-                .get("content")
-                .and_then(|c| c.as_str())
-                .ok_or_else(|| anyhow!("Message must have content"))?;
-
-            if i == messages_array.len() - 1 {
-                // Last message becomes the current message
-                current_message = content.to_string();
-            } else {
-                // Convert OpenAI roles to Cohere roles
-                let cohere_role = match role {
-                    "system" => "SYSTEM",
-                    "user" => "USER",
-                    "assistant" => "CHATBOT",
-                    _ => "USER", // Default fallback
-                };
-
-                chat_history.push(CohereMessage {
-                    role: cohere_role.to_string(),
-                    message: content.to_string(),
-                });
-            }
-        }
-
-        Ok((
-            current_message,
-            if chat_history.is_empty() {
-                None
-            } else {
-                Some(chat_history)
-            },
-        ))
+        p.opts = RequestOptions::from_config(cfg);
+        Ok(p)
     }
 
-    fn convert_cohere_to_openai_response(&self, response: CohereChatResponse) -> Value {
-        json!({
-            "id": response.generation_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-            "object": "chat.completion",
-            "created": chrono::Utc::now().timestamp(),
-            "model": self.model_id,
-            "choices": [{
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": response.text,
-                    "tool_calls": response.tool_calls
-                },
-                "finish_reason": response.finish_reason.unwrap_or("stop".to_string())
-            }],
-            "usage": {
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "total_tokens": 0
-            },
-            "cohere_metadata": {
-                "citations": response.citations,
-                "documents": response.documents,
-                "is_search_required": response.is_search_required,
-                "search_queries": response.search_queries,
-                "search_results": response.search_results
+    fn post(&self, path: &str, body: &Value) -> reqwest::RequestBuilder {
+        bearer(
+            self.client.post(format!("{}/{}", self.base_url, path)),
+            &self.api_key,
+        )
+        .json(body)
+    }
+}
+
+/// Build a Cohere v2 chat body from OpenAI messages and parameters.
+pub fn build_cohere_chat_request(
+    model: &str,
+    messages: &Value,
+    params: &HashMap<String, Value>,
+    stream: bool,
+) -> Result<Value> {
+    let msgs = messages
+        .as_array()
+        .ok_or_else(|| anyhow!("messages must be an array"))?;
+    let mut out = Vec::new();
+    for m in msgs {
+        let role = match m.get("role").and_then(Value::as_str).unwrap_or("user") {
+            "developer" => "system",
+            r => r,
+        };
+        let mut msg = Map::new();
+        msg.insert("role".into(), json!(role));
+        let content = m.get("content").cloned().unwrap_or(Value::Null);
+        let content = match content {
+            Value::Array(parts) => Value::Array(
+                parts
+                    .into_iter()
+                    .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+                    .map(|p| json!({"type": "text", "text": p.get("text").cloned().unwrap_or(json!(""))}))
+                    .collect(),
+            ),
+            other => other,
+        };
+        if !content.is_null() {
+            msg.insert("content".into(), content);
+        }
+        if let Some(calls) = m.get("tool_calls").filter(|v| v.is_array()) {
+            msg.insert("tool_calls".into(), calls.clone());
+        }
+        if let Some(id) = m.get("tool_call_id") {
+            msg.insert("tool_call_id".into(), id.clone());
+        }
+        out.push(Value::Object(msg));
+    }
+
+    let mut body = Map::new();
+    body.insert("model".into(), json!(model));
+    body.insert("messages".into(), Value::Array(out));
+    body.insert("stream".into(), json!(stream));
+    for (from, to) in [
+        ("temperature", "temperature"),
+        ("top_p", "p"),
+        ("top_k", "k"),
+        ("seed", "seed"),
+        ("frequency_penalty", "frequency_penalty"),
+        ("presence_penalty", "presence_penalty"),
+        ("tools", "tools"),
+        ("documents", "documents"),
+        ("safety_mode", "safety_mode"),
+    ] {
+        if let Some(v) = params.get(from).filter(|v| !v.is_null()) {
+            body.insert(to.into(), v.clone());
+        }
+    }
+    if let Some(v) = params
+        .get("max_completion_tokens")
+        .or_else(|| params.get("max_tokens"))
+        .filter(|v| !v.is_null())
+    {
+        body.insert("max_tokens".into(), v.clone());
+    }
+    match params.get("stop") {
+        Some(Value::String(s)) => {
+            body.insert("stop_sequences".into(), json!([s]));
+        }
+        Some(Value::Array(a)) => {
+            body.insert("stop_sequences".into(), Value::Array(a.clone()));
+        }
+        _ => {}
+    }
+    match params.get("tool_choice").and_then(Value::as_str) {
+        Some("required") => {
+            body.insert("tool_choice".into(), json!("REQUIRED"));
+        }
+        Some("none") => {
+            body.insert("tool_choice".into(), json!("NONE"));
+        }
+        _ => {}
+    }
+    if let Some(rf) = params.get("response_format") {
+        match rf.get("type").and_then(Value::as_str) {
+            Some("json_object") => {
+                body.insert("response_format".into(), json!({"type": "json_object"}));
             }
+            Some("json_schema") => {
+                let mut f = json!({"type": "json_object"});
+                if let Some(s) = rf.pointer("/json_schema/schema") {
+                    f["json_schema"] = s.clone();
+                }
+                body.insert("response_format".into(), f);
+            }
+            _ => {}
+        }
+    }
+    Ok(Value::Object(body))
+}
+
+/// Cohere v2 `finish_reason` -> OpenAI.
+pub fn map_cohere_finish_reason(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("MAX_TOKENS") => "length",
+        Some("TOOL_CALL") => "tool_calls",
+        Some("ERROR_TOXIC") => "content_filter",
+        _ => "stop",
+    }
+}
+
+/// Cohere v2 usage -> OpenAI usage (`usage.tokens`, else `usage.billed_units`).
+pub fn cohere_usage_to_openai(usage: &Value) -> Value {
+    let u = usage
+        .get("tokens")
+        .or_else(|| usage.get("billed_units"))
+        .unwrap_or(&Value::Null);
+    let input = u.get("input_tokens").and_then(Value::as_f64).unwrap_or(0.0) as u64;
+    let output = u
+        .get("output_tokens")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0) as u64;
+    json!({"prompt_tokens": input, "completion_tokens": output, "total_tokens": input + output})
+}
+
+/// Cohere v2 chat response -> OpenAI `chat.completion`.
+pub fn cohere_response_to_openai(resp: &Value, model: &str) -> Value {
+    let text: String = resp
+        .pointer("/message/content")
+        .and_then(Value::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("")
         })
+        .unwrap_or_default();
+    let tool_calls = resp
+        .pointer("/message/tool_calls")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .cloned();
+    let mut msg = json!({"role": "assistant", "content": text});
+    if let Some(calls) = tool_calls {
+        msg["tool_calls"] = Value::Array(calls);
+    }
+    json!({
+        "id": resp.get("id").cloned().unwrap_or_else(|| json!(format!("chatcmpl-{}", uuid::Uuid::new_v4().simple()))),
+        "object": "chat.completion",
+        "created": chrono::Utc::now().timestamp(),
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": msg,
+            "finish_reason": map_cohere_finish_reason(resp.get("finish_reason").and_then(Value::as_str)),
+        }],
+        "usage": cohere_usage_to_openai(resp.get("usage").unwrap_or(&Value::Null)),
+    })
+}
+
+fn doc_text(doc: &Value) -> String {
+    match doc {
+        Value::String(s) => s.clone(),
+        other => other
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| other.to_string()),
     }
 }
 
@@ -248,118 +258,70 @@ impl ProviderTrait for CohereProvider {
         messages: Value,
         params: HashMap<String, Value>,
     ) -> Result<Value> {
-        let (message, chat_history) = self.convert_openai_to_cohere_messages(&messages)?;
+        let body = build_cohere_chat_request(&self.model_id, &messages, &params, false)?;
+        let resp = send_json(self.post("v2/chat", &body), &self.opts, "cohere").await?;
+        Ok(cohere_response_to_openai(&resp, &self.model_id))
+    }
 
-        let request = CohereChatRequest {
-            model: self.model_id.clone(),
-            message,
-            chat_history,
-            temperature: params.get("temperature").and_then(|v| v.as_f64()),
-            max_tokens: params
-                .get("max_tokens")
-                .and_then(|v| v.as_u64().map(|n| n as u32)),
-            p: params.get("top_p").and_then(|v| v.as_f64()),
-            k: params
-                .get("top_k")
-                .and_then(|v| v.as_u64().map(|n| n as u32)),
-            stream: params.get("stream").and_then(|v| v.as_bool()),
-            tools: params.get("tools").and_then(|v| v.as_array().cloned()),
-            tool_results: params
-                .get("tool_results")
-                .and_then(|v| v.as_array().cloned()),
-        };
-
-        let response = self
-            .client
-            .post(format!("{}/chat", self.get_base_url()))
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .json(&request)
-            .send()
+    async fn chat_completion_stream(
+        &self,
+        messages: Value,
+        params: HashMap<String, Value>,
+    ) -> Result<Option<reqwest::Response>> {
+        let body = build_cohere_chat_request(&self.model_id, &messages, &params, true)?;
+        send_checked(self.post("v2/chat", &body), &self.opts, "cohere", true)
             .await
-            .map_err(|e| anyhow!("Failed to send request to Cohere: {}", e))?;
+            .map(Some)
+    }
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(anyhow!("Cohere API error {}: {}", status, error_text));
-        }
-
-        let cohere_response: CohereChatResponse = response
-            .json()
-            .await
-            .map_err(|e| anyhow!("Failed to parse Cohere response: {}", e))?;
-
-        Ok(self.convert_cohere_to_openai_response(cohere_response))
+    fn supports_streaming(&self) -> bool {
+        true
     }
 
     async fn embedding(&self, input: Value, params: HashMap<String, Value>) -> Result<Value> {
-        let texts = if let Some(text) = input.as_str() {
-            vec![text.to_string()]
-        } else if let Some(array) = input.as_array() {
-            array
-                .iter()
-                .map(|v| v.as_str().unwrap_or("").to_string())
-                .collect()
-        } else {
-            return Err(anyhow!("Input must be a string or array of strings"));
+        let texts: Vec<String> = match &input {
+            Value::String(s) => vec![s.clone()],
+            Value::Array(a) => a.iter().map(doc_text).collect(),
+            _ => {
+                return Err(anyhow!(
+                    "Cohere embeddings take a string or a list of strings"
+                ))
+            }
         };
-
-        let embed_model = if self.model_id.starts_with("embed-") {
-            self.model_id.clone()
-        } else {
-            "embed-english-v3.0".to_string() // Default embedding model
-        };
-
-        let request = CohereEmbedRequest {
-            model: embed_model,
-            texts,
-            input_type: params
-                .get("input_type")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            embedding_types: params
-                .get("embedding_types")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                        .collect()
-                }),
-            truncate: params
-                .get("truncate")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-        };
-
-        let response = self
-            .client
-            .post(format!("{}/embed", self.get_base_url()))
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .json(&request)
-            .send()
-            .await
-            .map_err(|e| anyhow!("Failed to send embedding request to Cohere: {}", e))?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(anyhow!("Cohere API error {}: {}", status, error_text));
+        let mut body = json!({
+            "model": self.model_id,
+            "texts": texts,
+            "input_type": params.get("input_type").and_then(Value::as_str).unwrap_or("search_document"),
+            "embedding_types": ["float"],
+        });
+        if let Some(d) = params.get("dimensions").filter(|v| !v.is_null()) {
+            body["output_dimension"] = d.clone();
         }
-
-        let embedding_response: Value = response
-            .json()
-            .await
-            .map_err(|e| anyhow!("Failed to parse Cohere embedding response: {}", e))?;
-
-        Ok(embedding_response)
+        if let Some(t) = params.get("truncate").filter(|v| !v.is_null()) {
+            body["truncate"] = t.clone();
+        }
+        let resp = send_json(self.post("v2/embed", &body), &self.opts, "cohere").await?;
+        let vectors = resp
+            .pointer("/embeddings/float")
+            .or_else(|| resp.get("embeddings").filter(|e| e.is_array()))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let data: Vec<Value> = vectors
+            .into_iter()
+            .enumerate()
+            .map(|(i, e)| json!({"object": "embedding", "index": i, "embedding": e}))
+            .collect();
+        let tokens = resp
+            .pointer("/meta/billed_units/input_tokens")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0) as u64;
+        Ok(json!({
+            "object": "list",
+            "data": data,
+            "model": self.model_id,
+            "usage": {"prompt_tokens": tokens, "total_tokens": tokens}
+        }))
     }
 
     async fn rerank(
@@ -368,124 +330,76 @@ impl ProviderTrait for CohereProvider {
         documents: Vec<Value>,
         params: HashMap<String, Value>,
     ) -> Result<Value> {
-        // Convert documents to Cohere format
-        let cohere_docs: Vec<CohereRerankDocument> = documents
-            .iter()
-            .map(|doc| {
-                if let Some(text) = doc.as_str() {
-                    CohereRerankDocument::Text(text.to_string())
-                } else if let Some(text) = doc.get("text").and_then(|v| v.as_str()) {
-                    CohereRerankDocument::Object {
-                        text: text.to_string(),
-                    }
-                } else {
-                    // Fallback: serialize the whole document as text
-                    CohereRerankDocument::Text(doc.to_string())
-                }
-            })
-            .collect();
-
-        // Determine the rerank model to use
-        let rerank_model = if self.model_id.starts_with("rerank-") {
-            self.model_id.clone()
-        } else {
-            "rerank-english-v3.0".to_string() // Default rerank model
-        };
-
-        let request = CohereRerankRequest {
-            model: rerank_model,
-            query,
-            documents: cohere_docs,
-            top_n: params
-                .get("top_n")
-                .and_then(|v| v.as_u64().map(|n| n as usize)),
-            return_documents: params.get("return_documents").and_then(|v| v.as_bool()),
-            max_chunks_per_doc: params
-                .get("max_chunks_per_doc")
-                .and_then(|v| v.as_u64().map(|n| n as usize)),
-        };
-
-        let response = self
-            .client
-            .post(format!("{}/rerank", self.get_base_url()))
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .json(&request)
-            .send()
-            .await
-            .map_err(|e| anyhow!("Failed to send rerank request to Cohere: {}", e))?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(anyhow!("Cohere API error {}: {}", status, error_text));
+        let texts: Vec<String> = documents.iter().map(doc_text).collect();
+        let mut body = json!({"model": self.model_id, "query": query, "documents": texts});
+        if let Some(n) = params.get("top_n").filter(|v| !v.is_null()) {
+            body["top_n"] = n.clone();
         }
-
-        let rerank_response: CohereRerankResponse = response
-            .json()
-            .await
-            .map_err(|e| anyhow!("Failed to parse Cohere rerank response: {}", e))?;
-
-        // Convert to OpenAI-compatible format
-        let results: Vec<Value> = rerank_response
-            .results
-            .into_iter()
-            .map(|r| {
-                json!({
-                    "index": r.index,
-                    "relevance_score": r.relevance_score,
-                    "document": r.document
-                })
+        if let Some(n) = params.get("max_tokens_per_doc").filter(|v| !v.is_null()) {
+            body["max_tokens_per_doc"] = n.clone();
+        }
+        let resp = send_json(self.post("v2/rerank", &body), &self.opts, "cohere").await?;
+        let return_documents = params
+            .get("return_documents")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let results: Vec<Value> = resp
+            .get("results")
+            .and_then(Value::as_array)
+            .map(|rs| {
+                rs.iter()
+                    .map(|r| {
+                        let index = r.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let mut out = json!({
+                            "index": index,
+                            "relevance_score": r.get("relevance_score").cloned().unwrap_or(json!(0.0)),
+                        });
+                        if return_documents {
+                            if let Some(t) = texts.get(index) {
+                                out["document"] = json!({"text": t});
+                            }
+                        }
+                        out
+                    })
+                    .collect()
             })
-            .collect();
-
+            .unwrap_or_default();
         Ok(json!({
-            "id": rerank_response.id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            "id": resp.get("id").cloned().unwrap_or_else(|| json!(uuid::Uuid::new_v4().to_string())),
             "model": self.model_id,
             "results": results,
-            "meta": rerank_response.meta
+            "meta": resp.get("meta").cloned().unwrap_or(Value::Null),
         }))
     }
 
     async fn list_models(&self) -> Result<Value> {
-        let response = self
-            .client
-            .get(format!("{}/models", self.get_base_url()))
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .send()
-            .await
-            .map_err(|e| anyhow!("Failed to list Cohere models: {}", e))?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(anyhow!("Cohere API error {}: {}", status, error_text));
-        }
-
-        let models: Value = response
-            .json()
-            .await
-            .map_err(|e| anyhow!("Failed to parse Cohere models response: {}", e))?;
-
-        Ok(models)
+        let resp = send_json(
+            bearer(
+                self.client.get(format!("{}/v1/models", self.base_url)),
+                &self.api_key,
+            ),
+            &self.opts,
+            "cohere",
+        )
+        .await?;
+        let data: Vec<Value> = resp
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|ms| {
+                ms.iter()
+                    .map(|m| json!({"id": m.get("name").cloned().unwrap_or(json!("")), "object": "model", "owned_by": "cohere"}))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(json!({"object": "list", "data": data}))
     }
 
     fn get_model_info(&self) -> Value {
         json!({
             "id": self.model_id,
             "provider": "cohere",
-            "max_tokens": self.get_max_tokens(),
             "supports_streaming": true,
-            "supports_tools": self.supports_tools(),
-            "supports_rag": self.supports_rag(),
-            "supports_citations": self.supports_citations(),
-            "supports_search": self.supports_search()
+            "supports_function_calling": true,
         })
     }
 
@@ -494,81 +408,62 @@ impl ProviderTrait for CohereProvider {
     }
 }
 
-impl CohereProvider {
-    fn get_max_tokens(&self) -> u32 {
-        match self.model_id.as_str() {
-            "command-r-plus" => 128000,
-            "command-r" => 128000,
-            "command" | "command-nightly" => 4096,
-            "command-light" | "command-light-nightly" => 4096,
-            _ => 2048, // Default for older models
-        }
-    }
-
-    fn supports_tools(&self) -> bool {
-        matches!(
-            self.model_id.as_str(),
-            "command-r-plus" | "command-r" | "command" | "command-nightly"
-        )
-    }
-
-    fn supports_rag(&self) -> bool {
-        matches!(self.model_id.as_str(), "command-r-plus" | "command-r")
-    }
-
-    fn supports_citations(&self) -> bool {
-        matches!(self.model_id.as_str(), "command-r-plus" | "command-r")
-    }
-
-    fn supports_search(&self) -> bool {
-        matches!(self.model_id.as_str(), "command-r-plus" | "command-r")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_model_parsing() {
-        let api_key = "test-key".to_string();
-
-        let provider =
-            CohereProvider::from_model_string("cohere/command-r-plus", api_key.clone()).unwrap();
-        assert_eq!(provider.model_id, "command-r-plus");
-
-        let provider = CohereProvider::from_model_string("embed-english-v3.0", api_key).unwrap();
-        assert_eq!(provider.model_id, "embed-english-v3.0");
+    fn bases() {
+        for b in [
+            "https://api.cohere.com",
+            "https://api.cohere.com/v1",
+            "https://api.cohere.com/v2/",
+            "https://api.cohere.com/v2/chat",
+        ] {
+            assert_eq!(cohere_base(b), "https://api.cohere.com");
+        }
     }
 
     #[test]
-    fn test_message_conversion() {
-        let provider = CohereProvider::new("test".to_string(), "command-r".to_string());
-
-        let messages = json!([
-            {"role": "user", "content": "Hello"},
-            {"role": "assistant", "content": "Hi there!"},
-            {"role": "user", "content": "How are you?"}
-        ]);
-
-        let (message, history) = provider
-            .convert_openai_to_cohere_messages(&messages)
-            .unwrap();
-        assert_eq!(message, "How are you?");
-        assert!(history.is_some());
-        assert_eq!(history.unwrap().len(), 2);
+    fn chat_mapping() {
+        let params: HashMap<String, Value> = [
+            ("top_p", json!(0.9)),
+            ("max_tokens", json!(10)),
+            ("stop", json!(["x"])),
+            ("tool_choice", json!("required")),
+            ("response_format", json!({"type": "json_object"})),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let body = build_cohere_chat_request(
+            "command-r-plus",
+            &json!([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}]),
+            &params,
+            false,
+        )
+        .unwrap();
+        assert_eq!(body["p"], 0.9);
+        assert_eq!(body["max_tokens"], 10);
+        assert_eq!(body["stop_sequences"], json!(["x"]));
+        assert_eq!(body["tool_choice"], "REQUIRED");
+        assert_eq!(
+            body["messages"][0],
+            json!({"role": "system", "content": "s"})
+        );
     }
 
     #[test]
-    fn test_capabilities() {
-        let provider = CohereProvider::new("test".to_string(), "command-r-plus".to_string());
-        assert!(provider.supports_tools());
-        assert!(provider.supports_rag());
-        assert!(provider.supports_citations());
-        assert_eq!(provider.get_max_tokens(), 128000);
-
-        let provider = CohereProvider::new("test".to_string(), "command-light".to_string());
-        assert!(!provider.supports_rag());
-        assert!(!provider.supports_citations());
+    fn response_mapping() {
+        let out = cohere_response_to_openai(
+            &json!({"id": "x", "finish_reason": "COMPLETE",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "hey"}]},
+                    "usage": {"billed_units": {"input_tokens": 3, "output_tokens": 2},
+                              "tokens": {"input_tokens": 9, "output_tokens": 2}}}),
+            "m",
+        );
+        assert_eq!(out["choices"][0]["message"]["content"], "hey");
+        assert_eq!(out["usage"]["prompt_tokens"], 9);
+        assert_eq!(out["choices"][0]["finish_reason"], "stop");
     }
 }

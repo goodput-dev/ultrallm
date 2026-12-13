@@ -13,6 +13,8 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::time::Duration;
 
+use super::helpers::{send_checked, send_json, RequestOptions};
+use super::registry::ProviderConfig;
 use super::{openai_models::ChatCompletionRequest, ProviderTrait};
 
 /// API version sent in the `anthropic-version` header.
@@ -32,6 +34,23 @@ pub struct AnthropicProvider {
     client: Client,
     api_key: String,
     api_base: String,
+    /// The deployment's model (`anthropic/` stripped); empty when built with
+    /// [`AnthropicProvider::new`], in which case `model` comes from params.
+    model: String,
+    opts: RequestOptions,
+}
+
+/// The Messages API URL for an `api_base` written the LiteLLM way
+/// (`https://api.anthropic.com`), with `/v1`, or as the full URL.
+pub fn anthropic_messages_url(api_base: &str) -> String {
+    let base = api_base.trim_end_matches('/');
+    if base.ends_with("/v1/messages") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{base}/messages")
+    } else {
+        format!("{base}/v1/messages")
+    }
 }
 
 impl AnthropicProvider {
@@ -55,7 +74,28 @@ impl AnthropicProvider {
             client,
             api_key,
             api_base,
+            model: String::new(),
+            opts: RequestOptions::default(),
         }
+    }
+
+    /// Create a provider for a deployment (model, key, api_base, timeouts,
+    /// extra headers).
+    pub fn from_config(cfg: &ProviderConfig) -> Result<Self> {
+        let api_key = cfg.require_api_key("anthropic")?;
+        let mut provider = Self::new(api_key, cfg.api_base.clone().filter(|b| !b.is_empty()));
+        provider.model = super::helpers::parse_model_id(&cfg.model, &["anthropic/"]);
+        provider.opts = RequestOptions::from_config(cfg);
+        Ok(provider)
+    }
+
+    /// The deployment model wins over any `model` in params.
+    fn with_model(&self, params: &HashMap<String, Value>) -> HashMap<String, Value> {
+        let mut params = params.clone();
+        if !self.model.is_empty() {
+            params.insert("model".into(), Value::String(self.model.clone()));
+        }
+        params
     }
 
     /// Make a chat completion request
@@ -65,33 +105,11 @@ impl AnthropicProvider {
     }
 
     async fn complete(&self, messages: &Value, params: &HashMap<String, Value>) -> Result<Value> {
+        let params = &self.with_model(params);
         let body = build_anthropic_request(messages, params, false)?;
         let model = requested_model(params);
-
-        let response = self
-            .post_messages(&body, params)
-            .send()
-            .await
-            .context("Failed to send chat completion request to Anthropic")?;
-
-        let status = response.status();
-        let response_bytes = response
-            .bytes()
-            .await
-            .context("Failed to read response bytes from Anthropic")?;
-
-        if !status.is_success() {
-            let error_text = String::from_utf8_lossy(&response_bytes);
-            return Err(anyhow!(
-                "Anthropic API request failed with status {}: {}",
-                status,
-                error_text
-            ));
-        }
-
-        let anthropic_response: Value = serde_json::from_slice(&response_bytes)
-            .context("Failed to parse chat completion response from Anthropic")?;
-
+        let anthropic_response =
+            send_json(self.post_messages(&body, params), &self.opts, "anthropic").await?;
         Ok(anthropic_response_to_openai(&anthropic_response, &model))
     }
 
@@ -104,7 +122,7 @@ impl AnthropicProvider {
     ) -> reqwest::RequestBuilder {
         let mut builder = self
             .client
-            .post(format!("{}/messages", self.api_base))
+            .post(anthropic_messages_url(&self.api_base))
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", ANTHROPIC_VERSION)
             .header("content-type", "application/json");
@@ -845,29 +863,14 @@ impl ProviderTrait for AnthropicProvider {
         messages: Value,
         params: HashMap<String, Value>,
     ) -> Result<Option<reqwest::Response>> {
+        let params = self.with_model(&params);
         let body = build_anthropic_request(&messages, &params, true)?;
-
-        let response = self
+        let builder = self
             .post_messages(&body, &params)
-            .header("accept", "text/event-stream")
-            .send()
+            .header("accept", "text/event-stream");
+        send_checked(builder, &self.opts, "anthropic", true)
             .await
-            .context("Failed to send streaming chat completion request to Anthropic")?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(anyhow!(
-                "Anthropic API streaming request failed with status {}: {}",
-                status,
-                error_text
-            ));
-        }
-
-        Ok(Some(response))
+            .map(Some)
     }
 
     fn supports_streaming(&self) -> bool {
@@ -892,6 +895,21 @@ impl ProviderTrait for AnthropicProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn messages_url_accepts_litellm_style_bases() {
+        for base in [
+            "https://api.anthropic.com",
+            "https://api.anthropic.com/",
+            "https://api.anthropic.com/v1",
+            "https://api.anthropic.com/v1/messages",
+        ] {
+            assert_eq!(
+                anthropic_messages_url(base),
+                "https://api.anthropic.com/v1/messages"
+            );
+        }
+    }
 
     fn params(v: Value) -> HashMap<String, Value> {
         serde_json::from_value(v).unwrap()

@@ -10,14 +10,90 @@ use std::sync::Arc;
 
 use super::ProviderTrait;
 
-/// Provider configuration for creating provider instances
-#[derive(Debug, Clone)]
+/// Everything a deployment's `litellm_params` says about how to reach the
+/// provider. Built by `ModelRouter::provider_config_for` from a LiteLLM
+/// `model_list` entry; typed fields for the parameters LiteLLM documents,
+/// and every other key in `additional_params` as JSON (not stringified).
+///
+/// Missing credentials and endpoints are filled from the provider's standard
+/// environment variables (see [`env`]) when the provider is created.
+#[derive(Debug, Clone, Default)]
 pub struct ProviderConfig {
+    /// Explicit provider (LiteLLM `custom_llm_provider`, or a registry name).
+    /// Empty means: detect from the model prefix.
     pub provider_type: String,
+    /// The deployment's model, as written in `litellm_params.model`
+    /// (e.g. `openai/gpt-4o`, `azure/my-deployment`, `openrouter/anthropic/claude-3.5-sonnet`).
     pub model: String,
     pub api_key: Option<String>,
     pub api_base: Option<String>,
-    pub additional_params: HashMap<String, String>,
+    pub api_version: Option<String>,
+    /// OpenAI organization (`OpenAI-Organization` header).
+    pub organization: Option<String>,
+    /// Upstream timeout for non-streaming calls.
+    pub timeout: Option<std::time::Duration>,
+    /// Upstream timeout for streaming calls (time to response headers).
+    pub stream_timeout: Option<std::time::Duration>,
+    /// Extra headers sent on every upstream request (`extra_headers` / `headers`).
+    pub extra_headers: HashMap<String, String>,
+    pub aws_access_key_id: Option<String>,
+    pub aws_secret_access_key: Option<String>,
+    pub aws_session_token: Option<String>,
+    pub aws_region_name: Option<String>,
+    pub aws_bedrock_runtime_endpoint: Option<String>,
+    pub vertex_project: Option<String>,
+    pub vertex_location: Option<String>,
+    /// Service-account JSON, or a path to it.
+    pub vertex_credentials: Option<String>,
+    /// Entra ID bearer token for Azure OpenAI (instead of `api-key`).
+    pub azure_ad_token: Option<String>,
+    /// LiteLLM `custom_llm_provider`, verbatim.
+    pub custom_llm_provider: Option<String>,
+    /// Every other `litellm_params` key, as JSON.
+    pub additional_params: HashMap<String, serde_json::Value>,
+}
+
+impl ProviderConfig {
+    /// A config for `model` with nothing else set.
+    pub fn for_model(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            ..Default::default()
+        }
+    }
+
+    /// An `additional_params` value as a plain string (strings unquoted,
+    /// numbers and booleans formatted; objects/arrays as JSON).
+    pub fn param_str(&self, key: &str) -> Option<String> {
+        self.additional_params.get(key).and_then(|v| match v {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(s) => Some(s.clone()),
+            other => Some(other.to_string()),
+        })
+    }
+
+    /// The first of `keys` present in `additional_params`, as a string.
+    pub fn param_any(&self, keys: &[&str]) -> Option<String> {
+        keys.iter().find_map(|k| self.param_str(k))
+    }
+
+    /// `api_key`, or an error naming the provider and the env vars it reads.
+    pub fn require_api_key(&self, provider: &str) -> Result<String> {
+        self.api_key
+            .clone()
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| {
+                let vars = env::key_vars(provider);
+                if vars.is_empty() {
+                    anyhow!("API key required for {provider} provider (set litellm_params.api_key)")
+                } else {
+                    anyhow!(
+                    "API key required for {provider} provider (set litellm_params.api_key or {})",
+                    vars.join(" / ")
+                )
+                }
+            })
+    }
 }
 
 /// Requirement level for provider parameters
@@ -105,11 +181,38 @@ impl ProviderRegistry {
 
     /// Create a provider instance from configuration
     pub fn create_provider(&self, config: &ProviderConfig) -> Result<Arc<dyn ProviderTrait>> {
-        let provider_name = if !config.provider_type.is_empty() {
-            config.provider_type.clone()
-        } else {
-            self.detect_provider(&config.model)?
-        };
+        self.create_provider_with_env(config, &|name| std::env::var(name).ok())
+    }
+
+    /// Which registered provider handles `config`: `provider_type`, else
+    /// `custom_llm_provider`, else the model prefix (longest match).
+    /// LiteLLM provider names (`azure`, `gemini`, `hosted_vllm`, ...) are
+    /// mapped to the registry's names.
+    pub fn resolve_provider_name(&self, config: &ProviderConfig) -> Result<String> {
+        let explicit = Some(config.provider_type.as_str())
+            .filter(|s| !s.is_empty())
+            .or(config
+                .custom_llm_provider
+                .as_deref()
+                .filter(|s| !s.is_empty()));
+        match explicit {
+            Some(name) => Ok(canonical_provider_name(name).to_string()),
+            None => self.detect_provider(&config.model),
+        }
+    }
+
+    /// [`Self::create_provider`] with an explicit environment lookup (for tests).
+    pub fn create_provider_with_env(
+        &self,
+        config: &ProviderConfig,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Arc<dyn ProviderTrait>> {
+        let provider_name = self.resolve_provider_name(config)?;
+        // Factories strip their own prefixes (one level, as LiteLLM does), so
+        // `openrouter/anthropic/claude-3.5-sonnet` reaches OpenRouter as
+        // `anthropic/claude-3.5-sonnet`, and with `custom_llm_provider: openai`
+        // a model `meta-llama/Llama-3` is sent as is.
+        let config = env::with_env_defaults(&provider_name, config.clone(), lookup);
 
         let factory = self.factories.get(&provider_name).ok_or_else(|| {
             anyhow!(
@@ -119,7 +222,7 @@ impl ProviderRegistry {
             )
         })?;
 
-        factory.create(config)
+        factory.create(&config)
     }
 
     /// Detect provider from model string
@@ -221,6 +324,25 @@ impl ProviderRegistry {
     }
 }
 
+/// Map a LiteLLM provider name (`custom_llm_provider` values and model
+/// prefixes) to the registry's provider name.
+pub fn canonical_provider_name(name: &str) -> &str {
+    match name {
+        "azure" | "azure_ai_openai" => "azure_openai",
+        "gemini" => "google_ai_studio",
+        "cohere_chat" => "cohere",
+        "ollama_chat" => "ollama",
+        "hosted_vllm" => "vllm",
+        "custom_openai" | "text-completion-openai" => "openai",
+        "together" => "together_ai",
+        "fireworks" => "fireworks_ai",
+        "vertex_ai_beta" => "vertex_ai",
+        "nvidia" => "nvidia_nim",
+        other => other,
+    }
+}
+
+pub mod env;
 pub mod factories;
 pub use factories::*;
 
@@ -295,13 +417,10 @@ mod tests {
 
         let bedrock_factory = registry.get_factory("bedrock").unwrap();
         let reqs = bedrock_factory.requirements();
+        // SigV4 credentials or a Bedrock API key; both may come from the env.
         assert_eq!(
-            reqs.additional.get("access_key_id"),
-            Some(&Requirement::Required)
-        );
-        assert_eq!(
-            reqs.additional.get("secret_access_key"),
-            Some(&Requirement::Required)
+            reqs.additional.get("aws_access_key_id"),
+            Some(&Requirement::Optional)
         );
     }
 }

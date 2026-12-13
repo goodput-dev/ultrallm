@@ -14,7 +14,7 @@ use uuid::Uuid;
 use super::types::{ChatCompletionRequest, CompletionRequest};
 use super::{extract_user_context, infer_status_code_from_error, resolve_requested_model_name};
 use crate::{
-    providers::registry::{ProviderConfig, ProviderRegistry},
+    providers::registry::ProviderRegistry,
     proxy::{auth::Permission, database::RequestLog, routes::ErrorResponse, server::AppState},
 };
 
@@ -88,19 +88,7 @@ pub async fn chat_completions(
         .expect("resolved model must exist");
 
     // Create provider configuration
-    let provider_config = ProviderConfig {
-        provider_type: "".to_string(), // Will be auto-detected
-        model: model_config.litellm_params.model.clone(),
-        api_key: model_config.litellm_params.api_key.clone(),
-        api_base: model_config.litellm_params.api_base.clone(),
-        additional_params: model_config
-            .litellm_params
-            .additional_params
-            .clone()
-            .into_iter()
-            .map(|(k, v)| (k, v.to_string()))
-            .collect(),
-    };
+    let provider_config = crate::proxy::router::ModelRouter::provider_config_for(model_config);
 
     // Create provider instance
     let registry = ProviderRegistry::with_defaults();
