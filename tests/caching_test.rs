@@ -557,7 +557,10 @@ async fn streaming_requests_are_served_from_and_stored_in_the_cache() {
     assert!(chunks
         .iter()
         .all(|c| c["object"] == "chat.completion.chunk"));
-    assert_eq!(chunks.last().unwrap()["usage"]["total_tokens"], 7);
+    assert_eq!(
+        chunks.last().unwrap()["choices"][0]["finish_reason"],
+        "stop"
+    );
     assert_eq!(streamed.cache_key, plain.cache_key);
 
     // A streamed answer is stored and served to a later non-streaming request.
