@@ -740,18 +740,64 @@ impl ModelRouter {
 
     /// Create provider configuration from model config
     fn create_provider_config(&self, model_config: &ModelConfig) -> ProviderConfig {
+        Self::provider_config_for(model_config)
+    }
+
+    /// Everything a deployment's `litellm_params` says about reaching its
+    /// provider, as a [`ProviderConfig`]: typed fields for the parameters
+    /// LiteLLM documents (api_version, organization, timeouts, extra_headers,
+    /// aws_*, vertex_*, azure_ad_token, custom_llm_provider) and every other
+    /// key as JSON in `additional_params`.
+    pub fn provider_config_for(model_config: &ModelConfig) -> ProviderConfig {
+        use std::time::Duration;
+        let p = &model_config.litellm_params;
+        let mut extra = p.additional_params.clone();
+        let mut take_str = |key: &str| -> Option<String> {
+            match extra.remove(key) {
+                Some(serde_json::Value::String(s)) if !s.is_empty() => Some(s),
+                Some(serde_json::Value::Null) | None => None,
+                Some(serde_json::Value::String(_)) => None,
+                Some(other) => Some(other.to_string()),
+            }
+        };
+        let organization = take_str("organization");
+        let vertex_credentials = take_str("vertex_credentials");
+        let azure_ad_token = take_str("azure_ad_token");
+        let custom_llm_provider = take_str("custom_llm_provider");
+        let aws_bedrock_runtime_endpoint = take_str("aws_bedrock_runtime_endpoint");
+        let mut extra_headers = std::collections::HashMap::new();
+        for key in ["headers", "extra_headers"] {
+            if let Some(serde_json::Value::Object(map)) = extra.remove(key) {
+                for (k, v) in map {
+                    let v = match v {
+                        serde_json::Value::String(s) => s,
+                        other => other.to_string(),
+                    };
+                    extra_headers.insert(k, v);
+                }
+            }
+        }
         ProviderConfig {
-            provider_type: "".to_string(), // Auto-detect
-            model: model_config.litellm_params.model.clone(),
-            api_key: model_config.litellm_params.api_key.clone(),
-            api_base: model_config.litellm_params.api_base.clone(),
-            additional_params: model_config
-                .litellm_params
-                .additional_params
-                .clone()
-                .into_iter()
-                .map(|(k, v)| (k, v.to_string()))
-                .collect(),
+            provider_type: String::new(), // custom_llm_provider, else the model prefix
+            model: p.model.clone(),
+            api_key: p.api_key.clone().filter(|k| !k.is_empty()),
+            api_base: p.api_base.clone().filter(|b| !b.is_empty()),
+            api_version: p.api_version.clone(),
+            organization,
+            timeout: p.timeout.filter(|t| *t > 0).map(Duration::from_secs),
+            stream_timeout: p.stream_timeout.filter(|t| *t > 0).map(Duration::from_secs),
+            extra_headers,
+            aws_access_key_id: p.aws_access_key_id.clone(),
+            aws_secret_access_key: p.aws_secret_access_key.clone(),
+            aws_session_token: p.aws_session_token.clone(),
+            aws_region_name: p.aws_region_name.clone(),
+            aws_bedrock_runtime_endpoint,
+            vertex_project: p.vertex_project.clone(),
+            vertex_location: p.vertex_location.clone(),
+            vertex_credentials,
+            azure_ad_token,
+            custom_llm_provider,
+            additional_params: extra,
         }
     }
 

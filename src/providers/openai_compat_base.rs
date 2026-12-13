@@ -13,9 +13,14 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-use super::helpers::{get_and_parse, openai_chat_body, send_and_parse, send_streaming};
+use super::error::ProviderError;
+use super::helpers::{
+    bearer, join_url, openai_chat_body, openai_embedding_body, send_checked, send_json,
+    RequestOptions,
+};
 use super::http_client;
 use super::openai_models::OpenAIResponse;
+use super::registry::ProviderConfig;
 use super::ProviderTrait;
 
 /// Configuration trait for OpenAI-compatible providers.
@@ -65,22 +70,27 @@ pub trait OpenAICompatibleConfig: Send + Sync {
 
 /// Generic OpenAI-compatible provider.
 ///
-/// Holds the HTTP client, API key, model ID, and a config that defines
-/// provider-specific behavior (URL, name, capabilities).
+/// Holds the HTTP client, API key, model ID, base URL, per-deployment request
+/// options and a config that defines provider-specific behavior (default URL,
+/// name, capabilities).
 pub struct GenericOpenAIProvider<C: OpenAICompatibleConfig> {
     client: &'static Client,
     api_key: String,
     model_id: String,
+    base_url: String,
+    opts: RequestOptions,
     config: C,
 }
 
 impl<C: OpenAICompatibleConfig> GenericOpenAIProvider<C> {
-    /// Create a new provider instance.
+    /// Create a new provider instance at the config's default base URL.
     pub fn new(api_key: String, model_id: String, config: C) -> Self {
         Self {
             client: http_client::get_client(),
             api_key,
             model_id,
+            base_url: config.base_url().to_string(),
+            opts: RequestOptions::default(),
             config,
         }
     }
@@ -91,16 +101,57 @@ impl<C: OpenAICompatibleConfig> GenericOpenAIProvider<C> {
         Ok(Self::new(api_key, model_id, config))
     }
 
-    fn chat_completions_url(&self) -> String {
-        format!("{}/chat/completions", self.config.base_url())
+    /// Create a provider for a deployment: the model with this provider's
+    /// prefix stripped, the deployment's `api_base` (else the provider's
+    /// default), key, timeouts and extra headers.
+    pub fn from_provider_config(
+        cfg: &ProviderConfig,
+        config: C,
+        require_key: bool,
+    ) -> Result<Self> {
+        let api_key = if require_key {
+            cfg.require_api_key(config.provider_name())?
+        } else {
+            cfg.api_key.clone().unwrap_or_default()
+        };
+        let model_id = super::helpers::parse_model_id(&cfg.model, config.prefixes());
+        let base_url = cfg
+            .api_base
+            .clone()
+            .filter(|b| !b.trim().is_empty())
+            .unwrap_or_else(|| config.base_url().to_string())
+            .trim_end_matches('/')
+            .to_string();
+        let mut opts = RequestOptions::from_config(cfg);
+        if let Some(org) = &cfg.organization {
+            opts = opts.with_header("OpenAI-Organization", org.clone());
+        }
+        Ok(Self {
+            client: http_client::get_client(),
+            api_key,
+            model_id,
+            base_url,
+            opts,
+            config,
+        })
     }
 
-    fn models_url(&self) -> String {
-        format!("{}/models", self.config.base_url())
+    /// The model sent upstream.
+    pub fn model_id(&self) -> &str {
+        &self.model_id
     }
 
-    fn embeddings_url(&self) -> String {
-        format!("{}/embeddings", self.config.base_url())
+    /// The base URL requests go to.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn url(&self, path: &str) -> String {
+        join_url(&self.base_url, path)
+    }
+
+    fn post(&self, path: &str, body: &Value) -> reqwest::RequestBuilder {
+        bearer(self.client.post(self.url(path)), &self.api_key).json(body)
     }
 }
 
@@ -111,21 +162,13 @@ impl<C: OpenAICompatibleConfig + 'static> ProviderTrait for GenericOpenAIProvide
         messages: Value,
         params: HashMap<String, Value>,
     ) -> Result<Value> {
-        let model = params
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&self.model_id)
-            .to_string();
-        let request = openai_chat_body(&model, messages, &params, false);
-        let url = self.chat_completions_url();
-
-        let raw: Value = send_and_parse(
-            self.client,
-            &url,
-            &self.api_key,
-            &request,
+        // The deployment decides the upstream model; a `model` in params is
+        // the client-facing model group name and is never sent.
+        let request = openai_chat_body(&self.model_id, messages, &params, false);
+        let raw = send_json(
+            self.post("chat/completions", &request),
+            &self.opts,
             self.config.provider_name(),
-            "chat completion",
         )
         .await?;
 
@@ -149,62 +192,37 @@ impl<C: OpenAICompatibleConfig + 'static> ProviderTrait for GenericOpenAIProvide
         if !self.config.supports_streaming() {
             return Ok(None);
         }
-
-        let model = params
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&self.model_id)
-            .to_string();
-        let request = openai_chat_body(&model, messages, &params, true);
-        let url = self.chat_completions_url();
-
-        send_streaming(
-            self.client,
-            &url,
-            &self.api_key,
-            &request,
+        let request = openai_chat_body(&self.model_id, messages, &params, true);
+        send_checked(
+            self.post("chat/completions", &request),
+            &self.opts,
             self.config.provider_name(),
+            true,
         )
         .await
+        .map(Some)
     }
 
-    async fn embedding(&self, input: Value, _params: HashMap<String, Value>) -> Result<Value> {
+    async fn embedding(&self, input: Value, params: HashMap<String, Value>) -> Result<Value> {
         if !self.config.supports_embeddings() {
-            return Err(anyhow::anyhow!(
+            return Err(ProviderError::Unsupported(format!(
                 "{} does not support embeddings",
                 self.config.provider_name()
-            ));
+            ))
+            .into());
         }
-
-        let body = json!({
-            "model": self.model_id,
-            "input": input,
-        });
-
-        let url = self.embeddings_url();
-
-        send_and_parse(
-            self.client,
-            &url,
-            &self.api_key,
-            &body,
+        let body = openai_embedding_body(&self.model_id, input, &params);
+        send_json(
+            self.post("embeddings", &body),
+            &self.opts,
             self.config.provider_name(),
-            "embedding",
         )
         .await
     }
 
     async fn list_models(&self) -> Result<Value> {
-        let url = self.models_url();
-
-        get_and_parse(
-            self.client,
-            &url,
-            &self.api_key,
-            self.config.provider_name(),
-            "list models",
-        )
-        .await
+        let builder = bearer(self.client.get(self.url("models")), &self.api_key);
+        send_json(builder, &self.opts, self.config.provider_name()).await
     }
 
     fn get_model_info(&self) -> Value {
@@ -484,7 +502,27 @@ impl OpenAICompatibleConfig for VllmConfig {
         "http://localhost:8000/v1"
     }
     fn prefixes(&self) -> &[&str] {
-        &["vllm/"]
+        &["hosted_vllm/", "vllm/"]
+    }
+    fn supports_embeddings(&self) -> bool {
+        true
+    }
+    fn get_max_tokens(&self, _model_id: &str) -> u32 {
+        128000
+    }
+}
+
+/// Together AI: open models, OpenAI-compatible API
+pub struct TogetherConfig;
+impl OpenAICompatibleConfig for TogetherConfig {
+    fn provider_name(&self) -> &str {
+        "together_ai"
+    }
+    fn base_url(&self) -> &str {
+        "https://api.together.xyz/v1"
+    }
+    fn prefixes(&self) -> &[&str] {
+        &["together_ai/", "together/"]
     }
     fn supports_embeddings(&self) -> bool {
         true
@@ -507,6 +545,7 @@ pub type PerplexityProvider = GenericOpenAIProvider<PerplexityConfig>;
 pub type MistralProvider = GenericOpenAIProvider<MistralConfig>;
 pub type OpenRouterProvider = GenericOpenAIProvider<OpenRouterConfig>;
 pub type VllmProvider = GenericOpenAIProvider<VllmConfig>;
+pub type TogetherAIProvider = GenericOpenAIProvider<TogetherConfig>;
 
 // ============================================================================
 // Convenience constructors for each provider type alias
