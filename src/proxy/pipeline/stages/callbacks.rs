@@ -21,11 +21,7 @@ impl PipelineStage for CallbackStartStage {
     }
 
     async fn process(&self, ctx: &mut RequestContext, state: &AppState) -> Result<StageResult> {
-        // Skip if cache hit or no callback manager
-        if ctx.cache_hit {
-            return Ok(StageResult::Continue);
-        }
-
+        // Cache hits are reported to callbacks too (with a cost of 0).
         let Some(callback_manager) = &state.callback_manager else {
             return Ok(StageResult::Continue);
         };

@@ -35,6 +35,10 @@ pub struct ChatCompletionRequest {
     /// names, or an object keyed by name). Not forwarded upstream.
     #[serde(default)]
     pub guardrails: Option<Value>,
+    /// LiteLLM per-request cache controls: `{"no-cache", "no-store", "ttl", "s-maxage",
+    /// "namespace", "use-cache"}`. Never sent upstream.
+    #[serde(default)]
+    pub cache: Option<Value>,
     /// Every other request parameter (`response_format`, `seed`, `n`,
     /// `logprobs`, `top_logprobs`, `parallel_tool_calls`,
     /// `max_completion_tokens`, `reasoning_effort`, `stream_options`,

@@ -8,7 +8,7 @@ use tracing::{info, warn};
 
 use super::auth::AuthService;
 use super::batch::BatchProcessor;
-use super::cache::{CacheBackend, CacheConfig, CacheManager};
+use super::cache::CacheManager;
 use super::callbacks::{CallbackManager, DatadogCallback, LangfuseCallback, SentryCallback};
 use super::config::{ProxyConfig, RouterSettings};
 use super::cost::CostService;
