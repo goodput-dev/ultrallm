@@ -23,7 +23,11 @@
 //! - everything else: OpenAI-compatible SSE, normalised (tool-call indices,
 //!   `reasoning` -> `reasoning_content`, usage details). Events that are not
 //!   OpenAI chunks produce an error instead of being dropped.
-//! - `bedrock`, `sagemaker`, `vertex_ai`, `cohere`, `replicate`, `watsonx`,
+//! - `cohere`: Cohere v2 chat SSE (`content-delta`, `tool-call-*`, `message-end`).
+//! - `bedrock`: ConverseStream AWS event-stream frames (binary, CRC-checked).
+//! - `vertex_ai`: OpenAI SSE (Gemini via the OpenAI-compatible endpoint) or
+//!   Anthropic events (Claude via streamRawPredict), detected from the first event.
+//! - `sagemaker`, `replicate`, `watsonx`,
 //!   `huggingface`, `oracle_oci`: rejected with an error (native formats that
 //!   are not translated here).
 //!
@@ -41,10 +45,7 @@ use crate::providers::anthropic::{anthropic_usage_to_openai, map_stop_reason};
 
 /// Providers whose streaming wire format is not translated here.
 const UNSUPPORTED_NATIVE: &[&str] = &[
-    "bedrock",
     "sagemaker",
-    "vertex_ai",
-    "cohere",
     "replicate",
     "watsonx",
     "huggingface",
@@ -108,6 +109,12 @@ fn select_format(
     let sse = Framing::Sse(SseParser::default());
     Ok(match p.as_str() {
         "anthropic" => (sse, Box::new(AnthropicTranslator::new(model, None))),
+        "cohere" => (sse, Box::new(CohereTranslator::new(model))),
+        "vertex_ai" => (sse, Box::new(SniffTranslator::new(provider, model))),
+        "bedrock" => (
+            Framing::EventStream(crate::providers::bedrock::EventStreamDecoder::default()),
+            Box::new(BedrockTranslator::new(model)),
+        ),
         "ollama" if !content_type.contains("text/event-stream") => (
             Framing::Ndjson(LineBuffer::default()),
             Box::new(OllamaTranslator::new(model)),
@@ -234,6 +241,9 @@ pub(crate) struct Record {
 enum Framing {
     Sse(SseParser),
     Ndjson(LineBuffer),
+    /// AWS event stream: each message becomes a record whose event is the
+    /// `:event-type` header (or `error` for exceptions) and whose data is the payload.
+    EventStream(crate::providers::bedrock::EventStreamDecoder),
 }
 
 impl Framing {
@@ -245,6 +255,13 @@ impl Framing {
                 lines.push(bytes, &mut buf);
                 out.extend(ndjson_records(buf));
             }
+            Framing::EventStream(dec) => match dec.push(bytes) {
+                Ok(msgs) => out.extend(msgs.into_iter().map(event_stream_record)),
+                Err(e) => out.push(Record {
+                    event: Some("error".into()),
+                    data: e.to_string(),
+                }),
+            },
         }
     }
 
@@ -256,7 +273,37 @@ impl Framing {
                 lines.finish(&mut buf);
                 out.extend(ndjson_records(buf));
             }
+            Framing::EventStream(dec) => {
+                if dec.has_partial() {
+                    out.push(Record {
+                        event: Some("error".into()),
+                        data: "bedrock event stream ended inside a frame".into(),
+                    });
+                }
+            }
         }
+    }
+}
+
+fn event_stream_record(msg: crate::providers::bedrock::EventStreamMessage) -> Record {
+    let payload = String::from_utf8_lossy(&msg.payload).into_owned();
+    if msg.headers.get(":message-type").map(String::as_str) == Some("exception")
+        || msg.headers.get(":message-type").map(String::as_str) == Some("error")
+    {
+        let kind = msg
+            .headers
+            .get(":exception-type")
+            .or_else(|| msg.headers.get(":error-code"))
+            .cloned()
+            .unwrap_or_else(|| "exception".into());
+        return Record {
+            event: Some("error".into()),
+            data: format!("{kind}: {payload}"),
+        };
+    }
+    Record {
+        event: msg.headers.get(":event-type").cloned(),
+        data: payload,
     }
 }
 
@@ -938,6 +985,306 @@ impl Translate for OpenAiTranslator {
     }
 }
 
+// ----- Vertex (OpenAI or Anthropic, by first event) -----------------------------
+
+/// Picks the Anthropic translator when the first event is `message_start`,
+/// else the OpenAI-compatible one.
+pub(crate) struct SniffTranslator {
+    provider: String,
+    model: String,
+    inner: Option<Box<dyn Translate>>,
+}
+
+impl SniffTranslator {
+    pub fn new(provider: &str, model: &str) -> Self {
+        Self {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            inner: None,
+        }
+    }
+}
+
+impl Translate for SniffTranslator {
+    fn value(&mut self, event: Option<&str>, v: Value, out: &mut Vec<Value>) -> Result<()> {
+        if self.inner.is_none() {
+            let anthropic =
+                event == Some("message_start") || str_of(&v, "type") == Some("message_start");
+            self.inner = Some(if anthropic {
+                Box::new(AnthropicTranslator::new(&self.model, None))
+            } else {
+                Box::new(OpenAiTranslator::new(&self.provider, &self.model))
+            });
+        }
+        self.inner.as_mut().unwrap().value(event, v, out)
+    }
+
+    fn done_marker(&mut self, out: &mut Vec<Value>) -> Result<()> {
+        match self.inner.as_mut() {
+            Some(t) => t.done_marker(out),
+            None => Err(anyhow!("{} stream ended before any event", self.provider)),
+        }
+    }
+
+    fn finish(&mut self, out: &mut Vec<Value>) -> Result<()> {
+        match self.inner.as_mut() {
+            Some(t) => t.finish(out),
+            None => Err(anyhow!("{} stream ended before any event", self.provider)),
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.inner.as_ref().is_some_and(|t| t.is_done())
+    }
+}
+
+// ----- Cohere v2 ---------------------------------------------------------------
+
+/// Cohere v2 chat SSE events -> OpenAI chunks.
+pub(crate) struct CohereTranslator {
+    meta: ChunkMeta,
+    started: bool,
+    tool_index: Option<usize>,
+    next_tool: usize,
+    done: bool,
+}
+
+impl CohereTranslator {
+    pub fn new(model: &str) -> Self {
+        Self {
+            meta: ChunkMeta::new(model, None),
+            started: false,
+            tool_index: None,
+            next_tool: 0,
+            done: false,
+        }
+    }
+
+    fn start(&mut self, out: &mut Vec<Value>) {
+        if !self.started {
+            self.started = true;
+            out.push(
+                self.meta
+                    .chunk(json!({"role": "assistant", "content": ""}), None),
+            );
+        }
+    }
+}
+
+impl Translate for CohereTranslator {
+    fn value(&mut self, event: Option<&str>, v: Value, out: &mut Vec<Value>) -> Result<()> {
+        let kind = str_of(&v, "type").or(event).unwrap_or("");
+        match kind {
+            "message-start" | "content-start" | "content-end" | "tool-plan-delta"
+            | "tool-call-end" | "citation-start" | "citation-end" => {
+                self.start(out);
+            }
+            "content-delta" => {
+                self.start(out);
+                if let Some(t) = v
+                    .pointer("/delta/message/content/text")
+                    .and_then(Value::as_str)
+                {
+                    out.push(self.meta.chunk(json!({ "content": t }), None));
+                }
+            }
+            "tool-call-start" => {
+                self.start(out);
+                let call = v
+                    .pointer("/delta/message/tool_calls")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let index = self.next_tool;
+                self.next_tool += 1;
+                self.tool_index = Some(index);
+                out.push(self.meta.chunk(
+                    json!({"tool_calls": [{
+                        "index": index,
+                        "id": call.get("id").cloned().unwrap_or(json!("")),
+                        "type": "function",
+                        "function": {
+                            "name": call.pointer("/function/name").cloned().unwrap_or(json!("")),
+                            "arguments": call.pointer("/function/arguments").and_then(Value::as_str).unwrap_or(""),
+                        }
+                    }]}),
+                    None,
+                ));
+            }
+            "tool-call-delta" => {
+                if let (Some(index), Some(args)) = (
+                    self.tool_index,
+                    v.pointer("/delta/message/tool_calls/function/arguments")
+                        .and_then(Value::as_str),
+                ) {
+                    out.push(self.meta.chunk(
+                        json!({"tool_calls": [{"index": index, "function": {"arguments": args}}]}),
+                        None,
+                    ));
+                }
+            }
+            "message-end" => {
+                self.start(out);
+                let reason = v.pointer("/delta/finish_reason").and_then(Value::as_str);
+                let finish = crate::providers::cohere::map_cohere_finish_reason(reason);
+                out.push(self.meta.chunk(json!({}), Some(finish)));
+                if let Some(u) = v.pointer("/delta/usage") {
+                    out.push(
+                        self.meta
+                            .usage_chunk(crate::providers::cohere::cohere_usage_to_openai(u)),
+                    );
+                }
+                self.done = true;
+            }
+            _ => {
+                return Err(anyhow!(
+                    "unrecognized cohere stream event: {}",
+                    snippet(&v.to_string())
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, _out: &mut Vec<Value>) -> Result<()> {
+        if self.done {
+            return Ok(());
+        }
+        self.done = true;
+        Err(anyhow!(
+            "cohere stream ended before message-end (truncated response)"
+        ))
+    }
+
+    fn is_done(&self) -> bool {
+        self.done
+    }
+}
+
+// ----- Bedrock ConverseStream ---------------------------------------------------
+
+/// Bedrock ConverseStream events -> OpenAI chunks.
+pub(crate) struct BedrockTranslator {
+    meta: ChunkMeta,
+    started: bool,
+    /// contentBlockIndex -> OpenAI tool_call index
+    tool_blocks: HashMap<u64, usize>,
+    next_tool: usize,
+    stopped: bool,
+    done: bool,
+}
+
+impl BedrockTranslator {
+    pub fn new(model: &str) -> Self {
+        Self {
+            meta: ChunkMeta::new(model, None),
+            started: false,
+            tool_blocks: HashMap::new(),
+            next_tool: 0,
+            stopped: false,
+            done: false,
+        }
+    }
+
+    fn start(&mut self, out: &mut Vec<Value>) {
+        if !self.started {
+            self.started = true;
+            out.push(
+                self.meta
+                    .chunk(json!({"role": "assistant", "content": ""}), None),
+            );
+        }
+    }
+}
+
+impl Translate for BedrockTranslator {
+    fn value(&mut self, event: Option<&str>, v: Value, out: &mut Vec<Value>) -> Result<()> {
+        let block = v
+            .get("contentBlockIndex")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        match event.unwrap_or("") {
+            "messageStart" | "contentBlockStop" => self.start(out),
+            "contentBlockStart" => {
+                self.start(out);
+                if let Some(tu) = v.pointer("/start/toolUse") {
+                    let index = self.next_tool;
+                    self.next_tool += 1;
+                    self.tool_blocks.insert(block, index);
+                    out.push(self.meta.chunk(
+                        json!({"tool_calls": [{
+                            "index": index,
+                            "id": tu.get("toolUseId").cloned().unwrap_or(json!("")),
+                            "type": "function",
+                            "function": {"name": tu.get("name").cloned().unwrap_or(json!("")), "arguments": ""}
+                        }]}),
+                        None,
+                    ));
+                }
+            }
+            "contentBlockDelta" => {
+                self.start(out);
+                let delta = v.get("delta").cloned().unwrap_or(Value::Null);
+                if let Some(t) = delta.get("text").and_then(Value::as_str) {
+                    out.push(self.meta.chunk(json!({ "content": t }), None));
+                } else if let Some(args) = delta.pointer("/toolUse/input").and_then(Value::as_str) {
+                    let index = self.tool_blocks.get(&block).copied().unwrap_or(0);
+                    out.push(self.meta.chunk(
+                        json!({"tool_calls": [{"index": index, "function": {"arguments": args}}]}),
+                        None,
+                    ));
+                } else if let Some(r) = delta
+                    .pointer("/reasoningContent/text")
+                    .and_then(Value::as_str)
+                {
+                    out.push(self.meta.chunk(json!({ "reasoning_content": r }), None));
+                }
+            }
+            "messageStop" => {
+                self.start(out);
+                let finish = crate::providers::bedrock::map_converse_stop_reason(
+                    v.get("stopReason").and_then(Value::as_str),
+                );
+                out.push(self.meta.chunk(json!({}), Some(finish)));
+                self.stopped = true;
+            }
+            "metadata" => {
+                if let Some(u) = v.get("usage") {
+                    out.push(
+                        self.meta
+                            .usage_chunk(crate::providers::bedrock::converse_usage_to_openai(u)),
+                    );
+                }
+                if self.stopped {
+                    self.done = true;
+                }
+            }
+            other => {
+                return Err(anyhow!(
+                    "unrecognized bedrock stream event '{other}': {}",
+                    snippet(&v.to_string())
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, _out: &mut Vec<Value>) -> Result<()> {
+        let stopped = self.stopped;
+        self.done = true;
+        if stopped {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "bedrock stream ended before messageStop (truncated response)"
+            ))
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.done
+    }
+}
+
 // ----- Ollama NDJSON ----------------------------------------------------------
 
 /// Ollama native `/api/chat` (and `/api/generate`) NDJSON -> OpenAI chunks.
@@ -1571,8 +1918,148 @@ mod tests {
 
     #[test]
     fn unsupported_native_providers_error() {
-        assert!(select_format("bedrock", "", "m").is_err());
-        assert!(select_format("vertex_ai", "", "m").is_err());
+        assert!(select_format("sagemaker", "", "m").is_err());
+        assert!(select_format("vertex_ai", "text/event-stream", "m").is_ok());
+        assert!(select_format("bedrock", "", "m").is_ok());
+        assert!(select_format("cohere", "text/event-stream", "m").is_ok());
         assert!(select_format("groq", "text/event-stream", "m").is_ok());
+    }
+
+    fn recs(items: &[(&str, &str)]) -> Vec<Record> {
+        items
+            .iter()
+            .map(|(e, d)| Record {
+                event: Some(e.to_string()),
+                data: d.to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cohere_v2_stream() {
+        let mut t = CohereTranslator::new("command-r");
+        let (out, err) = run(
+            &mut t,
+            &recs(&[
+                (
+                    "message-start",
+                    r#"{"type":"message-start","id":"x","delta":{"message":{"role":"assistant"}}}"#,
+                ),
+                (
+                    "content-start",
+                    r#"{"type":"content-start","index":0,"delta":{"message":{"content":{"type":"text","text":""}}}}"#,
+                ),
+                (
+                    "content-delta",
+                    r#"{"type":"content-delta","index":0,"delta":{"message":{"content":{"text":"Hel"}}}}"#,
+                ),
+                (
+                    "content-delta",
+                    r#"{"type":"content-delta","index":0,"delta":{"message":{"content":{"text":"lo"}}}}"#,
+                ),
+                (
+                    "tool-call-start",
+                    r#"{"type":"tool-call-start","index":1,"delta":{"message":{"tool_calls":{"id":"t1","type":"function","function":{"name":"f","arguments":""}}}}}"#,
+                ),
+                (
+                    "tool-call-delta",
+                    r#"{"type":"tool-call-delta","index":1,"delta":{"message":{"tool_calls":{"function":{"arguments":"{\"a\":1}"}}}}}"#,
+                ),
+                ("tool-call-end", r#"{"type":"tool-call-end","index":1}"#),
+                (
+                    "message-end",
+                    r#"{"type":"message-end","delta":{"finish_reason":"TOOL_CALL","usage":{"tokens":{"input_tokens":5,"output_tokens":3}}}}"#,
+                ),
+            ]),
+        );
+        assert!(err.is_none(), "{err:?}");
+        let text: String = out
+            .iter()
+            .filter_map(|c| {
+                c.pointer("/choices/0/delta/content")
+                    .and_then(Value::as_str)
+            })
+            .collect();
+        assert_eq!(text, "Hello");
+        assert!(out.iter().any(
+            |c| c.pointer("/choices/0/delta/tool_calls/0/function/arguments")
+                == Some(&json!("{\"a\":1}"))
+        ));
+        assert_eq!(
+            out[out.len() - 2]["choices"][0]["finish_reason"],
+            "tool_calls"
+        );
+        assert_eq!(out.last().unwrap()["usage"]["prompt_tokens"], 5);
+        assert!(t.is_done());
+    }
+
+    #[test]
+    fn bedrock_converse_stream() {
+        let mut t = BedrockTranslator::new("anthropic.claude");
+        let (out, err) = run(
+            &mut t,
+            &recs(&[
+                ("messageStart", r#"{"role":"assistant"}"#),
+                (
+                    "contentBlockDelta",
+                    r#"{"contentBlockIndex":0,"delta":{"text":"Hi "}}"#,
+                ),
+                (
+                    "contentBlockDelta",
+                    r#"{"contentBlockIndex":0,"delta":{"text":"there"}}"#,
+                ),
+                ("contentBlockStop", r#"{"contentBlockIndex":0}"#),
+                (
+                    "contentBlockStart",
+                    r#"{"contentBlockIndex":1,"start":{"toolUse":{"toolUseId":"tu","name":"lookup"}}}"#,
+                ),
+                (
+                    "contentBlockDelta",
+                    r#"{"contentBlockIndex":1,"delta":{"toolUse":{"input":"{\"q\":"}}}"#,
+                ),
+                (
+                    "contentBlockDelta",
+                    r#"{"contentBlockIndex":1,"delta":{"toolUse":{"input":"1}"}}}"#,
+                ),
+                ("messageStop", r#"{"stopReason":"tool_use"}"#),
+                (
+                    "metadata",
+                    r#"{"usage":{"inputTokens":7,"outputTokens":4,"totalTokens":11},"metrics":{"latencyMs":5}}"#,
+                ),
+            ]),
+        );
+        assert!(err.is_none(), "{err:?}");
+        let text: String = out
+            .iter()
+            .filter_map(|c| {
+                c.pointer("/choices/0/delta/content")
+                    .and_then(Value::as_str)
+            })
+            .collect();
+        assert_eq!(text, "Hi there");
+        let args: String = out
+            .iter()
+            .filter_map(|c| {
+                c.pointer("/choices/0/delta/tool_calls/0/function/arguments")
+                    .and_then(Value::as_str)
+            })
+            .collect();
+        assert_eq!(args, "{\"q\":1}");
+        assert_eq!(
+            out[out.len() - 2]["choices"][0]["finish_reason"],
+            "tool_calls"
+        );
+        assert_eq!(out.last().unwrap()["usage"]["total_tokens"], 11);
+        assert!(t.is_done());
+    }
+
+    #[test]
+    fn bedrock_truncated_stream_errors() {
+        let mut t = BedrockTranslator::new("m");
+        let (_, err) = run(
+            &mut t,
+            &recs(&[("messageStart", r#"{"role":"assistant"}"#)]),
+        );
+        assert!(err.is_some());
     }
 }

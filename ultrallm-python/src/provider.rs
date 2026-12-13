@@ -48,6 +48,7 @@ impl Provider {
             api_key,
             api_base,
             additional_params: HashMap::new(),
+            ..Default::default()
         };
 
         let registry = ultrallm::providers::registry::ProviderRegistry::with_defaults();

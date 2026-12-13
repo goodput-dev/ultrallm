@@ -96,6 +96,131 @@ pub fn openai_chat_body(
     Value::Object(body)
 }
 
+/// The body of an OpenAI-style embeddings request: the deployment's model,
+/// the input, and the caller's other parameters (`dimensions`,
+/// `encoding_format`, `user`, ...) as they are.
+pub fn openai_embedding_body(model: &str, input: Value, params: &HashMap<String, Value>) -> Value {
+    let mut body = serde_json::Map::new();
+    for (key, value) in params {
+        if !matches!(key.as_str(), "model" | "input") && !value.is_null() {
+            body.insert(key.clone(), value.clone());
+        }
+    }
+    body.insert("model".into(), Value::String(model.to_string()));
+    body.insert("input".into(), input);
+    Value::Object(body)
+}
+
+/// Default upstream timeout when a deployment sets none. LiteLLM's default
+/// is generous too; long generations must not be cut at the shared client's
+/// 120 s.
+pub const DEFAULT_UPSTREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Per-deployment HTTP options applied to every upstream request: the
+/// deployment's `timeout` / `stream_timeout` and `extra_headers`.
+#[derive(Debug, Clone, Default)]
+pub struct RequestOptions {
+    /// Total time for a non-streaming call.
+    pub timeout: Option<std::time::Duration>,
+    /// Time until the response headers of a streaming call arrive (the
+    /// stream itself may then run as long as the model generates).
+    pub stream_timeout: Option<std::time::Duration>,
+    /// Extra headers (deployment `extra_headers`, OpenAI organization, ...).
+    pub headers: Vec<(String, String)>,
+}
+
+impl RequestOptions {
+    /// Options from a deployment's [`ProviderConfig`](super::registry::ProviderConfig).
+    pub fn from_config(config: &super::registry::ProviderConfig) -> Self {
+        let mut headers: Vec<(String, String)> = config
+            .extra_headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        headers.sort();
+        Self {
+            timeout: config.timeout,
+            stream_timeout: config.stream_timeout.or(config.timeout),
+            headers,
+        }
+    }
+
+    /// Add a header.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    fn apply(
+        &self,
+        mut builder: reqwest::RequestBuilder,
+        streaming: bool,
+    ) -> reqwest::RequestBuilder {
+        for (k, v) in &self.headers {
+            builder = builder.header(k.as_str(), v.as_str());
+        }
+        if streaming {
+            // The reqwest timeout covers the whole body, so a stream gets a
+            // day; `stream_timeout` is enforced on the headers in `send`.
+            builder.timeout(std::time::Duration::from_secs(24 * 3600))
+        } else {
+            builder.timeout(self.timeout.unwrap_or(DEFAULT_UPSTREAM_TIMEOUT))
+        }
+    }
+}
+
+/// Send `builder` with the deployment's options; non-2xx becomes a
+/// [`ProviderError::Upstream`] carrying the upstream status and error body.
+pub async fn send_checked(
+    builder: reqwest::RequestBuilder,
+    opts: &RequestOptions,
+    provider_name: &str,
+    streaming: bool,
+) -> anyhow::Result<reqwest::Response> {
+    let builder = opts.apply(builder, streaming);
+    let send = builder.send();
+    let response = if streaming {
+        let limit = opts.stream_timeout.unwrap_or(DEFAULT_UPSTREAM_TIMEOUT);
+        match tokio::time::timeout(limit, send).await {
+            Ok(r) => r,
+            Err(_) => {
+                return Err(ProviderError::Timeout(format!(
+                    "{}: no response within {}s",
+                    provider_name,
+                    limit.as_secs_f64()
+                ))
+                .into())
+            }
+        }
+    } else {
+        send.await
+    }
+    .map_err(|e| ProviderError::from_reqwest(provider_name, e))?;
+
+    if !response.status().is_success() {
+        return Err(ProviderError::from_response(provider_name, response)
+            .await
+            .into());
+    }
+    Ok(response)
+}
+
+/// Send `builder` and parse a JSON response body.
+pub async fn send_json(
+    builder: reqwest::RequestBuilder,
+    opts: &RequestOptions,
+    provider_name: &str,
+) -> anyhow::Result<Value> {
+    let response = send_checked(builder, opts, provider_name, false).await?;
+    response.json().await.map_err(|e| {
+        match e.is_timeout() {
+            true => ProviderError::from_reqwest(provider_name, e),
+            false => ProviderError::ParseError(format!("{}: {}", provider_name, e)),
+        }
+        .into()
+    })
+}
+
 /// Send a POST request and parse the JSON response, with typed error handling.
 ///
 /// Returns the parsed response body as a Value. On failure, returns a `ProviderError`
@@ -108,28 +233,11 @@ pub async fn send_and_parse(
     provider_name: &str,
     _operation: &str,
 ) -> anyhow::Result<Value> {
-    let response = client
+    let builder = client
         .post(url)
         .header("Authorization", format!("Bearer {}", api_key))
-        .header("Content-Type", "application/json")
-        .json(body)
-        .send()
-        .await
-        .map_err(|e| ProviderError::NetworkError(format!("{}: {}", provider_name, e)))?;
-
-    if !response.status().is_success() {
-        let status = response.status().as_u16();
-        let error_text = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "Unknown error".to_string());
-        return Err(ProviderError::from_status(provider_name, status, error_text).into());
-    }
-
-    response
-        .json()
-        .await
-        .map_err(|e| ProviderError::ParseError(format!("{}: {}", provider_name, e)).into())
+        .json(body);
+    send_json(builder, &RequestOptions::default(), provider_name).await
 }
 
 /// Send a GET request and parse the JSON response.
@@ -140,26 +248,10 @@ pub async fn get_and_parse(
     provider_name: &str,
     _operation: &str,
 ) -> anyhow::Result<Value> {
-    let response = client
+    let builder = client
         .get(url)
-        .header("Authorization", format!("Bearer {}", api_key))
-        .send()
-        .await
-        .map_err(|e| ProviderError::NetworkError(format!("{}: {}", provider_name, e)))?;
-
-    if !response.status().is_success() {
-        let status = response.status().as_u16();
-        let error_text = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "Unknown error".to_string());
-        return Err(ProviderError::from_status(provider_name, status, error_text).into());
-    }
-
-    response
-        .json()
-        .await
-        .map_err(|e| ProviderError::ParseError(format!("{}: {}", provider_name, e)).into())
+        .header("Authorization", format!("Bearer {}", api_key));
+    send_json(builder, &RequestOptions::default(), provider_name).await
 }
 
 /// Send a streaming POST request, returning the raw response for SSE processing.
@@ -170,25 +262,96 @@ pub async fn send_streaming(
     body: &impl serde::Serialize,
     provider_name: &str,
 ) -> anyhow::Result<Option<reqwest::Response>> {
-    let response = client
+    let builder = client
         .post(url)
         .header("Authorization", format!("Bearer {}", api_key))
-        .header("Content-Type", "application/json")
-        .json(body)
-        .send()
+        .json(body);
+    send_checked(builder, &RequestOptions::default(), provider_name, true)
         .await
-        .map_err(|e| ProviderError::NetworkError(format!("{}: {}", provider_name, e)))?;
+        .map(Some)
+}
 
-    if !response.status().is_success() {
-        let status = response.status().as_u16();
-        let error_text = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "Unknown error".to_string());
-        return Err(ProviderError::from_status(provider_name, status, error_text).into());
+/// `Authorization: Bearer <key>` unless the key is empty (local servers).
+pub fn bearer(builder: reqwest::RequestBuilder, api_key: &str) -> reqwest::RequestBuilder {
+    if api_key.is_empty() {
+        builder
+    } else {
+        builder.header("Authorization", format!("Bearer {}", api_key))
     }
+}
 
-    Ok(Some(response))
+/// Join a base URL and a path with exactly one slash.
+pub fn join_url(base: &str, path: &str) -> String {
+    format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    )
+}
+
+/// An OpenAI JSON body for images / speech: the client's params with the
+/// deployment's model.
+pub fn openai_model_body(model: &str, params: &HashMap<String, Value>) -> Value {
+    let mut body: serde_json::Map<String, Value> = params
+        .iter()
+        .filter(|(k, v)| k.as_str() != "model" && !v.is_null())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if !model.is_empty() {
+        body.insert("model".into(), Value::String(model.to_string()));
+    } else if let Some(m) = params.get("model") {
+        body.insert("model".into(), m.clone());
+    }
+    Value::Object(body)
+}
+
+/// An OpenAI multipart form for transcriptions / translations.
+pub fn openai_audio_form(
+    model: &str,
+    file: super::AudioFile,
+    fields: Vec<(String, String)>,
+) -> anyhow::Result<reqwest::multipart::Form> {
+    let mut part = reqwest::multipart::Part::bytes(file.bytes).file_name(file.filename);
+    if let Some(ct) = file.content_type.as_deref() {
+        part = part.mime_str(ct)?;
+    }
+    let mut form = reqwest::multipart::Form::new().part("file", part);
+    let mut has_model = false;
+    for (k, v) in fields {
+        if k == "model" {
+            if model.is_empty() {
+                has_model = true;
+                form = form.text(k, v);
+            }
+            continue;
+        }
+        form = form.text(k, v);
+    }
+    if !has_model {
+        form = form.text("model", model.to_string());
+    }
+    Ok(form)
+}
+
+/// Send a request and return the body as-is with its content type.
+pub async fn send_raw(
+    builder: reqwest::RequestBuilder,
+    opts: &RequestOptions,
+    provider_name: &str,
+) -> anyhow::Result<super::RawResponse> {
+    let response = send_checked(builder, opts, provider_name, false).await?;
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let body = response
+        .bytes()
+        .await
+        .map_err(|e| ProviderError::from_reqwest(provider_name, e))?
+        .to_vec();
+    Ok(super::RawResponse { content_type, body })
 }
 
 #[cfg(test)]

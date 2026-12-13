@@ -5,6 +5,7 @@
 
 pub mod budget;
 pub mod calculator;
+pub mod model_map;
 pub mod pricing;
 pub mod tracker;
 
@@ -16,7 +17,7 @@ use uuid::Uuid;
 
 pub use budget::BudgetManager;
 pub use calculator::CostCalculator;
-pub use pricing::ModelPricing;
+pub use model_map::{CostBreakdown, CostOverrides, ModelCostEntry, ModelCostMap, UsageTokens};
 pub use tracker::CostTracker;
 
 use crate::proxy::config::ProxyConfig;
@@ -120,6 +121,68 @@ impl CostService {
             tracker,
             budget_manager,
         })
+    }
+
+    /// The cost-map entry for a model (looked up like a deployment model, e.g.
+    /// `openai/gpt-4o` or `gpt-4o`): context window (`max_input_tokens`,
+    /// `max_output_tokens`), `mode`, prices and `supports_*` flags. No overrides applied.
+    pub fn model_info(&self, model: &str) -> Option<ModelCostEntry> {
+        model_map::model_info(model)
+    }
+
+    /// The effective pricing for a configured deployment: the map entry for its
+    /// `litellm_params.model` with its `litellm_params` / `model_info` cost overrides.
+    pub fn deployment_pricing(
+        &self,
+        deployment: &crate::proxy::config::ModelConfig,
+    ) -> Option<ModelCostEntry> {
+        model_map::resolve_pricing(
+            &deployment.litellm_params.model,
+            &CostOverrides::from_deployment(deployment),
+        )
+    }
+
+    /// Cost in USD of a response `usage` object (OpenAI or Anthropic shape, cached and
+    /// reasoning tokens included) for a deployment model. 0 for unknown models.
+    pub fn cost_for_usage(
+        &self,
+        deployment_model: &str,
+        usage: &serde_json::Value,
+        overrides: &CostOverrides,
+    ) -> f64 {
+        model_map::cost_for_usage(deployment_model, usage, overrides)
+    }
+
+    /// [`Self::cost_for_usage`] for a configured deployment (applies its overrides).
+    pub fn cost_for_deployment(
+        &self,
+        deployment: &crate::proxy::config::ModelConfig,
+        usage: &serde_json::Value,
+    ) -> f64 {
+        model_map::cost_for_usage(
+            &deployment.litellm_params.model,
+            usage,
+            &CostOverrides::from_deployment(deployment),
+        )
+    }
+
+    /// Pre-request estimate for a model group (the most expensive deployment named
+    /// `model_name`): prompt tokens × input price + output tokens × output price, with
+    /// output tokens from `max_completion_tokens`/`max_tokens` or
+    /// [`model_map::DEFAULT_ESTIMATED_OUTPUT_TOKENS`].
+    pub fn estimate_request_cost(
+        &self,
+        deployments: &[crate::proxy::config::ModelConfig],
+        model_name: &str,
+        prompt_tokens: u64,
+        max_output_tokens: Option<u64>,
+    ) -> f64 {
+        model_map::estimate_for_model_group(
+            deployments,
+            model_name,
+            prompt_tokens,
+            max_output_tokens,
+        )
     }
 
     /// Calculate cost for a request

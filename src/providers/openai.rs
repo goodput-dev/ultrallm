@@ -1,146 +1,107 @@
-//! OpenAI provider implementation
+//! OpenAI provider implementation (also any OpenAI-compatible server via
+//! `openai/<model>` + `api_base`, as in LiteLLM).
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use async_trait::async_trait;
-use reqwest::{Client, ClientBuilder};
+use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::time::Duration;
 
-use super::{openai_models::ChatCompletionRequest, ProviderTrait};
+use super::helpers::{
+    bearer, join_url, openai_audio_form, openai_chat_body, openai_embedding_body,
+    openai_model_body, parse_model_id, send_checked, send_json, send_raw, RequestOptions,
+};
+use super::registry::ProviderConfig;
+use super::{http_client, AudioFile, ProviderTrait, RawResponse};
+
+/// Default OpenAI API base.
+pub const OPENAI_API_BASE: &str = "https://api.openai.com/v1";
+
+/// Prefixes stripped from the deployment model (one level).
+pub const OPENAI_PREFIXES: &[&str] = &["openai/", "custom_openai/", "text-completion-openai/"];
 
 /// OpenAI provider client
 pub struct OpenAIProvider {
-    client: Client,
+    client: &'static Client,
     api_key: String,
     api_base: String,
+    /// The upstream model (deployment model with `openai/` stripped). Empty
+    /// for instances built with [`OpenAIProvider::new`] (no deployment), in
+    /// which case the caller must pass `model` in params.
+    model: String,
+    opts: RequestOptions,
 }
 
 impl OpenAIProvider {
-    /// Create a new OpenAI provider client
+    /// Create a client without a deployment model (callers pass `model` in params).
     pub fn new(api_key: String, api_base: Option<String>) -> Self {
-        // Create a client with connection pooling
-        let client = ClientBuilder::new()
-            .pool_max_idle_per_host(10)
-            .timeout(Duration::from_secs(30))
-            .build()
-            .expect("Failed to create HTTP client");
-
-        let api_base = api_base.unwrap_or_else(|| "https://api.openai.com/v1".to_string());
-
         Self {
-            client,
+            client: http_client::get_client(),
+            api_key,
+            api_base: api_base
+                .unwrap_or_else(|| OPENAI_API_BASE.to_string())
+                .trim_end_matches('/')
+                .to_string(),
+            model: String::new(),
+            opts: RequestOptions::default(),
+        }
+    }
+
+    /// Create a provider for a deployment.
+    pub fn from_config(cfg: &ProviderConfig) -> Result<Self> {
+        let api_base = cfg
+            .api_base
+            .clone()
+            .filter(|b| !b.trim().is_empty())
+            .unwrap_or_else(|| OPENAI_API_BASE.to_string())
+            .trim_end_matches('/')
+            .to_string();
+        // A custom api_base (vLLM, LM Studio, ...) often needs no key.
+        let api_key = if api_base == OPENAI_API_BASE {
+            cfg.require_api_key("openai")?
+        } else {
+            cfg.api_key.clone().unwrap_or_default()
+        };
+        let mut opts = RequestOptions::from_config(cfg);
+        if let Some(org) = &cfg.organization {
+            opts = opts.with_header("OpenAI-Organization", org.clone());
+        }
+        Ok(Self {
+            client: http_client::get_client(),
             api_key,
             api_base,
-        }
+            model: parse_model_id(&cfg.model, OPENAI_PREFIXES),
+            opts,
+        })
     }
 
-    /// Make a chat completion request
-    pub async fn chat_completion(&self, request: ChatCompletionRequest) -> Result<Value> {
-        let url = format!("{}/chat/completions", self.api_base);
-
-        let response = self
-            .client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .json(&request)
-            .send()
-            .await
-            .context("Failed to send chat completion request to OpenAI")?;
-
-        let status = response.status();
-        let response_bytes = response
-            .bytes()
-            .await
-            .context("Failed to read response bytes from OpenAI")?;
-
-        if !status.is_success() {
-            let error_text = String::from_utf8_lossy(&response_bytes);
-            return Err(anyhow::anyhow!(
-                "OpenAI API request failed with status {}: {}",
-                status,
-                error_text
-            ));
-        }
-
-        let chat_response: Value = serde_json::from_slice(&response_bytes)
-            .context("Failed to parse chat completion response from OpenAI")?;
-
-        Ok(chat_response)
+    /// The model sent upstream.
+    pub fn model(&self) -> &str {
+        &self.model
     }
 
-    /// Create embeddings
-    pub async fn create_embeddings(&self, input: Vec<String>) -> Result<Value> {
-        let url = format!("{}/embeddings", self.api_base);
-
-        let request = json!({
-            "model": "text-embedding-ada-002",
-            "input": input
-        });
-
-        let response = self
-            .client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .json(&request)
-            .send()
-            .await
-            .context("Failed to send embeddings request to OpenAI")?;
-
-        let status = response.status();
-        let response_bytes = response
-            .bytes()
-            .await
-            .context("Failed to read embeddings response from OpenAI")?;
-
-        if !status.is_success() {
-            let error_text = String::from_utf8_lossy(&response_bytes);
-            return Err(anyhow::anyhow!(
-                "OpenAI embeddings request failed with status {}: {}",
-                status,
-                error_text
-            ));
-        }
-
-        let embeddings_response: Value = serde_json::from_slice(&response_bytes)
-            .context("Failed to parse embeddings response from OpenAI")?;
-
-        Ok(embeddings_response)
+    /// The API base requests go to.
+    pub fn api_base(&self) -> &str {
+        &self.api_base
     }
 
-    /// List available models
-    pub async fn list_models(&self) -> Result<Value> {
-        let url = format!("{}/models", self.api_base);
-
-        let response = self
-            .client
-            .get(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .send()
-            .await
-            .context("Failed to send list models request to OpenAI")?;
-
-        let status = response.status();
-        let response_bytes = response
-            .bytes()
-            .await
-            .context("Failed to read models response from OpenAI")?;
-
-        if !status.is_success() {
-            let error_text = String::from_utf8_lossy(&response_bytes);
-            return Err(anyhow::anyhow!(
-                "OpenAI list models request failed with status {}: {}",
-                status,
-                error_text
-            ));
+    fn model_for(&self, params: &HashMap<String, Value>) -> Result<String> {
+        if !self.model.is_empty() {
+            return Ok(self.model.clone());
         }
+        params
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| anyhow::anyhow!("openai: no model configured for this deployment"))
+    }
 
-        let models_response: Value = serde_json::from_slice(&response_bytes)
-            .context("Failed to parse models response from OpenAI")?;
-
-        Ok(models_response)
+    fn post(&self, path: &str, body: &Value) -> reqwest::RequestBuilder {
+        bearer(
+            self.client.post(join_url(&self.api_base, path)),
+            &self.api_key,
+        )
+        .json(body)
     }
 }
 
@@ -151,22 +112,9 @@ impl ProviderTrait for OpenAIProvider {
         messages: Value,
         params: HashMap<String, Value>,
     ) -> Result<Value> {
-        let model = params
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("gpt-4o-mini")
-            .to_string();
-        let body = super::helpers::openai_chat_body(&model, messages, &params, false);
-        let url = format!("{}/chat/completions", self.api_base);
-        super::helpers::send_and_parse(
-            &self.client,
-            &url,
-            &self.api_key,
-            &body,
-            "openai",
-            "chat completion",
-        )
-        .await
+        let model = self.model_for(&params)?;
+        let body = openai_chat_body(&model, messages, &params, false);
+        send_json(self.post("chat/completions", &body), &self.opts, "openai").await
     }
 
     async fn chat_completion_stream(
@@ -174,32 +122,69 @@ impl ProviderTrait for OpenAIProvider {
         messages: Value,
         params: HashMap<String, Value>,
     ) -> Result<Option<reqwest::Response>> {
-        let model = params
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("gpt-4o-mini")
-            .to_string();
-        let body = super::helpers::openai_chat_body(&model, messages, &params, true);
-        let url = format!("{}/chat/completions", self.api_base);
-        super::helpers::send_streaming(&self.client, &url, &self.api_key, &body, "openai").await
+        let model = self.model_for(&params)?;
+        let body = openai_chat_body(&model, messages, &params, true);
+        send_checked(
+            self.post("chat/completions", &body),
+            &self.opts,
+            "openai",
+            true,
+        )
+        .await
+        .map(Some)
     }
 
-    async fn embedding(&self, input: Value, _params: HashMap<String, Value>) -> Result<Value> {
-        let input_strings: Vec<String> = if let Some(s) = input.as_str() {
-            vec![s.to_string()]
-        } else {
-            serde_json::from_value(input)?
-        };
+    async fn embedding(&self, input: Value, params: HashMap<String, Value>) -> Result<Value> {
+        let model = self.model_for(&params)?;
+        let body = openai_embedding_body(&model, input, &params);
+        send_json(self.post("embeddings", &body), &self.opts, "openai").await
+    }
 
-        self.create_embeddings(input_strings).await
+    async fn image_generation(&self, params: HashMap<String, Value>) -> Result<Value> {
+        let body = openai_model_body(&self.model, &params);
+        send_json(self.post("images/generations", &body), &self.opts, "openai").await
+    }
+
+    async fn audio_speech(&self, params: HashMap<String, Value>) -> Result<RawResponse> {
+        let body = openai_model_body(&self.model, &params);
+        send_raw(self.post("audio/speech", &body), &self.opts, "openai").await
+    }
+
+    async fn audio_transcription(
+        &self,
+        translate: bool,
+        file: AudioFile,
+        fields: Vec<(String, String)>,
+    ) -> Result<RawResponse> {
+        let op = if translate {
+            "audio/translations"
+        } else {
+            "audio/transcriptions"
+        };
+        let form = openai_audio_form(&self.model, file, fields)?;
+        send_raw(
+            bearer(
+                self.client.post(join_url(&self.api_base, op)),
+                &self.api_key,
+            )
+            .multipart(form),
+            &self.opts,
+            "openai",
+        )
+        .await
     }
 
     async fn list_models(&self) -> Result<Value> {
-        self.list_models().await
+        let builder = bearer(
+            self.client.get(join_url(&self.api_base, "models")),
+            &self.api_key,
+        );
+        send_json(builder, &self.opts, "openai").await
     }
 
     fn get_model_info(&self) -> Value {
         json!({
+            "id": self.model,
             "provider": "openai",
             "api_base": self.api_base,
             "supports_streaming": true,

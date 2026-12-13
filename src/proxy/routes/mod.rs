@@ -16,6 +16,7 @@ pub mod llm;
 pub mod llm_integrated;
 pub mod llm_pipeline;
 pub mod metrics;
+pub mod model_info;
 pub mod organizations;
 pub mod passthrough;
 pub mod spend;
