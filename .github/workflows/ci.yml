@@ -96,7 +96,7 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/goodput-dev/simllm/${SIMLLM_VERSION}/install.sh | sh
           echo "SIMLLM_BIN=$HOME/.local/bin/simllm" >> "$GITHUB_ENV"
         env:
-          SIMLLM_VERSION: v0.2.0
+          SIMLLM_VERSION: v0.2.1
 
       - name: Run tests
         run: cargo test --all-features --workspace
