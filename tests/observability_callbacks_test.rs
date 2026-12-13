@@ -414,6 +414,8 @@ async fn start_gateway(
 ) -> Gateway {
     let master_key = random_secret("sk-obs-master");
     let mut config = ProxyConfig::default_dev();
+    // Every request must reach the upstream: no dev response cache.
+    config.caching = None;
     if let Some(db) = config.ultrallm_database.as_mut() {
         db.url = "sqlite::memory:".to_string();
         db.pool = Some(PoolConfig {
