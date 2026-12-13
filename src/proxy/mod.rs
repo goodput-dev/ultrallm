@@ -20,6 +20,7 @@ pub mod guardrails;
 pub mod logging;
 pub mod metrics;
 pub mod middleware;
+pub mod observability;
 pub mod pipeline;
 pub mod router;
 pub mod routes;

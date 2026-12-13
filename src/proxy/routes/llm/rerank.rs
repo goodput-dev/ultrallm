@@ -1,5 +1,6 @@
 //! Rerank endpoint handler
 
+use crate::proxy::observability::{Operation, RequestEvent};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -106,7 +107,12 @@ pub async fn rerank(
             let query = request.query.clone();
             let documents = request.documents.clone();
             let params_clone = params.clone();
-            async move { provider.rerank(query, documents, params_clone).await }
+            let provider_name = provider.get_provider_name().to_string();
+            state
+                .observability
+                .observe_attempt(&model_name, &provider_name, async move {
+                    provider.rerank(query, documents, params_clone).await
+                })
         })
         .await
     {
@@ -137,6 +143,18 @@ pub async fn rerank(
                 cost: None, // Reranking cost tracking could be added later
                 created_at: Utc::now(),
             };
+
+            state
+                .observability
+                .emit(
+                    RequestEvent::from_log(&request_log, Operation::Rerank)
+                        .with_user(Some(&user_context))
+                        .with_input(serde_json::json!({ "query": request.query }))
+                        .with_params(&params)
+                        .with_response(&response)
+                        .with_deployment(Some(route_result.deployment_id.clone())),
+                )
+                .await;
 
             let db = state.database.clone();
             tokio::spawn(async move {
@@ -177,6 +195,16 @@ pub async fn rerank(
                 cost: None,
                 created_at: Utc::now(),
             };
+
+            state
+                .observability
+                .emit(
+                    RequestEvent::from_log(&request_log, Operation::Rerank)
+                        .with_user(Some(&user_context))
+                        .with_input(serde_json::json!({ "query": request.query }))
+                        .with_params(&params),
+                )
+                .await;
 
             let db = state.database.clone();
             tokio::spawn(async move {

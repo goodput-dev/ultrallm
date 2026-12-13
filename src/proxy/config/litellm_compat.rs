@@ -664,7 +664,9 @@ const TOP_LEVEL: &[&str] = &[
 const LITELLM_SETTINGS: &[&str] = &[
     "num_retries",
     "request_timeout",
-    "drop_params",
+    "success_callback",
+    "failure_callback",
+    "callbacks",
     "turn_off_message_logging",
     "redact_user_api_key_info",
     "allowed_fails",
@@ -956,14 +958,14 @@ mcp_servers: {}
             .any(|w| w.contains("top-level") && w.contains("mcp_servers")));
         assert!(w
             .iter()
-            .any(|w| w.contains("litellm_settings") && w.contains("success_callback")));
+            .any(|w| w.contains("litellm_settings") && w.contains("drop_params")));
         assert!(w
             .iter()
             .any(|w| w.contains("router_settings") && w.contains("enable_pre_call_checks")));
         assert!(w
             .iter()
             .any(|w| w.contains("general_settings") && w.contains("alerting")));
-        assert!(!w.iter().any(|w| w.contains("drop_params")));
+        assert!(!w.iter().any(|w| w.contains("success_callback")));
     }
 
     #[test]

@@ -94,6 +94,7 @@ impl ProxyServer {
             guardrail_manager: self.guardrail_manager.clone(),
             callback_manager: self.callback_manager.clone(),
             cache_manager: self.cache_manager.clone(),
+            observability: self.observability.clone(),
             governance: std::sync::Arc::new(crate::proxy::governance::GovernanceService::new(
                 self.database.clone(),
             )),

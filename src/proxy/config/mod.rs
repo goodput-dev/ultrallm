@@ -566,6 +566,7 @@ impl ProxyConfig {
                 force_ipv4: None,
                 turn_off_message_logging: None,
                 redact_user_api_key_info: None,
+                callbacks: None,
             }),
             general_settings: Some(GeneralSettings {
                 // SECURITY: No default master key - must be set via MASTER_KEY env var or config
@@ -717,6 +718,23 @@ impl ProxyConfig {
         // External observability callbacks (langfuse/datadog/sentry/langsmith) all egress.
         if self.callbacks.is_some() {
             violations.push("callbacks (external observability endpoints)");
+        }
+        // litellm_settings callback lists that export over the network.
+        if let Some(settings) = &self.litellm_settings {
+            let egress = [
+                &settings.success_callback,
+                &settings.failure_callback,
+                &settings.callbacks,
+            ]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|name| !name.trim().eq_ignore_ascii_case("prometheus"));
+            if egress {
+                violations.push(
+                    "litellm_settings success_callback/failure_callback/callbacks (external observability endpoints)",
+                );
+            }
         }
         // Bucket logging ships request/response bodies to S3/GCS/Azure.
         if self.bucket_logging.is_some() {

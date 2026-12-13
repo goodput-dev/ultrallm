@@ -1,5 +1,6 @@
 //! Chat completions and legacy text completions handlers
 
+use crate::proxy::observability::{Operation, RequestEvent};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -442,7 +443,12 @@ pub async fn completions(
         .execute_with_retries(&model_name, None, |provider| {
             let prompt = request.prompt.clone();
             let params_clone = params.clone();
-            async move { provider.text_completion(prompt, params_clone).await }
+            let provider_name = provider.get_provider_name().to_string();
+            state
+                .observability
+                .observe_attempt(&model_name, &provider_name, async move {
+                    provider.text_completion(prompt, params_clone).await
+                })
         })
         .await
     {
@@ -520,6 +526,18 @@ pub async fn completions(
                 created_at: Utc::now(),
             };
 
+            state
+                .observability
+                .emit(
+                    RequestEvent::from_log(&request_log, Operation::TextCompletion)
+                        .with_user(Some(&user_context))
+                        .with_input(request.prompt.clone())
+                        .with_params(&params)
+                        .with_response(&response)
+                        .with_deployment(Some(route_result.deployment_id.clone())),
+                )
+                .await;
+
             // Store log in database (fire and forget to not block response)
             let db = state.database.clone();
             tokio::spawn(async move {
@@ -554,6 +572,16 @@ pub async fn completions(
                 cost: None,
                 created_at: Utc::now(),
             };
+
+            state
+                .observability
+                .emit(
+                    RequestEvent::from_log(&request_log, Operation::TextCompletion)
+                        .with_user(Some(&user_context))
+                        .with_input(request.prompt.clone())
+                        .with_params(&params),
+                )
+                .await;
 
             let db = state.database.clone();
             tokio::spawn(async move {

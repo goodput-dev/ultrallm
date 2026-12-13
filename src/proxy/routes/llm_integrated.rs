@@ -11,7 +11,7 @@ use axum::{
 use chrono::Utc;
 use serde_json::Value;
 use std::fmt;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 use uuid::Uuid;
 
 use crate::plugins::context::{CostInfo, PluginRequest, PluginResponse};
@@ -25,6 +25,7 @@ use crate::proxy::{
     },
     database::RequestLog,
     guardrails::{text as guardrail_text, GuardrailContext, GuardrailManager},
+    observability::{stream::tap_sse_response, Operation, RequestEvent},
     routes::{ChatCompletionRequest, ErrorResponse},
     server::AppState,
 };
@@ -509,7 +510,25 @@ pub async fn chat_completions_integrated(
                         )
                         .await;
 
-                        return sse_response;
+                        // Completed from the stream itself (usage, model, TTFT) when it ends.
+                        let mut event =
+                            RequestEvent::new(Operation::Chat, "/v1/chat/completions", &model_name)
+                                .with_user(Some(&user_context))
+                                .with_input(messages.clone())
+                                .with_params(&params)
+                                .with_deployment(Some(route_result.deployment_id.clone()));
+                        event.request_id = request_id.to_string();
+                        event.provider = Some(provider_name.clone());
+                        event.start_time = SystemTime::now()
+                            .checked_sub(start_time.elapsed())
+                            .unwrap_or_else(SystemTime::now);
+                        return tap_sse_response(
+                            sse_response,
+                            state.observability.clone(),
+                            Some(state.cost_service.clone()),
+                            event,
+                            start_time,
+                        );
                     }
                     Err(err) => {
                         tracing::error!("Failed to create streaming response: {}", err);
@@ -529,6 +548,20 @@ pub async fn chat_completions_integrated(
                     );
                 } else {
                     tracing::error!("Streaming request failed: {}", err);
+
+                    let mut event =
+                        RequestEvent::new(Operation::Chat, "/v1/chat/completions", &model_name)
+                            .with_user(Some(&user_context))
+                            .with_input(messages.clone())
+                            .with_params(&params);
+                    event.request_id = request_id.to_string();
+                    event.stream = true;
+                    event.start_time = SystemTime::now()
+                        .checked_sub(start_time.elapsed())
+                        .unwrap_or_else(SystemTime::now);
+                    event.status_code = 500;
+                    event.error = Some(err.to_string());
+                    state.observability.emit(event).await;
 
                     plugin_context.response = Some(PluginResponse {
                         data: serde_json::json!({"error": err.to_string()}),
@@ -573,7 +606,12 @@ pub async fn chat_completions_integrated(
         .execute_with_retries(&model_name, Some(estimated_input_tokens), |provider| {
             let messages_clone = messages.clone();
             let params_clone = params.clone();
-            async move { provider.chat_completion(messages_clone, params_clone).await }
+            let provider_name = provider.get_provider_name().to_string();
+            state
+                .observability
+                .observe_attempt(&model_name, &provider_name, async move {
+                    provider.chat_completion(messages_clone, params_clone).await
+                })
         })
         .await;
 
@@ -995,6 +1033,16 @@ async fn log_request(
         cost,
         created_at: Utc::now(),
     };
+
+    // Request-completed callbacks and LLM metrics.
+    let mut event = RequestEvent::from_log(&request_log, Operation::Chat)
+        .with_user(Some(user_context))
+        .with_input(request.messages.clone())
+        .with_params(&build_request_params(request));
+    if let Some(response) = response {
+        event = event.with_response(response);
+    }
+    state.observability.emit(event).await;
 
     let db = state.database.clone();
     tokio::spawn(async move {
