@@ -132,7 +132,7 @@ futures-util.workspace = true
 # 0.14 + ed25519-dalek 3 stack (closes RUSTSEC-2026-0387 crypto-bigint and RUSTSEC-2026-0620
 # curve25519-dalek). Requires an explicit crypto provider; rust_crypto for now (switching to aws_lc_rs under `fips` is the documented
 # FIPS follow-up in docs/FIPS.md).
-jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"], optional = true }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto", "use_pem"], optional = true }
 bcrypt = { version = "0.15", optional = true }
 sha2 = "0.10"
 sha1 = { version = "0.10", optional = true }  # For SAML IdPs that still use SHA1

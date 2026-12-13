@@ -9,10 +9,15 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::time::Instant;
 use utoipa::ToSchema;
 
+use super::llm::resolve_requested_model_name;
+use super::llm::types::is_forwardable_param;
 use super::ErrorResponse;
+use crate::providers::error::ProviderError;
+use crate::providers::{AudioFile, RawResponse};
 use crate::proxy::{auth::Permission, server::AppState};
 
 /// Audio transcription request (OpenAI Whisper format)
@@ -144,6 +149,184 @@ async fn extract_user_context(
     }
 }
 
+fn error_response(status: StatusCode, kind: &str, message: impl Into<String>) -> Response {
+    let error = ErrorResponse::new(kind, status.as_str(), message);
+    (status, Json(error)).into_response()
+}
+
+fn provider_failure(err: &anyhow::Error) -> Response {
+    let (status, body) = ProviderError::http_parts(err);
+    (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+        Json(body),
+    )
+        .into_response()
+}
+
+fn raw_response(raw: RawResponse) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, raw.content_type)
+        .body(Body::from(raw.body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Authenticate and check the permission audio endpoints use.
+async fn authorize(
+    state: &AppState,
+    headers: &HeaderMap,
+    what: &str,
+) -> Result<crate::proxy::auth::UserContext, Response> {
+    let user_context = match extract_user_context(state, headers).await {
+        Ok(Some(context)) => context,
+        Ok(None) => {
+            return Err(error_response(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Authentication required",
+            ))
+        }
+        Err(err) => {
+            return Err(error_response(
+                StatusCode::UNAUTHORIZED,
+                "auth_error",
+                err.to_string(),
+            ))
+        }
+    };
+    if !user_context.has_permission(&Permission::ChatCompletions) {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "insufficient_permissions",
+            format!("{what} permission required"),
+        ));
+    }
+    Ok(user_context)
+}
+
+fn resolve_model(state: &AppState, requested: &str) -> Result<String, Response> {
+    resolve_requested_model_name(state, requested).ok_or_else(|| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "model_not_found",
+            format!("Model '{requested}' not found in model_list"),
+        )
+    })
+}
+
+/// Shared transcription / translation handler: the uploaded file and every
+/// other form field go to the deployment's provider as multipart.
+async fn transcribe(
+    state: AppState,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+    translate: bool,
+) -> Response {
+    let start_time = Instant::now();
+    let what = if translate {
+        "Audio translation"
+    } else {
+        "Audio transcription"
+    };
+    let user_context = match authorize(&state, &headers, what).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    let mut model: Option<String> = None;
+    let mut file: Option<AudioFile> = None;
+    let mut fields: Vec<(String, String)> = Vec::new();
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_multipart",
+                    format!("Invalid multipart form data: {err}"),
+                )
+            }
+        };
+        let name = field.name().unwrap_or_default().to_string();
+        if name == "file" {
+            let filename = field.file_name().unwrap_or("audio.wav").to_string();
+            let content_type = field.content_type().map(str::to_string);
+            match field.bytes().await {
+                Ok(bytes) => {
+                    file = Some(AudioFile {
+                        bytes: bytes.to_vec(),
+                        filename,
+                        content_type,
+                    })
+                }
+                Err(err) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_file",
+                        format!("Failed to read uploaded file: {err}"),
+                    )
+                }
+            }
+            continue;
+        }
+        let value = match field.text().await {
+            Ok(v) => v,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_multipart",
+                    format!("Invalid form field '{name}': {err}"),
+                )
+            }
+        };
+        if name == "model" {
+            model = Some(value);
+        } else if is_forwardable_param(&name, &Value::String(value.clone())) {
+            fields.push((name, value));
+        }
+    }
+
+    let Some(file) = file else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_file",
+            "Missing required field: file",
+        );
+    };
+    let requested = model.unwrap_or_else(|| "whisper-1".to_string());
+    let model_name = match resolve_model(&state, &requested) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+
+    let result = state
+        .router
+        .execute_with_retries(&model_name, None, |provider| {
+            let file = file.clone();
+            let fields = fields.clone();
+            async move { provider.audio_transcription(translate, file, fields).await }
+        })
+        .await;
+    match result {
+        Ok((raw, route)) => {
+            tracing::info!(
+                "{} completed in {:?} for model {} via {} by user {:?}",
+                what,
+                start_time.elapsed(),
+                model_name,
+                route.provider.get_provider_name(),
+                user_context.user_id
+            );
+            raw_response(raw)
+        }
+        Err(err) => {
+            tracing::warn!("{} failed for {}: {:#}", what, model_name, err);
+            provider_failure(&err)
+        }
+    }
+}
+
 /// Transcribe audio to text
 ///
 /// Transcribes audio into the input language using the Whisper model.
@@ -166,289 +349,9 @@ async fn extract_user_context(
 pub async fn audio_transcriptions(
     State(state): State<AppState>,
     headers: HeaderMap,
-    mut multipart: Multipart,
+    multipart: Multipart,
 ) -> impl IntoResponse {
-    let start_time = Instant::now();
-
-    // Extract user context from authentication
-    let user_context = match extract_user_context(&state, &headers).await {
-        Ok(Some(context)) => context,
-        Ok(None) => {
-            let error =
-                ErrorResponse::new("unauthorized", "UNAUTHORIZED", "Authentication required");
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::to_value(error).unwrap()),
-            )
-                .into_response();
-        }
-        Err(err) => {
-            let error = ErrorResponse::new("auth_error", "UNAUTHORIZED", err.to_string());
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::to_value(error).unwrap()),
-            )
-                .into_response();
-        }
-    };
-
-    // Check permissions
-    if !user_context.has_permission(&Permission::ChatCompletions) {
-        let error = ErrorResponse::new(
-            "insufficient_permissions",
-            "FORBIDDEN",
-            "Audio transcription permission required",
-        );
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::to_value(error).unwrap()),
-        )
-            .into_response();
-    }
-
-    let mut model: Option<String> = None;
-    let mut language: Option<String> = None;
-    let mut prompt: Option<String> = None;
-    let mut response_format = default_response_format();
-    let mut temperature: Option<f64> = None;
-    let mut audio_filename = "audio.wav".to_string();
-    let mut audio_bytes: Option<Vec<u8>> = None;
-
-    loop {
-        let maybe_field = match multipart.next_field().await {
-            Ok(field) => field,
-            Err(err) => {
-                let error = ErrorResponse::new(
-                    "invalid_multipart",
-                    "BAD_REQUEST",
-                    format!("Invalid multipart form data: {}", err),
-                );
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::to_value(error).unwrap()),
-                )
-                    .into_response();
-            }
-        };
-
-        let Some(field) = maybe_field else {
-            break;
-        };
-
-        let name = field.name().unwrap_or_default().to_string();
-        match name.as_str() {
-            "file" => {
-                if let Some(filename) = field.file_name() {
-                    audio_filename = filename.to_string();
-                }
-                match field.bytes().await {
-                    Ok(bytes) => audio_bytes = Some(bytes.to_vec()),
-                    Err(err) => {
-                        let error = ErrorResponse::new(
-                            "invalid_file",
-                            "BAD_REQUEST",
-                            format!("Failed to read uploaded file: {}", err),
-                        );
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(serde_json::to_value(error).unwrap()),
-                        )
-                            .into_response();
-                    }
-                }
-            }
-            "model" => {
-                if let Ok(value) = field.text().await {
-                    model = Some(value);
-                }
-            }
-            "language" => {
-                if let Ok(value) = field.text().await {
-                    language = Some(value);
-                }
-            }
-            "prompt" => {
-                if let Ok(value) = field.text().await {
-                    prompt = Some(value);
-                }
-            }
-            "response_format" => {
-                if let Ok(value) = field.text().await {
-                    response_format = value;
-                }
-            }
-            "temperature" => {
-                if let Ok(value) = field.text().await {
-                    temperature = value.parse::<f64>().ok();
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let model = model.unwrap_or_else(|| "whisper-1".to_string());
-    let Some(audio_bytes) = audio_bytes else {
-        let error = ErrorResponse::new(
-            "invalid_file",
-            "BAD_REQUEST",
-            "Missing required field: file",
-        );
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::to_value(error).unwrap()),
-        )
-            .into_response();
-    };
-
-    // Validate model
-    if model != "whisper-1" && model != "openai/whisper-1" {
-        let error = ErrorResponse::new(
-            "invalid_model",
-            "BAD_REQUEST",
-            "Only whisper-1 model is supported for transcriptions",
-        );
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::to_value(error).unwrap()),
-        )
-            .into_response();
-    }
-
-    // Validate response format
-    let valid_formats = ["json", "text", "srt", "verbose_json", "vtt"];
-    if !valid_formats.contains(&response_format.as_str()) {
-        let error = ErrorResponse::new(
-            "invalid_format",
-            "BAD_REQUEST",
-            format!(
-                "Invalid response_format. Must be one of: {:?}",
-                valid_formats
-            ),
-        );
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::to_value(error).unwrap()),
-        )
-            .into_response();
-    }
-
-    // Get API key
-    let api_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
-    if api_key.is_empty() {
-        let error = ErrorResponse::new(
-            "configuration_error",
-            "INTERNAL_SERVER_ERROR",
-            "OpenAI API key not configured",
-        );
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::to_value(error).unwrap()),
-        )
-            .into_response();
-    }
-
-    // Build multipart form
-    let client = reqwest::Client::new();
-    let file_part = reqwest::multipart::Part::bytes(audio_bytes)
-        .file_name(audio_filename)
-        .mime_str("application/octet-stream")
-        .unwrap();
-
-    let mut form = reqwest::multipart::Form::new()
-        .part("file", file_part)
-        .text("model", "whisper-1")
-        .text("response_format", response_format.clone());
-
-    if let Some(language) = &language {
-        form = form.text("language", language.clone());
-    }
-    if let Some(prompt) = &prompt {
-        form = form.text("prompt", prompt.clone());
-    }
-    if let Some(temp) = temperature {
-        form = form.text("temperature", temp.to_string());
-    }
-
-    let response = client
-        .post("https://api.openai.com/v1/audio/transcriptions")
-        .header("Authorization", format!("Bearer {}", api_key))
-        .multipart(form)
-        .send()
-        .await;
-
-    let response = match response {
-        Ok(resp) => resp,
-        Err(err) => {
-            tracing::error!("Failed to call OpenAI transcription API: {}", err);
-            let error = ErrorResponse::new(
-                "provider_error",
-                "INTERNAL_SERVER_ERROR",
-                format!("Failed to transcribe audio: {}", err),
-            );
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::to_value(error).unwrap()),
-            )
-                .into_response();
-        }
-    };
-
-    let status = response.status();
-
-    // Handle different response formats
-    if response_format == "text" || response_format == "srt" || response_format == "vtt" {
-        let text = response.text().await.unwrap_or_default();
-        if !status.is_success() {
-            let error = ErrorResponse::new("transcription_error", status.as_str(), text);
-            return (
-                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                Json(serde_json::to_value(error).unwrap()),
-            )
-                .into_response();
-        }
-        return (StatusCode::OK, text).into_response();
-    }
-
-    let response_body: Value = match response.json().await {
-        Ok(body) => body,
-        Err(err) => {
-            tracing::error!("Failed to parse OpenAI response: {}", err);
-            let error = ErrorResponse::new(
-                "parse_error",
-                "INTERNAL_SERVER_ERROR",
-                format!("Failed to parse response: {}", err),
-            );
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::to_value(error).unwrap()),
-            )
-                .into_response();
-        }
-    };
-
-    if !status.is_success() {
-        let error_message = response_body
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(|m| m.as_str())
-            .unwrap_or("Unknown error");
-
-        let error = ErrorResponse::new("transcription_error", status.as_str(), error_message);
-        return (
-            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            Json(serde_json::to_value(error).unwrap()),
-        )
-            .into_response();
-    }
-
-    let elapsed = start_time.elapsed();
-    tracing::info!(
-        "Audio transcription completed in {:?} by user {:?}",
-        elapsed,
-        user_context.user_id
-    );
-
-    (StatusCode::OK, Json(response_body)).into_response()
+    transcribe(state, headers, multipart, false).await
 }
 
 /// Generate speech from text
@@ -473,190 +376,64 @@ pub async fn audio_transcriptions(
 pub async fn text_to_speech(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<TextToSpeechRequest>,
+    Json(raw): Json<Value>,
 ) -> impl IntoResponse {
     let start_time = Instant::now();
-
-    // Extract user context from authentication
-    let user_context = match extract_user_context(&state, &headers).await {
-        Ok(Some(context)) => context,
-        Ok(None) => {
-            let error =
-                ErrorResponse::new("unauthorized", "UNAUTHORIZED", "Authentication required");
-            return (StatusCode::UNAUTHORIZED, Json(error)).into_response();
-        }
+    let user_context = match authorize(&state, &headers, "Text-to-speech").await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let request = match <TextToSpeechRequest as serde::Deserialize>::deserialize(&raw) {
+        Ok(r) => r,
         Err(err) => {
-            let error = ErrorResponse::new("auth_error", "UNAUTHORIZED", err.to_string());
-            return (StatusCode::UNAUTHORIZED, Json(error)).into_response();
+            return error_response(StatusCode::BAD_REQUEST, "invalid_request", err.to_string())
         }
     };
-
-    // Check permissions
-    if !user_context.has_permission(&Permission::ChatCompletions) {
-        let error = ErrorResponse::new(
-            "insufficient_permissions",
-            "FORBIDDEN",
-            "Text-to-speech permission required",
+    if request.input.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "input cannot be empty",
         );
-        return (StatusCode::FORBIDDEN, Json(error)).into_response();
     }
-
-    // Validate model
-    let valid_models = ["tts-1", "tts-1-hd", "openai/tts-1", "openai/tts-1-hd"];
-    if !valid_models
-        .iter()
-        .any(|m| request.model == *m || request.model.ends_with(m))
-    {
-        let error = ErrorResponse::new(
-            "invalid_model",
-            "BAD_REQUEST",
-            "Model must be one of: tts-1, tts-1-hd",
-        );
-        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-    }
-
-    // Validate voice
-    let valid_voices = ["alloy", "echo", "fable", "onyx", "nova", "shimmer"];
-    if !valid_voices.contains(&request.voice.as_str()) {
-        let error = ErrorResponse::new(
-            "invalid_voice",
-            "BAD_REQUEST",
-            format!("Voice must be one of: {:?}", valid_voices),
-        );
-        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-    }
-
-    // Validate response format
-    let valid_formats = ["mp3", "opus", "aac", "flac", "wav", "pcm"];
-    if !valid_formats.contains(&request.response_format.as_str()) {
-        let error = ErrorResponse::new(
-            "invalid_format",
-            "BAD_REQUEST",
-            format!("Response format must be one of: {:?}", valid_formats),
-        );
-        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-    }
-
-    // Validate speed
-    if request.speed < 0.25 || request.speed > 4.0 {
-        let error = ErrorResponse::new(
-            "invalid_speed",
-            "BAD_REQUEST",
-            "Speed must be between 0.25 and 4.0",
-        );
-        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-    }
-
-    // Validate input length
-    if request.input.len() > 4096 {
-        let error = ErrorResponse::new(
-            "input_too_long",
-            "BAD_REQUEST",
-            "Input text must be 4096 characters or less",
-        );
-        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-    }
-
-    // Get API key
-    let api_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
-    if api_key.is_empty() {
-        let error = ErrorResponse::new(
-            "configuration_error",
-            "INTERNAL_SERVER_ERROR",
-            "OpenAI API key not configured",
-        );
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
-    }
-
-    let client = reqwest::Client::new();
-    let model = request.model.trim_start_matches("openai/");
-
-    let body = serde_json::json!({
-        "model": model,
-        "input": request.input,
-        "voice": request.voice,
-        "response_format": request.response_format,
-        "speed": request.speed,
-    });
-
-    let response = client
-        .post("https://api.openai.com/v1/audio/speech")
-        .header("Authorization", format!("Bearer {}", api_key))
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
+    let model_name = match resolve_model(&state, &request.model) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    // Every OpenAI parameter the client sent goes upstream; the deployment
+    // sets the model.
+    let params: HashMap<String, Value> = raw
+        .as_object()
+        .map(|o| {
+            o.iter()
+                .filter(|(k, v)| k.as_str() != "model" && is_forwardable_param(k, v))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let result = state
+        .router
+        .execute_with_retries(&model_name, None, |provider| {
+            let params = params.clone();
+            async move { provider.audio_speech(params).await }
+        })
         .await;
-
-    let response = match response {
-        Ok(resp) => resp,
-        Err(err) => {
-            tracing::error!("Failed to call OpenAI TTS API: {}", err);
-            let error = ErrorResponse::new(
-                "provider_error",
-                "INTERNAL_SERVER_ERROR",
-                format!("Failed to generate speech: {}", err),
+    match result {
+        Ok((raw, route)) => {
+            tracing::info!(
+                "Text-to-speech completed in {:?} for {} characters via {} by user {:?}",
+                start_time.elapsed(),
+                request.input.len(),
+                route.provider.get_provider_name(),
+                user_context.user_id
             );
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
+            raw_response(raw)
         }
-    };
-
-    let status = response.status();
-
-    if !status.is_success() {
-        let error_body: Value = response.json().await.unwrap_or(serde_json::json!({}));
-        let error_message = error_body
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(|m| m.as_str())
-            .unwrap_or("Unknown error");
-
-        let error = ErrorResponse::new("tts_error", status.as_str(), error_message);
-        return (
-            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            Json(error),
-        )
-            .into_response();
+        Err(err) => {
+            tracing::warn!("Text-to-speech failed for {}: {:#}", model_name, err);
+            provider_failure(&err)
+        }
     }
-
-    // Get audio bytes
-    let audio_bytes = match response.bytes().await {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            tracing::error!("Failed to read audio response: {}", err);
-            let error = ErrorResponse::new(
-                "read_error",
-                "INTERNAL_SERVER_ERROR",
-                format!("Failed to read audio: {}", err),
-            );
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
-        }
-    };
-
-    let elapsed = start_time.elapsed();
-    tracing::info!(
-        "Text-to-speech completed in {:?} for {} characters by user {:?}",
-        elapsed,
-        request.input.len(),
-        user_context.user_id
-    );
-
-    // Determine content type based on format
-    let content_type = match request.response_format.as_str() {
-        "mp3" => "audio/mpeg",
-        "opus" => "audio/opus",
-        "aac" => "audio/aac",
-        "flac" => "audio/flac",
-        "wav" => "audio/wav",
-        "pcm" => "audio/pcm",
-        _ => "audio/mpeg",
-    };
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, content_type)
-        .body(Body::from(audio_bytes))
-        .unwrap()
-        .into_response()
 }
 
 /// Translate audio to English
@@ -681,247 +458,7 @@ pub async fn text_to_speech(
 pub async fn audio_translations(
     State(state): State<AppState>,
     headers: HeaderMap,
-    mut multipart: Multipart,
+    multipart: Multipart,
 ) -> impl IntoResponse {
-    let start_time = Instant::now();
-
-    // Extract user context from authentication
-    let user_context = match extract_user_context(&state, &headers).await {
-        Ok(Some(context)) => context,
-        Ok(None) => {
-            let error =
-                ErrorResponse::new("unauthorized", "UNAUTHORIZED", "Authentication required");
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::to_value(error).unwrap()),
-            )
-                .into_response();
-        }
-        Err(err) => {
-            let error = ErrorResponse::new("auth_error", "UNAUTHORIZED", err.to_string());
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::to_value(error).unwrap()),
-            )
-                .into_response();
-        }
-    };
-
-    // Check permissions
-    if !user_context.has_permission(&Permission::ChatCompletions) {
-        let error = ErrorResponse::new(
-            "insufficient_permissions",
-            "FORBIDDEN",
-            "Audio translation permission required",
-        );
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::to_value(error).unwrap()),
-        )
-            .into_response();
-    }
-
-    let mut model: Option<String> = None;
-    let mut prompt: Option<String> = None;
-    let mut response_format: Option<String> = None;
-    let mut temperature: Option<f64> = None;
-    let mut audio_filename = "audio.wav".to_string();
-    let mut audio_bytes: Option<Vec<u8>> = None;
-
-    loop {
-        let maybe_field = match multipart.next_field().await {
-            Ok(field) => field,
-            Err(err) => {
-                let error = ErrorResponse::new(
-                    "invalid_multipart",
-                    "BAD_REQUEST",
-                    format!("Invalid multipart form data: {}", err),
-                );
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::to_value(error).unwrap()),
-                )
-                    .into_response();
-            }
-        };
-
-        let Some(field) = maybe_field else {
-            break;
-        };
-
-        let name = field.name().unwrap_or_default().to_string();
-        match name.as_str() {
-            "file" => {
-                if let Some(filename) = field.file_name() {
-                    audio_filename = filename.to_string();
-                }
-                match field.bytes().await {
-                    Ok(bytes) => audio_bytes = Some(bytes.to_vec()),
-                    Err(err) => {
-                        let error = ErrorResponse::new(
-                            "invalid_file",
-                            "BAD_REQUEST",
-                            format!("Failed to read uploaded file: {}", err),
-                        );
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(serde_json::to_value(error).unwrap()),
-                        )
-                            .into_response();
-                    }
-                }
-            }
-            "model" => {
-                if let Ok(value) = field.text().await {
-                    model = Some(value);
-                }
-            }
-            "prompt" => {
-                if let Ok(value) = field.text().await {
-                    prompt = Some(value);
-                }
-            }
-            "response_format" => {
-                if let Ok(value) = field.text().await {
-                    response_format = Some(value);
-                }
-            }
-            "temperature" => {
-                if let Ok(value) = field.text().await {
-                    temperature = value.parse::<f64>().ok();
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let model = model.unwrap_or_else(|| "whisper-1".to_string());
-    let Some(audio_bytes) = audio_bytes else {
-        let error = ErrorResponse::new(
-            "invalid_file",
-            "BAD_REQUEST",
-            "Missing required field: file",
-        );
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::to_value(error).unwrap()),
-        )
-            .into_response();
-    };
-
-    // Validate model
-    if model != "whisper-1" && model != "openai/whisper-1" {
-        let error = ErrorResponse::new(
-            "invalid_model",
-            "BAD_REQUEST",
-            "Only whisper-1 model is supported for translations",
-        );
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::to_value(error).unwrap()),
-        )
-            .into_response();
-    }
-
-    // Get API key
-    let api_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
-    if api_key.is_empty() {
-        let error = ErrorResponse::new(
-            "configuration_error",
-            "INTERNAL_SERVER_ERROR",
-            "OpenAI API key not configured",
-        );
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::to_value(error).unwrap()),
-        )
-            .into_response();
-    }
-
-    // Build multipart form
-    let client = reqwest::Client::new();
-    let file_part = reqwest::multipart::Part::bytes(audio_bytes)
-        .file_name(audio_filename)
-        .mime_str("application/octet-stream")
-        .unwrap();
-
-    let mut form = reqwest::multipart::Form::new()
-        .part("file", file_part)
-        .text("model", "whisper-1");
-
-    if let Some(prompt) = &prompt {
-        form = form.text("prompt", prompt.clone());
-    }
-    if let Some(response_format) = &response_format {
-        form = form.text("response_format", response_format.clone());
-    }
-    if let Some(temp) = temperature {
-        form = form.text("temperature", temp.to_string());
-    }
-
-    let response = client
-        .post("https://api.openai.com/v1/audio/translations")
-        .header("Authorization", format!("Bearer {}", api_key))
-        .multipart(form)
-        .send()
-        .await;
-
-    let response = match response {
-        Ok(resp) => resp,
-        Err(err) => {
-            tracing::error!("Failed to call OpenAI translation API: {}", err);
-            let error = ErrorResponse::new(
-                "provider_error",
-                "INTERNAL_SERVER_ERROR",
-                format!("Failed to translate audio: {}", err),
-            );
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::to_value(error).unwrap()),
-            )
-                .into_response();
-        }
-    };
-
-    let status = response.status();
-    let response_body: Value = match response.json().await {
-        Ok(body) => body,
-        Err(err) => {
-            tracing::error!("Failed to parse OpenAI response: {}", err);
-            let error = ErrorResponse::new(
-                "parse_error",
-                "INTERNAL_SERVER_ERROR",
-                format!("Failed to parse response: {}", err),
-            );
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::to_value(error).unwrap()),
-            )
-                .into_response();
-        }
-    };
-
-    if !status.is_success() {
-        let error_message = response_body
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(|m| m.as_str())
-            .unwrap_or("Unknown error");
-
-        let error = ErrorResponse::new("translation_error", status.as_str(), error_message);
-        return (
-            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            Json(serde_json::to_value(error).unwrap()),
-        )
-            .into_response();
-    }
-
-    let elapsed = start_time.elapsed();
-    tracing::info!(
-        "Audio translation completed in {:?} by user {:?}",
-        elapsed,
-        user_context.user_id
-    );
-
-    (StatusCode::OK, Json(response_body)).into_response()
+    transcribe(state, headers, multipart, true).await
 }

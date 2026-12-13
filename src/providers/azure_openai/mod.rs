@@ -1,58 +1,60 @@
-//! Azure OpenAI provider implementation
+//! Azure OpenAI provider.
 //!
-//! Supports Azure OpenAI Service deployments with proper endpoint formatting
-//! and API versioning.
+//! `azure/<deployment>` calls
+//! `{api_base}/openai/deployments/{deployment}/{chat/completions|embeddings|images/generations|...}?api-version=...`
+//! with the `api-key` header, or `Authorization: Bearer` when an Entra ID
+//! token (`azure_ad_token` / `AZURE_AD_TOKEN`) is configured instead of a key.
+//! Request and response bodies are OpenAI's.
+//! Reference: <https://learn.microsoft.com/azure/ai-services/openai/reference>.
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use reqwest::{Client, ClientBuilder};
+use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::time::Duration;
 
-use crate::providers::{openai_models::ChatCompletionRequest, ProviderTrait};
+use crate::providers::helpers::{
+    openai_audio_form, openai_chat_body, openai_embedding_body, openai_model_body, send_checked,
+    send_json, send_raw, RequestOptions,
+};
+use crate::providers::registry::ProviderConfig;
+use crate::providers::{http_client, AudioFile, ProviderTrait, RawResponse};
+
+/// API version used when neither the deployment nor AZURE_API_VERSION sets
+/// one (LiteLLM's `AZURE_DEFAULT_API_VERSION`, litellm/__init__.py, 2026-12).
+pub const AZURE_DEFAULT_API_VERSION: &str = "2025-02-01-preview";
+
+#[derive(Debug, Clone)]
+enum AzureAuth {
+    ApiKey(String),
+    Bearer(String),
+}
 
 /// Azure OpenAI provider client
 pub struct AzureOpenAIProvider {
-    client: Client,
-    api_key: String,
+    client: &'static Client,
+    auth: AzureAuth,
     api_base: String,
     deployment_name: String,
     api_version: String,
+    opts: RequestOptions,
 }
 
 impl AzureOpenAIProvider {
-    /// Create a new Azure OpenAI provider client
-    ///
-    /// # Arguments
-    /// * `api_key` - Azure OpenAI API key
-    /// * `api_base` - Azure resource endpoint (e.g., "https://my-resource.openai.azure.com")
-    /// * `deployment_name` - The deployment name in Azure
-    /// * `api_version` - API version (e.g., "2024-02-15-preview")
+    /// Create a client for `deployment_name` at `api_base` with an `api-key`.
     pub fn new(
         api_key: String,
         api_base: String,
         deployment_name: String,
         api_version: Option<String>,
     ) -> Self {
-        let client = ClientBuilder::new()
-            .pool_max_idle_per_host(10)
-            .timeout(Duration::from_secs(60))
-            .build()
-            .expect("Failed to create HTTP client");
-
-        // Default API version if not specified
-        let api_version = api_version.unwrap_or_else(|| "2024-02-15-preview".to_string());
-
-        // Ensure api_base doesn't have trailing slash
-        let api_base = api_base.trim_end_matches('/').to_string();
-
         Self {
-            client,
-            api_key,
-            api_base,
+            client: http_client::get_client(),
+            auth: AzureAuth::ApiKey(api_key),
+            api_base: api_base.trim_end_matches('/').to_string(),
             deployment_name,
-            api_version,
+            api_version: api_version.unwrap_or_else(|| AZURE_DEFAULT_API_VERSION.to_string()),
+            opts: RequestOptions::default(),
         }
     }
 
@@ -63,115 +65,77 @@ impl AzureOpenAIProvider {
         api_base: String,
         api_version: Option<String>,
     ) -> Result<Self> {
-        // Extract deployment name from model string
-        // Format: "azure/deployment-name" or just "deployment-name"
-        let deployment_name = if model.starts_with("azure/") {
-            model.strip_prefix("azure/").unwrap_or(model)
-        } else {
-            model
+        let deployment =
+            crate::providers::helpers::parse_model_id(model, &["azure/", "azure_openai/"]);
+        Ok(Self::new(api_key, api_base, deployment, api_version))
+    }
+
+    /// Create a provider for a deployment.
+    pub fn from_config(cfg: &ProviderConfig) -> Result<Self> {
+        let api_base = cfg
+            .api_base
+            .clone()
+            .filter(|b| !b.is_empty())
+            .ok_or_else(|| anyhow!("api_base required for Azure OpenAI (or AZURE_API_BASE)"))?;
+        let auth = match (
+            cfg.api_key.clone().filter(|k| !k.is_empty()),
+            cfg.azure_ad_token.clone(),
+        ) {
+            (Some(key), _) => AzureAuth::ApiKey(key),
+            (None, Some(token)) => AzureAuth::Bearer(token),
+            (None, None) => {
+                return Err(anyhow!(
+                    "Azure OpenAI needs api_key (AZURE_API_KEY) or azure_ad_token (AZURE_AD_TOKEN)"
+                ))
+            }
         };
-
-        Ok(Self::new(
-            api_key,
-            api_base,
-            deployment_name.to_string(),
+        let api_version = cfg
+            .api_version
+            .clone()
+            .or_else(|| cfg.param_str("api_version"))
+            .unwrap_or_else(|| AZURE_DEFAULT_API_VERSION.to_string());
+        Ok(Self {
+            client: http_client::get_client(),
+            auth,
+            api_base: api_base.trim_end_matches('/').to_string(),
+            deployment_name: crate::providers::helpers::parse_model_id(
+                &cfg.model,
+                &["azure/", "azure_openai/"],
+            ),
             api_version,
-        ))
+            opts: RequestOptions::from_config(cfg),
+        })
     }
 
-    /// Get the chat completions endpoint URL
-    fn get_chat_completions_url(&self) -> String {
+    /// The deployment URL for an operation (`chat/completions`, `embeddings`, ...).
+    pub fn url(&self, operation: &str) -> String {
         format!(
-            "{}/openai/deployments/{}/chat/completions?api-version={}",
-            self.api_base, self.deployment_name, self.api_version
+            "{}/openai/deployments/{}/{}?api-version={}",
+            self.api_base, self.deployment_name, operation, self.api_version
         )
     }
 
-    /// Get the embeddings endpoint URL
-    fn get_embeddings_url(&self) -> String {
-        format!(
-            "{}/openai/deployments/{}/embeddings?api-version={}",
-            self.api_base, self.deployment_name, self.api_version
-        )
+    /// Apply Azure auth to a request.
+    pub fn authorize(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.auth {
+            AzureAuth::ApiKey(k) => builder.header("api-key", k),
+            AzureAuth::Bearer(t) => builder.bearer_auth(t),
+        }
     }
 
-    /// Make a chat completion request
-    pub async fn chat_completion_internal(&self, request: ChatCompletionRequest) -> Result<Value> {
-        let url = self.get_chat_completions_url();
-
-        let response = self
-            .client
-            .post(&url)
-            .header("api-key", &self.api_key)
-            .header("Content-Type", "application/json")
-            .json(&request)
-            .send()
-            .await
-            .context("Failed to send chat completion request to Azure OpenAI")?;
-
-        let status = response.status();
-        let response_bytes = response
-            .bytes()
-            .await
-            .context("Failed to read response bytes from Azure OpenAI")?;
-
-        if !status.is_success() {
-            let error_text = String::from_utf8_lossy(&response_bytes);
-            return Err(anyhow::anyhow!(
-                "Azure OpenAI API request failed with status {}: {}",
-                status,
-                error_text
-            ));
-        }
-
-        let chat_response: Value = serde_json::from_slice(&response_bytes)
-            .context("Failed to parse chat completion response from Azure OpenAI")?;
-
-        Ok(chat_response)
+    fn post(&self, operation: &str, body: &Value) -> reqwest::RequestBuilder {
+        self.authorize(self.client.post(self.url(operation)))
+            .json(body)
     }
 
-    /// Create embeddings
-    pub async fn create_embeddings(
-        &self,
-        input: Vec<String>,
-        model: Option<&str>,
-    ) -> Result<Value> {
-        let url = self.get_embeddings_url();
+    /// Per-deployment request options.
+    pub fn request_options(&self) -> &RequestOptions {
+        &self.opts
+    }
 
-        let request = json!({
-            "input": input,
-            "model": model.unwrap_or("text-embedding-ada-002")
-        });
-
-        let response = self
-            .client
-            .post(&url)
-            .header("api-key", &self.api_key)
-            .header("Content-Type", "application/json")
-            .json(&request)
-            .send()
-            .await
-            .context("Failed to send embeddings request to Azure OpenAI")?;
-
-        let status = response.status();
-        let response_bytes = response
-            .bytes()
-            .await
-            .context("Failed to read embeddings response from Azure OpenAI")?;
-
-        if !status.is_success() {
-            let error_text = String::from_utf8_lossy(&response_bytes);
-            return Err(anyhow::anyhow!(
-                "Azure OpenAI embeddings request failed with status {}: {}",
-                status,
-                error_text
-            ));
-        }
-
-        let embeddings_response: Value = serde_json::from_slice(&response_bytes)
-            .context("Failed to parse embeddings response from Azure OpenAI")?;
-
-        Ok(embeddings_response)
+    /// The deployment name.
+    pub fn deployment(&self) -> &str {
+        &self.deployment_name
     }
 }
 
@@ -182,51 +146,13 @@ impl ProviderTrait for AzureOpenAIProvider {
         messages: Value,
         params: HashMap<String, Value>,
     ) -> Result<Value> {
-        // Convert to ChatCompletionRequest format
-        let mut request = ChatCompletionRequest {
-            model: self.deployment_name.clone(), // Use deployment name as model
-            messages: serde_json::from_value(messages)?,
-            temperature: params
-                .get("temperature")
-                .and_then(|v| v.as_f64().map(|f| f as f32)),
-            top_p: params
-                .get("top_p")
-                .and_then(|v| v.as_f64().map(|f| f as f32)),
-            n: params.get("n").and_then(|v| v.as_u64().map(|n| n as u32)),
-            stream: Some(false),
-            stop: params
-                .get("stop")
-                .and_then(|v| serde_json::from_value(v.clone()).ok()),
-            max_tokens: params
-                .get("max_tokens")
-                .and_then(|v| v.as_u64().map(|n| n as u32)),
-            presence_penalty: params
-                .get("presence_penalty")
-                .and_then(|v| v.as_f64().map(|f| f as f32)),
-            frequency_penalty: params
-                .get("frequency_penalty")
-                .and_then(|v| v.as_f64().map(|f| f as f32)),
-            logit_bias: params
-                .get("logit_bias")
-                .and_then(|v| serde_json::from_value(v.clone()).ok()),
-            user: params
-                .get("user")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            tools: params
-                .get("tools")
-                .and_then(|v| serde_json::from_value(v.clone()).ok()),
-            tool_choice: params
-                .get("tool_choice")
-                .and_then(|v| serde_json::from_value(v.clone()).ok()),
-            parallel_tool_calls: params.get("parallel_tool_calls").and_then(|v| v.as_bool()),
-            extra_params: params.clone(),
-        };
-
-        // Ensure streaming is disabled
-        request.stream = Some(false);
-
-        self.chat_completion_internal(request).await
+        let body = openai_chat_body(&self.deployment_name, messages, &params, false);
+        send_json(
+            self.post("chat/completions", &body),
+            &self.opts,
+            "azure_openai",
+        )
+        .await
     }
 
     async fn chat_completion_stream(
@@ -234,83 +160,59 @@ impl ProviderTrait for AzureOpenAIProvider {
         messages: Value,
         params: HashMap<String, Value>,
     ) -> Result<Option<reqwest::Response>> {
-        let request = ChatCompletionRequest {
-            model: self.deployment_name.clone(),
-            messages: serde_json::from_value(messages)?,
-            temperature: params
-                .get("temperature")
-                .and_then(|v| v.as_f64().map(|f| f as f32)),
-            top_p: params
-                .get("top_p")
-                .and_then(|v| v.as_f64().map(|f| f as f32)),
-            n: params.get("n").and_then(|v| v.as_u64().map(|n| n as u32)),
-            stream: Some(true),
-            stop: params
-                .get("stop")
-                .and_then(|v| serde_json::from_value(v.clone()).ok()),
-            max_tokens: params
-                .get("max_tokens")
-                .and_then(|v| v.as_u64().map(|n| n as u32)),
-            presence_penalty: params
-                .get("presence_penalty")
-                .and_then(|v| v.as_f64().map(|f| f as f32)),
-            frequency_penalty: params
-                .get("frequency_penalty")
-                .and_then(|v| v.as_f64().map(|f| f as f32)),
-            logit_bias: params
-                .get("logit_bias")
-                .and_then(|v| serde_json::from_value(v.clone()).ok()),
-            user: params
-                .get("user")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            tools: params
-                .get("tools")
-                .and_then(|v| serde_json::from_value(v.clone()).ok()),
-            tool_choice: params
-                .get("tool_choice")
-                .and_then(|v| serde_json::from_value(v.clone()).ok()),
-            parallel_tool_calls: params.get("parallel_tool_calls").and_then(|v| v.as_bool()),
-            extra_params: params.clone(),
-        };
-
-        let url = self.get_chat_completions_url();
-
-        let response = self
-            .client
-            .post(&url)
-            .header("api-key", &self.api_key)
-            .header("Content-Type", "application/json")
-            .json(&request)
-            .send()
-            .await
-            .context("Failed to send streaming chat completion request to Azure OpenAI")?;
-
-        if !response.status().is_success() {
-            return Err(anyhow::anyhow!(
-                "Azure OpenAI streaming request failed with status {}",
-                response.status()
-            ));
-        }
-
-        Ok(Some(response))
+        let body = openai_chat_body(&self.deployment_name, messages, &params, true);
+        send_checked(
+            self.post("chat/completions", &body),
+            &self.opts,
+            "azure_openai",
+            true,
+        )
+        .await
+        .map(Some)
     }
 
     async fn embedding(&self, input: Value, params: HashMap<String, Value>) -> Result<Value> {
-        let input_strings: Vec<String> = if let Some(s) = input.as_str() {
-            vec![s.to_string()]
+        let body = openai_embedding_body(&self.deployment_name, input, &params);
+        send_json(self.post("embeddings", &body), &self.opts, "azure_openai").await
+    }
+
+    async fn image_generation(&self, params: HashMap<String, Value>) -> Result<Value> {
+        let body = openai_model_body(&self.deployment_name, &params);
+        send_json(
+            self.post("images/generations", &body),
+            &self.opts,
+            "azure_openai",
+        )
+        .await
+    }
+
+    async fn audio_speech(&self, params: HashMap<String, Value>) -> Result<RawResponse> {
+        let body = openai_model_body(&self.deployment_name, &params);
+        send_raw(self.post("audio/speech", &body), &self.opts, "azure_openai").await
+    }
+
+    async fn audio_transcription(
+        &self,
+        translate: bool,
+        file: AudioFile,
+        fields: Vec<(String, String)>,
+    ) -> Result<RawResponse> {
+        let op = if translate {
+            "audio/translations"
         } else {
-            serde_json::from_value(input)?
+            "audio/transcriptions"
         };
-
-        let model = params.get("model").and_then(|v| v.as_str());
-
-        self.create_embeddings(input_strings, model).await
+        let form = openai_audio_form(&self.deployment_name, file, fields)?;
+        send_raw(
+            self.authorize(self.client.post(self.url(op)))
+                .multipart(form),
+            &self.opts,
+            "azure_openai",
+        )
+        .await
     }
 
     async fn list_models(&self) -> Result<Value> {
-        // Azure OpenAI doesn't have a list models endpoint like OpenAI
-        // Return information about this deployment
         Ok(json!({
             "object": "list",
             "data": [{
@@ -347,44 +249,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_from_model_string() {
-        let provider = AzureOpenAIProvider::from_model_string(
-            "azure/gpt-4-deployment",
-            "test-key".to_string(),
-            "https://test.openai.azure.com".to_string(),
-            Some("2024-02-15-preview".to_string()),
+    fn urls_and_default_version() {
+        let p = AzureOpenAIProvider::from_model_string(
+            "azure/gpt-4o-prod",
+            "k".into(),
+            "https://myresource.openai.azure.com/".into(),
+            None,
         )
         .unwrap();
-
-        assert_eq!(provider.deployment_name, "gpt-4-deployment");
-        assert_eq!(provider.api_version, "2024-02-15-preview");
-    }
-
-    #[test]
-    fn test_url_construction() {
-        let provider = AzureOpenAIProvider::new(
-            "test-key".to_string(),
-            "https://myresource.openai.azure.com".to_string(),
-            "gpt-4-turbo".to_string(),
-            Some("2024-02-15-preview".to_string()),
-        );
-
-        let url = provider.get_chat_completions_url();
         assert_eq!(
-            url,
-            "https://myresource.openai.azure.com/openai/deployments/gpt-4-turbo/chat/completions?api-version=2024-02-15-preview"
+            p.url("chat/completions"),
+            format!("https://myresource.openai.azure.com/openai/deployments/gpt-4o-prod/chat/completions?api-version={AZURE_DEFAULT_API_VERSION}")
         );
     }
 
     #[test]
-    fn test_trailing_slash_removal() {
-        let provider = AzureOpenAIProvider::new(
-            "test-key".to_string(),
-            "https://myresource.openai.azure.com/".to_string(),
-            "gpt-4".to_string(),
-            None,
-        );
-
-        assert_eq!(provider.api_base, "https://myresource.openai.azure.com");
+    fn ad_token_when_no_key() {
+        let mut cfg = ProviderConfig::for_model("azure/d");
+        cfg.api_base = Some("https://r.openai.azure.com".into());
+        cfg.azure_ad_token = Some("tok".into());
+        let p = AzureOpenAIProvider::from_config(&cfg).unwrap();
+        assert!(matches!(p.auth, AzureAuth::Bearer(_)));
+        cfg.azure_ad_token = None;
+        assert!(AzureOpenAIProvider::from_config(&cfg).is_err());
     }
 }
