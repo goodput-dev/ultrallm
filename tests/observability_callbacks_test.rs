@@ -98,6 +98,7 @@ struct AnyValue {
     #[prost(oneof = "any_value::Value", tags = "1, 2, 3, 4, 5")]
     value: Option<any_value::Value>,
 }
+#[allow(clippy::enum_variant_names)]
 mod any_value {
     #[derive(Clone, PartialEq, prost::Oneof)]
     pub enum Value {
@@ -371,6 +372,15 @@ async fn start_upstream() -> String {
 // Gateway
 // ---------------------------------------------------------------------------------------
 
+/// Random per-run password, so no credential is hard-coded in the test.
+fn random_password() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
 fn random_secret(prefix: &str) -> String {
     format!(
         "{prefix}-{}{}",
@@ -454,7 +464,7 @@ async fn start_gateway(
         .register(
             "obs@example.com".into(),
             "obs".into(),
-            random_secret("pw"),
+            random_password(),
             false,
         )
         .await
@@ -656,7 +666,7 @@ async fn litellm_callback_lists_drive_otel_lmstore_langfuse_and_prometheus() {
         .iter()
         .find(|s| {
             s.status_code == 0
-                && s.attrs.get("gen_ai.request.stream").is_none()
+                && !s.attrs.contains_key("gen_ai.request.stream")
                 && s.attrs["gen_ai.operation.name"] == "chat"
         })
         .expect("non-streaming chat span");
