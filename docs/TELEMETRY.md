@@ -222,6 +222,34 @@ export OTEL_EXPORTER_OTLP_HEADERS="x-honeycomb-team=YOUR_KEY"
 It uses only OTLP; there is no other LMStore API. `otel` and `lmstore` can run at the
 same time with different endpoints.
 
+LMStore's `gen-ai-semconv` profile maps these spans with no extra setup: each
+successful model call is stored with `agent.event.kind = "llm_call"`, the model,
+token counts and `agent.cost.usd`. Failed requests arrive as error spans. To try it
+locally (LMStore 0.2.0 or later):
+
+```bash
+lmstore server --ingest-key default=lms_ingest_dev ...   # OTLP/HTTP on :4318
+export LMSTORE_ENDPOINT=http://localhost:4318
+export LMSTORE_API_KEY=lms_ingest_dev
+export OTEL_SERVICE_NAME=ultrallm
+ultrallm server --config config.yaml   # success_callback/failure_callback: ["lmstore"]
+```
+
+Then, in LMStore:
+
+```lmql
+from spans()
+| where span.attributes.agent.event.kind = "llm_call"
+| summarize calls = count(),
+    input = sum(span.attributes.gen_ai.usage.input_tokens),
+    output = sum(span.attributes.gen_ai.usage.output_tokens),
+    cost = sum(span.attributes.agent.cost.usd)
+  by span.resource.service_name, span.attributes.gen_ai.request.model
+```
+
+`gen_ai.request.model` is the `model_name` the client asked for; cost is computed for
+the deployment that served the request (its `litellm_params.model` and cost overrides).
+
 ### `langfuse`
 
 Reads LiteLLM's variables: `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST`

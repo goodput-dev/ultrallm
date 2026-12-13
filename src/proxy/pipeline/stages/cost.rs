@@ -25,15 +25,11 @@ impl PipelineStage for CostCalculateStage {
         // per-deployment cost overrides), not the user-facing model_name, using the
         // full usage object so cached and reasoning tokens get their own rates.
         let deployment = ctx.deployment_id.as_deref().and_then(|id| {
-            state.router.models().iter().find(|d| {
-                let key = format!(
-                    "{}:{}:{}",
-                    d.model_name,
-                    d.litellm_params.model,
-                    d.litellm_params.api_base.as_deref().unwrap_or("default")
-                );
-                key == id
-            })
+            state
+                .router
+                .models()
+                .iter()
+                .find(|d| crate::proxy::router::ModelRouter::deployment_id_of(d) == id)
         });
         let usage = ctx.response.as_ref().and_then(|r| r.get("usage")).cloned();
 

@@ -15,6 +15,7 @@ use futures_util::StreamExt;
 use serde_json::Value;
 
 use super::{ObservabilityHub, RequestEvent};
+use crate::proxy::config::ModelConfig;
 use crate::proxy::cost::CostService;
 
 /// Cap on streamed text kept for callbacks.
@@ -23,6 +24,11 @@ const MAX_CAPTURED_TEXT: usize = 64 * 1024;
 struct Tap {
     hub: Arc<ObservabilityHub>,
     cost: Option<Arc<CostService>>,
+    /// The deployment that served the stream: priced by its `litellm_params.model` and
+    /// cost overrides, not by the user-facing model alias.
+    deployment: Option<ModelConfig>,
+    /// The last `usage` object seen in the stream.
+    usage: Option<Value>,
     event: Option<RequestEvent>,
     started: Instant,
     line_buf: String,
@@ -50,6 +56,9 @@ impl Tap {
             }
             if let Ok(chunk) = serde_json::from_str::<Value>(data) {
                 Self::apply_chunk(ev, &mut self.text, &chunk);
+                if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
+                    self.usage = Some(usage.clone());
+                }
             }
         }
     }
@@ -116,6 +125,13 @@ impl Drop for Tap {
         }
         let hub = self.hub.clone();
         let cost = self.cost.clone();
+        if ev.cost_usd.is_none() {
+            if let (Some(cost), Some(deployment), Some(usage)) =
+                (cost.as_ref(), self.deployment.as_ref(), self.usage.as_ref())
+            {
+                ev.cost_usd = Some(cost.cost_for_deployment(deployment, usage));
+            }
+        }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -145,11 +161,13 @@ impl Drop for Tap {
 }
 
 /// Wrap a streaming response so `event` is completed from the stream and emitted when it
-/// ends. `started` is when the request arrived (for time to first token).
+/// ends. `started` is when the request arrived (for time to first token). With
+/// `deployment`, cost is computed for that deployment's model and overrides.
 pub fn tap_sse_response(
     response: Response,
     hub: Arc<ObservabilityHub>,
     cost: Option<Arc<CostService>>,
+    deployment: Option<ModelConfig>,
     mut event: RequestEvent,
     started: Instant,
 ) -> Response {
@@ -158,6 +176,8 @@ pub fn tap_sse_response(
     let mut tap = Tap {
         hub,
         cost,
+        deployment,
+        usage: None,
         event: Some(event),
         started,
         line_buf: String::new(),

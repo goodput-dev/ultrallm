@@ -969,3 +969,73 @@ async fn failure_callback_only_fires_on_failures() {
     assert_eq!(spans[0].status_code, 2);
     assert_eq!(spans[0].attrs["gen_ai.request.model"], "bad");
 }
+
+/// A streamed response is priced by the deployment's `litellm_params.model`, not by the
+/// model alias the client asked for (`mini` here, which is not in the cost map).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streamed_cost_uses_the_deployment_model_not_the_alias() {
+    shared_env();
+    let upstream = start_upstream().await;
+    let (collector_url, collector) = start_collector().await;
+    let upstream_for_model = upstream.clone();
+
+    let gw = start_gateway(&upstream, "drop_params: true\n", move |config| {
+        let section: ultrallm::proxy::config::CallbacksConfig = serde_saphyr::from_str(&format!(
+            "opentelemetry:\n  enabled: false\n  exporter: http/json\n  endpoint: {collector_url}\n"
+        ))
+        .unwrap();
+        config.callbacks = Some(section);
+        config.litellm_settings.as_mut().unwrap().success_callback = Some(vec!["otel".to_string()]);
+        let alias: Vec<ModelConfig> = serde_saphyr::from_str(&format!(
+            "- model_name: mini\n  litellm_params:\n    model: openai/gpt-4o-mini\n    api_base: {upstream_for_model}/v1\n    api_key: {}\n",
+            random_secret("sk-upstream")
+        ))
+        .unwrap();
+        config.model_list.extend(alias);
+    })
+    .await;
+
+    for stream in [false, true] {
+        let (status, body) = gw
+            .post("/v1/chat/completions", &gw.master_key, chat("mini", stream))
+            .await;
+        assert_eq!(status, 200, "{body}");
+    }
+
+    let spans = wait_for("two spans", || {
+        let spans: Vec<GotSpan> = collector
+            .take_all()
+            .iter()
+            .flat_map(|(_, b)| decode_json(b))
+            .collect();
+        (spans.len() >= 2).then_some(spans)
+    })
+    .await;
+    let price = |usage: Value| {
+        ultrallm::proxy::cost::model_map::cost_for_usage(
+            "openai/gpt-4o-mini",
+            &usage,
+            &Default::default(),
+        )
+    };
+    let streamed = spans
+        .iter()
+        .find(|s| s.attrs.get("gen_ai.request.stream") == Some(&json!(true)))
+        .expect("streaming span");
+    assert_eq!(streamed.attrs["gen_ai.request.model"], "mini");
+    let want = price(json!({"prompt_tokens": 9, "completion_tokens": 2}));
+    assert!(want > 0.0);
+    let got = streamed.attrs["agent.cost.usd"].as_f64().unwrap();
+    assert!(
+        (got - want).abs() < 1e-12,
+        "streamed cost {got}, want {want}"
+    );
+
+    let plain = spans
+        .iter()
+        .find(|s| !s.attrs.contains_key("gen_ai.request.stream"))
+        .expect("non-streaming span");
+    let want = price(json!({"prompt_tokens": 11, "completion_tokens": 7}));
+    let got = plain.attrs["agent.cost.usd"].as_f64().unwrap();
+    assert!((got - want).abs() < 1e-12, "cost {got}, want {want}");
+}
