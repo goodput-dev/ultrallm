@@ -15,11 +15,12 @@ pub mod server;
 pub use auth::{AuthConfig, OidcConfig, SamlConfig, SsoConfig};
 pub use database::{DatabaseConfig, PoolConfig};
 pub use features::{
-    CacheParams, CachingConfig, CallbacksConfig, DatadogConfig, GeneralSettings, GuardrailConfig,
-    GuardrailParams, LangSmithConfig, LangfuseConfig, LiteLLMSettings, MetricsConfig,
-    OTelCallbackConfig, OpenTelemetryConfig, PassThroughEndpoint, PluginsConfig, PrometheusConfig,
-    RateLimitConfig, RedisConfig, SecretProviderConfig, SecretRefreshConfig, SecretsConfig,
-    SemanticCachingConfig, SentryConfig, UserRateLimit, WebhookCallbackConfig, WebhookConfig,
+    CacheParams, CachingConfig, CallbacksConfig, DatadogConfig, ForwardHeaders, GeneralSettings,
+    GuardrailConfig, GuardrailParams, LangSmithConfig, LangfuseConfig, LiteLLMSettings,
+    MetricsConfig, OTelCallbackConfig, OpenTelemetryConfig, PassThroughEndpoint, PluginsConfig,
+    PrometheusConfig, RateLimitConfig, RedisConfig, SecretProviderConfig, SecretRefreshConfig,
+    SecretsConfig, SemanticCachingConfig, SentryConfig, UserRateLimit, WebhookCallbackConfig,
+    WebhookConfig,
 };
 pub use model::{
     AllowedFailsPolicy, EmbeddingConfigYaml, HybridEmbeddingConfigYaml, LiteLLMParams, ModelConfig,

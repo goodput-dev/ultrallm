@@ -140,6 +140,7 @@ ultrallm verify      # print supply-chain provenance and how to verify this buil
 | `/v1/images/generations`, `/v1/audio/*`, `/v1/files`, `/v1/batches` | OpenAI-compatible |
 | `GET /metrics` | Prometheus text format; see [TELEMETRY.md](TELEMETRY.md) |
 | `/admin/*` | Users, API keys, budgets, webhooks, logs (admin only) |
+| `/openai/*`, `/anthropic/*`, `/gemini/*`, `/cohere/*`, `/mistral/*` | Provider pass-through with the proxy's credentials; see [PASS_THROUGH.md](PASS_THROUGH.md) |
 | `/swagger-ui`, `/redoc` | Only when `server.enable_swagger` / `server.enable_redoc` is true |
 
 `/v1/responses` is stateless: `previous_response_id` and the stored-response routes
