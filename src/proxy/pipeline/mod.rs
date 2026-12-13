@@ -65,6 +65,19 @@ impl StageError {
                 e.body = Some(pe.openai_error_body());
                 e
             }
+            // Every deployment is cooling down or at its rpm/tpm limit: a rate limit,
+            // as on the streaming path and in LiteLLM, not a server error.
+            None if err.chain().any(|e| {
+                e.downcast_ref::<crate::proxy::router::NoDeploymentAvailable>()
+                    .is_some()
+            }) =>
+            {
+                Self::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_exceeded",
+                    err.to_string(),
+                )
+            }
             None => Self::internal_error(err.to_string()),
         }
     }
@@ -320,5 +333,28 @@ mod tests {
             }));
 
         assert_eq!(pipeline.stage_count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod stage_error_tests {
+    use super::*;
+
+    #[test]
+    fn no_deployment_available_is_a_429() {
+        let err: anyhow::Error = crate::proxy::router::NoDeploymentAvailable {
+            model: "gpt-4o".into(),
+            reason: "all 2 deployment(s) are at their rpm/tpm limit for this minute".into(),
+        }
+        .into();
+        let e = StageError::from_provider_failure(&err.context("routing failed"));
+        assert_eq!(e.status_code, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(e.error_code, "rate_limit_exceeded");
+
+        let other = anyhow::anyhow!("something else");
+        assert_eq!(
+            StageError::from_provider_failure(&other).status_code,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 }
