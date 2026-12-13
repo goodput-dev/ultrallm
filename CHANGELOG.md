@@ -7,6 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-13
+
+LiteLLM parity release. The row-by-row status is in `docs/LITELLM_PARITY.md`.
+
+### Added
+- **LiteLLM config, unchanged:** `os.environ/` (an unset variable becomes null),
+  `environment_variables`, `include`, `litellm_settings`, `router_settings` and
+  LiteLLM-format `fallbacks`, `default_fallbacks`, context-window and content-policy
+  fallbacks, `retry_policy` and `model_group_alias` (including hidden aliases). Keys
+  ultrallm doesn't act on are named in a startup warning (#26).
+- **Router with LiteLLM semantics:** `simple-shuffle` weighted by weight, rpm or tpm;
+  `least-busy`; usage-based and latency-based routing; per-deployment `rpm`/`tpm` and
+  `order`; wildcard deployments; cooldowns with `allowed_fails` and `cooldown_time`;
+  retries chosen by error kind (#29).
+- **Providers:**
+  - deployment settings and LiteLLM's provider environment variables (#28);
+  - Bedrock Converse and ConverseStream with SigV4 or Bedrock API keys; Azure OpenAI;
+    Cohere v2; native Ollama; Gemini (#31);
+  - Vertex AI with service-account and authorized-user credentials (#34);
+  - images and audio routed through `model_list` (#37);
+  - embeddings and rerank forward every parameter; Voyage, Jina and Together rerank;
+    `/rerank` and `/v2/rerank` (#38).
+- **Model cost map:** LiteLLM's `model_prices_and_context_window.json` (MIT) is built in,
+  with a sync script and per-deployment overrides. Also `/model/info`, `/v1/model/info`
+  and `/model_group/info` (#30).
+- **Governance:** enforced budgets with `budget_duration`; TPM, RPM, parallel-request and
+  per-model limits; model allow-lists on keys, teams, organisations and users;
+  `x-ratelimit-*` headers; LiteLLM's `/key/*`, `/team/*`, `/organization/*`, `/user/*`
+  and `/spend/*` APIs behind admin auth (#27).
+- **Guardrails:** LiteLLM's `guardrails:` config with `pre_call`, `during_call`,
+  `post_call` and `logging_only`. Built-in PII, prompt-injection, length, regex and
+  JSON-schema checks; Presidio, Lakera, OpenAI moderation and Azure content safety;
+  `/guardrails/list` (#32).
+- **Caching:** `litellm_settings.cache` / `cache_params` (local, Redis, S3, disk,
+  Redis and Qdrant semantic); streaming hits; per-request cache controls; working
+  `/cache/delete` (#39).
+- **Callbacks:**
+  - `success_callback` / `failure_callback` with an OTLP/HTTP exporter (GenAI semantic
+    conventions), Langfuse, an LMStore preset and LiteLLM-named Prometheus metrics (#35).
+- **APIs:** `/v1/responses` and `/v1/messages` on the server, streaming included (#33).
+  Provider pass-through routes, and custom `pass_through_endpoints` at their configured
+  path (#36).
+- **Tests:** provider conformance in CI against simllm (#52, #53).
+
+### Changed
+- Upstream HTTP statuses are passed through in the OpenAI error shape, and timeouts
+  return 408 (#28, #50).
+- There is no default per-key rate limit (v0.1.0 applied 60 RPM).
+- Guardrails don't run unless configured, and an unknown guardrail type stops startup.
+- A cache misconfiguration stops startup. `REDIS_URL` no longer turns caching on.
+
+### Fixed
+- OpenAI deployments sent `gpt-4o-mini` upstream whatever their model was (#5).
+- Key budgets were never enforced; pre-request estimates used a flat rate (#6).
+- Built-in guardrails blocked ordinary prompts and could not be turned off (#15).
+- Postgres migrations failed: multi-statement SQL now runs as raw SQL, and the
+  repositories cast to enum types the schema never created.
+- The Python and Node bindings build again (#2).
+
+## [0.1.0] - 2026-12-12
+
 ### Changed
 - The LiteLLM-compatible `/key/*`, `/user/*` and `/cache/delete` routes now require admin
   credentials, like their `/admin/*` equivalents. `POST /user/new` creates a user as an admin
@@ -60,7 +121,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Secure-by-default audit via `ultrallm doctor`; SSRF detection on provider `api_base`.
 - FIPS-140-3 validated crypto provider available via the `fips` build.
 
-## [0.1.0] - 2024-09-14
+## Pre-release history
 
 ### Added
 - Initial release of UltraLLM

@@ -1,6 +1,6 @@
 [package]
 name = "ultrallm-python"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Python bindings for UltraLLM - High-performance LLM provider access"
 license = "MIT"
