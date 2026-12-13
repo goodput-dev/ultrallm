@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::{
     body::{Body, Bytes},
+    extract::rejection::JsonRejection,
     extract::{Path, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -96,12 +97,20 @@ impl Inbound {
 }
 
 /// `POST /v1/responses`
-pub async fn responses(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn responses(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Response {
     handle(state, headers, body, Inbound::Responses).await
 }
 
 /// `POST /v1/messages`
-pub async fn messages(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Response {
     handle(state, headers, body, Inbound::Messages).await
 }
 
@@ -119,15 +128,17 @@ pub async fn stored_response(Path(params): Path<HashMap<String, String>>) -> Res
     )
 }
 
-async fn handle(state: AppState, headers: HeaderMap, body: Bytes, inbound: Inbound) -> Response {
-    let parsed: Value = match serde_json::from_slice(&body) {
-        Ok(value) => value,
-        Err(err) => {
-            return inbound.error(
-                StatusCode::BAD_REQUEST,
-                &format!("Invalid JSON body: {err}"),
-            )
-        }
+async fn handle(
+    state: AppState,
+    headers: HeaderMap,
+    body: Result<Json<Value>, JsonRejection>,
+    inbound: Inbound,
+) -> Response {
+    // The body is parsed by axum's JSON extractor; a rejection (bad JSON, wrong
+    // content type) is answered in the caller's API format.
+    let parsed = match body {
+        Ok(Json(value)) => value,
+        Err(rejection) => return inbound.error(rejection.status(), &rejection.body_text()),
     };
     let request = match inbound.to_chat(&parsed) {
         Ok(request) => request,

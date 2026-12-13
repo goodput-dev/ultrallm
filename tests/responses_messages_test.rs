@@ -550,3 +550,33 @@ async fn responses_is_stateless_and_says_so() {
     }
     assert!(h.captured().is_empty());
 }
+
+#[tokio::test]
+async fn invalid_json_is_rejected_in_each_format() {
+    let h = Harness::start().await;
+    let resp = h
+        .post("/v1/messages")
+        .header("x-api-key", &h.user_key)
+        .header("content-type", "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+
+    let resp = h
+        .post("/v1/responses")
+        .bearer_auth(&h.user_key)
+        .header("content-type", "application/json")
+        .body("[1, 2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(h.captured().is_empty());
+}
