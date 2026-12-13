@@ -71,6 +71,21 @@ These are read:
 - `environment_variables:` (exported before references resolve) and `include:` (paths
   relative to the config file)
 - `litellm_params.tags` (copied onto the deployment for tag routing)
+- Provider settings in `litellm_params` (`api_base`, `api_version`, `organization`,
+  `timeout`, `stream_timeout`, `extra_headers`, AWS, Vertex and Azure AD fields,
+  `custom_llm_provider`) and LiteLLM's provider environment variables (`OPENAI_API_KEY`,
+  `AZURE_API_BASE`, `AWS_REGION_NAME`, `GOOGLE_APPLICATION_CREDENTIALS`, ...) when a value
+  is omitted. See [PROVIDERS.md](PROVIDERS.md)
+- Model prices: LiteLLM's `model_prices_and_context_window.json` is built in, and
+  `input_cost_per_token` / `output_cost_per_token` in `litellm_params` or `model_info`
+  override it
+- `litellm_settings.success_callback`, `failure_callback` and `callbacks` with `otel`,
+  `langfuse`, `prometheus` and `lmstore` (see [TELEMETRY.md](TELEMETRY.md))
+- `litellm_settings.cache` and `cache_params` (`local`, `redis`, `redis-semantic`,
+  `qdrant-semantic`, `s3`, `disk`), and the per-request `cache` controls (see
+  [CACHING.md](CACHING.md))
+- The top-level `guardrails:` list (see [GUARDRAILS.md](GUARDRAILS.md))
+- `general_settings.pass_through_endpoints` (see [PASS_THROUGH.md](PASS_THROUGH.md))
 
 Keys that ultrallm does not act on are named in a warning at startup, so nothing is
 silently ignored.
@@ -78,13 +93,16 @@ silently ignored.
 Caveats:
 
 - `allowed_fails_policy` is parsed but not applied; `allowed_fails` applies to every error
-  kind. `stream_timeout` is not used.
+  kind. `drop_params` is not implemented: unknown parameters are forwarded as they are.
 - Router state (cooldowns, per-minute usage, latency) is per process; LiteLLM can share it
   through Redis.
-- `litellm_settings.success_callback` / `failure_callback` are parsed but ignored. Configure
-  Langfuse, Datadog or Sentry under the `callbacks:` section instead (see
-  [TELEMETRY.md](TELEMETRY.md)).
-- Per-deployment `rpm`/`tpm` and the `rate_limiting` section are not enforced.
+- Callback names other than `otel`, `langfuse`, `prometheus` and `lmstore` get a startup
+  warning. Datadog and Sentry are configured under the `callbacks:` section instead.
+- A guardrail type ultrallm doesn't support stops startup; LiteLLM would ignore it.
+- Custom pass-through endpoints require a proxy key unless `auth: false` is set (LiteLLM
+  forwards them unauthenticated unless `auth: true`).
+- The `ollama/` prefix uses Ollama's `/api/chat`, like `ollama_chat/` (LiteLLM uses
+  `/api/generate` for `ollama/`).
 - With no `database` section, the database defaults to in-memory SQLite (`sqlite::memory:`),
   so data is lost on restart. Set `DATABASE_URL` or `general_settings.database_url`.
 - With no `JWT_SECRET`, a random secret is generated on every start, and API keys created
@@ -113,11 +131,16 @@ credentials, and return `401` without credentials and `403` for non-admin keys.
 |----------|--------|
 | `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/moderations` | Supported |
 | `GET /v1/models` | Supported |
-| `/v1/images/generations`, `/v1/audio/*`, `/v1/files`, `/v1/batches` | Supported |
-| `POST /v1/messages`, `POST /v1/responses` | Not on the server; embedded library only ([#8](https://github.com/goodput-dev/ultrallm/issues/8)) |
+| `/v1/images/generations`, `/v1/audio/*` | Routed to the deployment's provider |
+| `/v1/files`, `/v1/batches` | Stored and run by the gateway, not forwarded to provider file or batch APIs |
+| `POST /v1/messages`, `POST /v1/responses` | Supported, streaming included. `/v1/responses` is stateless: `previous_response_id` is rejected and stored-response routes return 404 |
+| `/rerank`, `/v2/rerank` | Aliases of `/v1/rerank` |
+| `/openai/*`, `/anthropic/*`, `/gemini/*`, `/cohere/*`, `/mistral/*` | Provider pass-through (see [PASS_THROUGH.md](PASS_THROUGH.md)) |
+| `GET /model/info`, `/v1/model/info`, `/model_group/info` | Supported; credentials redacted |
+| `GET /guardrails/list` | Supported |
 | `GET /health/liveliness`, `/health/readiness`, `/health/services`, `/health/deployments` | Supported |
 | `GET /cache/ping` | Supported |
-| `POST /cache/delete` | Admin only; currently a stub (see [CACHING](CACHING.md)) |
+| `POST /cache/delete` | Admin only (see [CACHING](CACHING.md)) |
 | `/key/generate`, `/key/update`, `/key/delete`, `/key/info`, `/key/list`, `/key/block`, `/key/unblock` | LiteLLM bodies and responses. `user_id` may be an ultrallm user id, an email or a username; a user is created when none matches |
 | `/team/new`, `/team/update`, `/team/delete`, `/team/info`, `/team/list`, `/team/member_add`, `/team/member_delete`, `/team/block`, `/team/unblock` | LiteLLM bodies. Ids are UUIDs chosen by ultrallm (a `team_id` in `/team/new` is ignored); teams without `organization_id` are put in a `default` organisation |
 | `/organization/new`, `/organization/update`, `/organization/delete`, `/organization/info`, `/organization/list` | LiteLLM bodies (enterprise-only in LiteLLM) |
@@ -148,8 +171,8 @@ a plugin can't rewrite the request or response there. See
 
 ## Known gaps
 
-- The OpenAI provider sends `gpt-4o-mini` upstream regardless of the configured model
-  ([#5](https://github.com/goodput-dev/ultrallm/issues/5)).
+- MCP, A2A, SCIM, prompt management, realtime, fine-tuning and assistants are not
+  implemented ([#40](https://github.com/goodput-dev/ultrallm/issues/40)-[#44](https://github.com/goodput-dev/ultrallm/issues/44)).
 - `/spend/logs`, `/key/regenerate`, `/team/model/*`, `/customer/*` and `/budget/*` are not
   implemented.
 

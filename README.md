@@ -145,14 +145,14 @@ Everything here is in the default build and was checked against the code. Items 
 
 | Area | What you get |
 |---|---|
-| **API** | OpenAI-compatible `/v1/chat/completions` with SSE streaming (*verified*), `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/moderations`, `/v1/models` (*verified*), `/v1/files` and `/v1/batches`; `/v1/images/generations` and `/v1/audio/*` forward to OpenAI only; optional Swagger UI and ReDoc |
-| **Providers** | About 50 provider integrations (OpenAI, Anthropic, Azure OpenAI, Bedrock, Vertex AI, Google AI Studio, Cohere, Mistral, Groq, Ollama, vLLM, OpenRouter, watsonx, ...); any OpenAI-compatible server through `api_base` (*verified* with simllm) |
-| **Routing** | simple, shuffle, round-robin, lowest-cost and adaptive strategies (LiteLLM's strategy names are accepted as aliases); retries, a global fallback list and a per-deployment circuit breaker ([docs/ROUTING_SYSTEM.md](docs/ROUTING_SYSTEM.md)) |
-| **Governance** | users, API keys with permissions, expiry and per-key RPM limits; budgets per key, user or globally through `/admin/budgets` (*verified*); organisations and teams; OIDC and SAML SSO endpoints ([docs/VIRTUAL_KEYS.md](docs/VIRTUAL_KEYS.md)) |
-| **Logging and cost** | every chat request logged with tokens, cost, latency and message content, browsable in the admin UI (*verified*); cost from a compiled-in price table |
-| **Caching** | exact-match response cache for non-streaming chat completions, in memory, Redis or on disk ([docs/CACHING.md](docs/CACHING.md)) |
-| **Guardrails** | built-in PII, prompt-injection, toxicity and length checks on chat input, on by default ([docs/GUARDRAILS.md](docs/GUARDRAILS.md)) |
-| **Observability** | Prometheus `/metrics` for HTTP requests; Langfuse, Datadog and Sentry callbacks; webhooks; feedback and episode API ([docs/TELEMETRY.md](docs/TELEMETRY.md)) |
+| **API** | OpenAI-compatible `/v1/chat/completions` with SSE streaming (*verified*), `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/moderations`, `/v1/models` (*verified*), `/v1/files` and `/v1/batches`; `/v1/images/generations` and `/v1/audio/*` routed to the deployment's provider; Anthropic `/v1/messages` and a stateless `/v1/responses`; provider pass-through routes; optional Swagger UI and ReDoc |
+| **Providers** | About 50 provider integrations (OpenAI, Anthropic, Azure OpenAI, Bedrock, Vertex AI, Google AI Studio, Cohere, Mistral, Groq, Ollama, vLLM, OpenRouter, watsonx, ...); any OpenAI-compatible server through `api_base`; upstream error statuses preserved. Chat, streaming, embeddings, rerank, images and speech are tested in CI against [simllm](https://github.com/goodput-dev/simllm) for OpenAI, Azure, Anthropic, Bedrock, Vertex AI (Claude), Cohere, Ollama and OpenAI-compatible servers ([docs/PROVIDERS.md](docs/PROVIDERS.md)) |
+| **Routing** | LiteLLM's strategies (`simple-shuffle`, `least-busy`, `usage-based-routing`, `latency-based-routing`, cost-based) with per-deployment `rpm`/`tpm`, `order` and wildcards; retries, cooldowns, and per-model, context-window and content-policy fallbacks ([docs/ROUTING_SYSTEM.md](docs/ROUTING_SYSTEM.md)) |
+| **Governance** | virtual keys, teams, organisations and users with LiteLLM's `/key/*`, `/team/*`, `/organization/*`, `/user/*` and `/spend/*` APIs; enforced budgets with `budget_duration`, TPM/RPM and per-model limits, parallel-request limits and model allow-lists at every level; OIDC and SAML SSO endpoints ([docs/VIRTUAL_KEYS.md](docs/VIRTUAL_KEYS.md)) |
+| **Logging and cost** | every chat request logged with tokens, cost, latency and message content, browsable in the admin UI (*verified*); cost from LiteLLM's model price map (built in, with per-deployment overrides) |
+| **Caching** | LiteLLM's `cache` / `cache_params`: exact-match chat cache (streaming included) in memory, Redis, S3 or on disk, and a semantic cache on Redis or Qdrant ([docs/CACHING.md](docs/CACHING.md)) |
+| **Guardrails** | LiteLLM's `guardrails:` config with `pre_call`, `during_call`, `post_call` and `logging_only` modes: built-in PII, prompt-injection, length, regex and JSON-schema checks, plus Presidio, Lakera, OpenAI moderation and Azure content safety; off unless configured ([docs/GUARDRAILS.md](docs/GUARDRAILS.md)) |
+| **Observability** | `success_callback` / `failure_callback` with an OTLP exporter (GenAI semantic conventions), Langfuse, LiteLLM-named Prometheus metrics and an LMStore preset; Datadog and Sentry callbacks; webhooks; feedback and episode API ([docs/TELEMETRY.md](docs/TELEMETRY.md)) |
 | **Extensibility** | Rhai plugins with request-lifecycle hooks ([docs/PLUGIN_SYSTEM.md](docs/PLUGIN_SYSTEM.md)); an `embedded` feature that exposes the providers and OpenAI, Anthropic and Responses endpoints as an axum `Router` for your own program |
 | **Trust** | `ultrallm doctor` (*verified*); `--offline` egress guard ([docs/AIRGAP.md](docs/AIRGAP.md)); release archives and images signed with cosign, with a CycloneDX SBOM and build provenance ([docs/PROVENANCE.md](docs/PROVENANCE.md)); restrictive CORS and security headers by default |
 | **Enterprise build (BSL-1.1)** | hash-chained, Ed25519-signed audit records for chat completions, checked with `GET /admin/audit/verify` ([docs/AUDIT_LINEAGE.md](docs/AUDIT_LINEAGE.md)); a FIPS build via aws-lc-rs with `--fips` failing closed on a non-FIPS binary ([docs/FIPS.md](docs/FIPS.md)) |
@@ -161,22 +161,20 @@ Everything here is in the default build and was checked against the code. Items 
 
 These are open bugs in features listed above. They are fixed before new features; see the [roadmap](ROADMAP.md).
 
-- **OpenAI(-compatible) deployments always receive `gpt-4o-mini` upstream**, whatever the deployment's `model` says ([#5](https://github.com/goodput-dev/ultrallm/issues/5)). The captures above request `gpt-4o-mini`, so they are unaffected.
-- **Spend:** a key's own `max_budget` is not enforced, `/spend/*` and the UI's spend charts are empty, and pre-request estimates use flat rates ([#6](https://github.com/goodput-dev/ultrallm/issues/6)). Budgets created through `/admin/budgets` are enforced.
-- **The built-in guardrails can't be turned off or configured** and block some ordinary prompts ([#15](https://github.com/goodput-dev/ultrallm/issues/15)).
-- **Server gaps** ([#8](https://github.com/goodput-dev/ultrallm/issues/8)): `/v1/messages` and `/v1/responses` exist only in the embeddable library; the admin UI's Models and Cache pages call endpoints that don't exist; the master key can't create organisations or teams; `npm run build` in `ui/` fails type checking (`npx vite build` works); non-default Cargo feature sets don't compile; `doctor` doesn't flag `localhost` in `api_base`.
-- **Bindings:** the Python and Node bindings in [`ultrallm-python/`](ultrallm-python/) and [`ultrallm-node/`](ultrallm-node/) don't compile against the current crate ([#2](https://github.com/goodput-dev/ultrallm/issues/2), [#7](https://github.com/goodput-dev/ultrallm/issues/7)).
+- **Limits are per process.** Rate-limit, budget-window and router state are not shared between replicas ([#45](https://github.com/goodput-dev/ultrallm/issues/45)).
+- **Server gaps** ([#8](https://github.com/goodput-dev/ultrallm/issues/8)): the admin UI's Models and Cache pages call endpoints that don't exist; `npm run build` in `ui/` fails type checking (`npx vite build` works); non-default Cargo feature sets don't compile; `doctor` doesn't flag `localhost` in `api_base`.
+- **Bindings:** the Python and Node bindings in [`ultrallm-python/`](ultrallm-python/) and [`ultrallm-node/`](ultrallm-node/) build in CI but are not published, and the Python `completion()` ignores `api_base` ([#7](https://github.com/goodput-dev/ultrallm/issues/7)).
 - **Feedback API** list filters are ignored ([#3](https://github.com/goodput-dev/ultrallm/issues/3)).
 
 ## LiteLLM compatibility
 
 What has been checked against this repository, and nothing more:
 
-- **Config:** `model_list` entries with `model_name` and `litellm_params` (`model: provider/name`, `api_base`, `api_key`, `${ENV}`), `general_settings.master_key` and `router_settings.routing_strategy` load unchanged. `router_settings.fallbacks` takes a flat list rather than LiteLLM's list of maps.
+- **Config:** a LiteLLM `config.yaml` loads unchanged: `model_list`, `os.environ/`, `include`, `environment_variables`, `litellm_settings`, `router_settings` (fallbacks in LiteLLM's list-of-maps form), `general_settings` and `guardrails`. A CI test loads a LiteLLM-format config as is (`tests/litellm_config_conformance.rs`), and keys ultrallm doesn't act on are named in a startup warning.
 - **Clients:** chat completions (plain and streaming) and `/v1/models` work through the official `openai` Python SDK by changing only `base_url` and `api_key`.
-- **Admin paths:** LiteLLM-style `/key/*`, `/user/*`, `/health/liveliness`, `/health/readiness` and `/cache/ping` are served, but with ultrallm's request bodies, not LiteLLM's.
+- **Admin paths:** `/key/*`, `/team/*`, `/organization/*`, `/user/*`, `/spend/*`, `/global/spend*`, `/model/info`, `/guardrails/list`, `/health/*` and `/cache/*` take LiteLLM's request bodies, behind admin auth.
 
-Field-by-field notes are in [docs/LITELLM_MIGRATION.md](docs/LITELLM_MIGRATION.md), and a row-by-row comparison with LiteLLM is in [docs/LITELLM_PARITY.md](docs/LITELLM_PARITY.md); the remaining parity work (published packages, the full model cost map, an OTLP exporter, per-key TPM limits, the rest of the admin paths, image and audio routing) is on the [roadmap](ROADMAP.md).
+Field-by-field notes are in [docs/LITELLM_MIGRATION.md](docs/LITELLM_MIGRATION.md), and a row-by-row comparison with LiteLLM is in [docs/LITELLM_PARITY.md](docs/LITELLM_PARITY.md); the remaining parity work (MCP, SCIM, more guardrail vendors, shared state across replicas, `/spend/logs`, published packages) is tracked in [issues](https://github.com/goodput-dev/ultrallm/issues).
 
 ## How it fits
 
