@@ -47,7 +47,11 @@ impl UpstreamError {
         amzn_error_type: Option<&str>,
         body: &str,
     ) -> Self {
-        let parsed: Option<Value> = serde_json::from_str(body).ok();
+        let parsed: Option<Value> = serde_json::from_str(body).ok().map(|v: Value| match v {
+            // Vertex sometimes wraps the Google error in a list: [{"error": {...}}].
+            Value::Array(mut a) if !a.is_empty() => a.swap_remove(0),
+            other => other,
+        });
         let err_obj = parsed.as_ref().and_then(|v| {
             // OpenAI / Anthropic / Google: {"error": {...}}; some send a list.
             match v.get("error") {
@@ -604,6 +608,14 @@ mod tests {
             r#"{"error":{"code":400,"message":"The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).","status":"INVALID_ARGUMENT"}}"#,
         );
         assert!(e.is_context_window_exceeded());
+        let listed = UpstreamError::from_parts(
+            "vertex_ai",
+            400,
+            None,
+            None,
+            r#"[{"error":{"code":400,"message":"The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).","status":"INVALID_ARGUMENT"}}]"#,
+        );
+        assert_eq!(listed.code.as_deref(), Some("INVALID_ARGUMENT"));
         assert_eq!(e.upstream_code(), Some("INVALID_ARGUMENT"));
     }
 

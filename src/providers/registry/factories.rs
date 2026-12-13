@@ -14,19 +14,19 @@ use crate::providers::{
     ai21::AI21Provider, aleph_alpha::AlephAlphaProvider, anthropic::AnthropicProvider,
     anyscale::AnyscaleProvider, azure_openai::AzureOpenAIProvider, bedrock::BedrockProvider,
     cloudflare::CloudflareProvider, cohere::CohereProvider, databricks::DatabricksProvider,
-    google_ai_studio::GoogleAIStudioProvider, huggingface::HuggingFaceProvider,
-    nvidia_nim::NvidiaNIMProvider, ollama::OllamaProvider, openai::OpenAIProvider,
-    openai_compatible::OpenAICompatibleProvider, qianfan::QianfanProvider,
+    huggingface::HuggingFaceProvider, nvidia_nim::NvidiaNIMProvider, ollama::OllamaProvider,
+    openai::OpenAIProvider, openai_compatible::OpenAICompatibleProvider, qianfan::QianfanProvider,
     replicate::ReplicateProvider, sagemaker::SageMakerProvider, vertex_ai::VertexAIProvider,
     voyage::VoyageProvider, writer::WriterProvider, zhipu::ZhipuProvider,
 };
 
 // Import providers using the generic OpenAI-compatible base
 use crate::providers::openai_compat_base::{
-    DeepInfraConfig, DeepInfraProvider, DeepseekConfig, DeepseekProvider, FireworksConfig,
-    FireworksProvider, GroqConfig, GroqProvider, MistralConfig, MistralProvider, OpenRouterConfig,
-    OpenRouterProvider, PerplexityConfig, PerplexityProvider, TogetherAIProvider, TogetherConfig,
-    VllmConfig, VllmProvider, XaiConfig, XaiProvider,
+    gemini_openai_base, DeepInfraConfig, DeepInfraProvider, DeepseekConfig, DeepseekProvider,
+    FireworksConfig, FireworksProvider, GeminiConfig, GeminiProvider, GroqConfig, GroqProvider,
+    MistralConfig, MistralProvider, OpenRouterConfig, OpenRouterProvider, PerplexityConfig,
+    PerplexityProvider, TogetherAIProvider, TogetherConfig, VllmConfig, VllmProvider, XaiConfig,
+    XaiProvider,
 };
 
 // Re-use the macro from parent module
@@ -120,21 +120,7 @@ impl ProviderFactoryTrait for AzureOpenAIProviderFactory {
     }
 
     fn create(&self, config: &ProviderConfig) -> Result<Arc<dyn ProviderTrait>> {
-        let api_key = config
-            .api_key
-            .clone()
-            .ok_or_else(|| anyhow!("API key required for Azure OpenAI provider"))?;
-        let api_base = config
-            .api_base
-            .clone()
-            .ok_or_else(|| anyhow!("API base URL required for Azure OpenAI provider"))?;
-        let api_version = config
-            .api_version
-            .clone()
-            .or_else(|| config.param_str("api_version"));
-        let provider =
-            AzureOpenAIProvider::from_model_string(&config.model, api_key, api_base, api_version)?;
-        Ok(Arc::new(provider))
+        Ok(Arc::new(AzureOpenAIProvider::from_config(config)?))
     }
 
     fn requirements(&self) -> ProviderRequirements {
@@ -174,11 +160,7 @@ impl ProviderFactoryTrait for CohereProviderFactory {
     }
 
     fn create(&self, config: &ProviderConfig) -> Result<Arc<dyn ProviderTrait>> {
-        let api_key = config
-            .api_key
-            .clone()
-            .ok_or_else(|| anyhow!("API key required for Cohere provider"))?;
-        let provider = CohereProvider::from_model_string(&config.model, api_key)?;
+        let provider = CohereProvider::from_config(config)?;
         Ok(Arc::new(provider))
     }
 
@@ -340,7 +322,7 @@ impl ProviderFactoryTrait for OllamaProviderFactory {
     }
 
     fn create(&self, config: &ProviderConfig) -> Result<Arc<dyn ProviderTrait>> {
-        let provider = OllamaProvider::from_model_string(&config.model, config.api_base.clone())?;
+        let provider = OllamaProvider::from_config(config)?;
         Ok(Arc::new(provider))
     }
 
@@ -380,34 +362,18 @@ impl ProviderFactoryTrait for VertexAIProviderFactory {
     }
 
     fn prefixes(&self) -> &'static [&'static str] {
-        &["vertex_ai/"]
+        &["vertex_ai/", "vertex_ai_beta/"]
     }
 
     fn create(&self, config: &ProviderConfig) -> Result<Arc<dyn ProviderTrait>> {
-        let access_token = config
-            .api_key
-            .clone()
-            .ok_or_else(|| anyhow!("Access token required for Vertex AI provider"))?;
-        let project_id = config
-            .vertex_project
-            .clone()
-            .or_else(|| config.param_str("project_id"))
-            .ok_or_else(|| anyhow!("vertex_project required for Vertex AI provider"))?;
-        let location = config
-            .vertex_location
-            .clone()
-            .or_else(|| config.param_str("location"))
-            .unwrap_or_else(|| "us-central1".to_string());
-
-        let provider =
-            VertexAIProvider::from_model_string(&config.model, project_id, location, access_token)?;
-        Ok(Arc::new(provider))
+        Ok(Arc::new(VertexAIProvider::from_config(config)?))
     }
 
     fn requirements(&self) -> ProviderRequirements {
-        ProviderRequirements::api_key_required()
-            .with_param("project_id", Requirement::Required)
-            .with_param("location", Requirement::Optional)
+        ProviderRequirements::default()
+            .with_param("vertex_project", Requirement::Optional)
+            .with_param("vertex_location", Requirement::Optional)
+            .with_param("vertex_credentials", Requirement::Optional)
     }
 }
 
@@ -424,42 +390,15 @@ impl ProviderFactoryTrait for BedrockProviderFactory {
     }
 
     fn create(&self, config: &ProviderConfig) -> Result<Arc<dyn ProviderTrait>> {
-        let access_key_id = config
-            .aws_access_key_id
-            .clone()
-            .or_else(|| config.param_str("access_key_id"))
-            .ok_or_else(|| anyhow!("aws_access_key_id required for Bedrock provider"))?;
-        let secret_access_key = config
-            .aws_secret_access_key
-            .clone()
-            .or_else(|| config.param_str("secret_access_key"))
-            .ok_or_else(|| anyhow!("aws_secret_access_key required for Bedrock provider"))?;
-        let region = config
-            .aws_region_name
-            .clone()
-            .or_else(|| config.param_str("region"))
-            .unwrap_or_else(|| "us-east-1".to_string());
-        let session_token = config
-            .aws_session_token
-            .clone()
-            .or_else(|| config.param_str("session_token"));
-
-        let provider = BedrockProvider::from_model_string(
-            &config.model,
-            region,
-            access_key_id,
-            secret_access_key,
-            session_token,
-        )?;
-        Ok(Arc::new(provider))
+        Ok(Arc::new(BedrockProvider::from_config(config)?))
     }
 
     fn requirements(&self) -> ProviderRequirements {
         ProviderRequirements::default()
-            .with_param("access_key_id", Requirement::Required)
-            .with_param("secret_access_key", Requirement::Required)
-            .with_param("region", Requirement::Optional)
-            .with_param("session_token", Requirement::Optional)
+            .with_param("aws_access_key_id", Requirement::Optional)
+            .with_param("aws_secret_access_key", Requirement::Optional)
+            .with_param("aws_region_name", Requirement::Optional)
+            .with_param("aws_session_token", Requirement::Optional)
     }
 }
 
@@ -1137,11 +1076,13 @@ impl ProviderFactoryTrait for GoogleAIStudioProviderFactory {
     }
 
     fn create(&self, config: &ProviderConfig) -> Result<Arc<dyn ProviderTrait>> {
-        let api_key = config
-            .api_key
-            .clone()
-            .ok_or_else(|| anyhow!("API key required for Google AI Studio provider"))?;
-        let provider = GoogleAIStudioProvider::from_model_string(&config.model, api_key)?;
+        let mut config = config.clone();
+        config.api_base = config
+            .api_base
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .map(gemini_openai_base);
+        let provider = GeminiProvider::from_provider_config(&config, GeminiConfig, true)?;
         Ok(Arc::new(provider))
     }
 
