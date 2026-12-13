@@ -34,6 +34,9 @@ pub struct StageError {
     pub status_code: StatusCode,
     pub error_code: String,
     pub message: String,
+    /// A complete OpenAI-shaped error body to return instead of one built
+    /// from `error_code`/`message` (set for upstream provider errors).
+    pub body: Option<serde_json::Value>,
 }
 
 impl StageError {
@@ -46,6 +49,23 @@ impl StageError {
             status_code,
             error_code: error_code.into(),
             message: message.into(),
+            body: None,
+        }
+    }
+
+    /// From a failed provider call: the upstream status (400/401/403/404/
+    /// 408/409/413/422/429 as they are, 5xx as 5xx) and the OpenAI-shaped
+    /// error body when the error is a typed `ProviderError`; 500 otherwise.
+    pub fn from_provider_failure(err: &anyhow::Error) -> Self {
+        match crate::providers::error::ProviderError::find(err) {
+            Some(pe) => {
+                let status =
+                    StatusCode::from_u16(pe.status_code()).unwrap_or(StatusCode::BAD_GATEWAY);
+                let mut e = Self::new(status, pe.openai_error_code(), pe.to_string());
+                e.body = Some(pe.openai_error_body());
+                e
+            }
+            None => Self::internal_error(err.to_string()),
         }
     }
 

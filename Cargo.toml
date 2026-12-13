@@ -194,6 +194,7 @@ required-features = ["server"]
 
 [dev-dependencies]
 tempfile = "3.10"
+wiremock = "0.6"
 
 [profile.release]
 lto = "thin"

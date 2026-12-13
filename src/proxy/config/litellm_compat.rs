@@ -687,6 +687,8 @@ const ROUTER_SETTINGS: &[&str] = &[
     "allowed_fails",
     "allowed_fails_policy",
     "cooldown_time",
+    "disable_cooldowns",
+    "max_fallbacks",
     "model_group_alias",
     "hidden_model_group_aliases",
     "enable_tag_filtering",

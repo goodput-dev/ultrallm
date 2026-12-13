@@ -540,6 +540,7 @@ impl ProxyConfig {
                     additional_params: HashMap::new(),
                 },
                 model_info: Some(ModelInfo {
+                    id: None,
                     max_tokens: Some(4096),
                     input_cost_per_token: Some(0.0015),
                     output_cost_per_token: Some(0.002),
@@ -604,6 +605,8 @@ impl ProxyConfig {
                 cooldown_time: Some(30),
                 allowed_fails: Some(3),
                 allowed_fails_policy: None,
+                max_fallbacks: None,
+                disable_cooldowns: None,
                 health_check_interval: Some(60),
                 redis_host: None,
                 redis_port: None,

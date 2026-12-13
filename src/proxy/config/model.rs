@@ -80,8 +80,11 @@ pub struct LiteLLMParams {
 }
 
 /// Model information and capabilities
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelInfo {
+    /// Deployment id (LiteLLM `model_info.id`); used for cooldowns and load tracking.
+    #[serde(default)]
+    pub id: Option<String>,
     pub max_tokens: Option<u32>,
     pub input_cost_per_token: Option<f64>,
     pub output_cost_per_token: Option<f64>,
@@ -128,6 +131,14 @@ pub struct RouterSettings {
 
     /// Number of allowed failures before cooldown
     pub allowed_fails: Option<u32>,
+
+    /// Most fallback model groups tried per request (LiteLLM default: 5)
+    #[serde(default)]
+    pub max_fallbacks: Option<usize>,
+
+    /// Never put deployments into cooldown
+    #[serde(default)]
+    pub disable_cooldowns: Option<bool>,
 
     /// Per-error-type retry configuration
     pub allowed_fails_policy: Option<AllowedFailsPolicy>,

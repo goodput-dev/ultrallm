@@ -76,7 +76,10 @@ pub async fn chat_completions_pipeline(
                 )
             }
         }
-        Err(err) => create_error_response(err.status_code, &err.error_code, &err.message),
+        Err(err) => match err.body {
+            Some(body) => (err.status_code, Json(body)).into_response(),
+            None => create_error_response(err.status_code, &err.error_code, &err.message),
+        },
     }
 }
 
@@ -90,46 +93,8 @@ fn create_error_response(
     (status, Json(error)).into_response()
 }
 
-/// Build request parameters from ChatCompletionRequest
+/// Build the provider parameters from a ChatCompletionRequest: every
+/// OpenAI parameter the client sent (named or not), minus proxy-only keys.
 fn build_request_params(request: &ChatCompletionRequest) -> HashMap<String, serde_json::Value> {
-    let mut params = HashMap::new();
-
-    if let Some(temp) = request.temperature {
-        params.insert("temperature".to_string(), serde_json::Value::from(temp));
-    }
-    if let Some(max_tokens) = request.max_tokens {
-        params.insert(
-            "max_tokens".to_string(),
-            serde_json::Value::from(max_tokens),
-        );
-    }
-    if let Some(top_p) = request.top_p {
-        params.insert("top_p".to_string(), serde_json::Value::from(top_p));
-    }
-    if let Some(freq_penalty) = request.frequency_penalty {
-        params.insert(
-            "frequency_penalty".to_string(),
-            serde_json::Value::from(freq_penalty),
-        );
-    }
-    if let Some(pres_penalty) = request.presence_penalty {
-        params.insert(
-            "presence_penalty".to_string(),
-            serde_json::Value::from(pres_penalty),
-        );
-    }
-    if let Some(ref stop) = request.stop {
-        params.insert("stop".to_string(), stop.clone());
-    }
-    if let Some(stream) = request.stream {
-        params.insert("stream".to_string(), serde_json::Value::from(stream));
-    }
-    if let Some(ref tools) = request.tools {
-        params.insert("tools".to_string(), tools.clone());
-    }
-    if let Some(ref tool_choice) = request.tool_choice {
-        params.insert("tool_choice".to_string(), tool_choice.clone());
-    }
-
-    params
+    request.provider_params()
 }
