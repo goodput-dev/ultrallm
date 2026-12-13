@@ -9,6 +9,7 @@ use std::collections::HashMap;
 pub mod ai21;
 pub mod anthropic;
 pub mod anyscale;
+pub mod aws_sigv4;
 pub mod azure_openai;
 pub mod bedrock;
 pub mod cloudflare;

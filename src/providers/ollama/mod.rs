@@ -1,253 +1,266 @@
-//! Ollama provider implementation
-//! Local and self-hosted model inference
+//! Ollama provider (native API).
+//!
+//! Chat (`ollama/<model>` and `ollama_chat/<model>`) goes to `POST {api_base}/api/chat`
+//! (plain and NDJSON streaming); embeddings to `POST {api_base}/api/embed`.
+//! Default api_base `http://localhost:11434` (or OLLAMA_API_BASE). An
+//! `api_key` (OLLAMA_API_KEY, e.g. for Ollama's hosted service) is sent as
+//! `Authorization: Bearer`.
+//! Reference: <https://github.com/ollama/ollama/blob/main/docs/api.md>.
+//!
+//! Note: LiteLLM sends `ollama/` chat requests to `/api/generate` with a
+//! flattened prompt and recommends `ollama_chat/`; here both prefixes use
+//! `/api/chat`, which keeps roles, images and tool calls.
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
-use crate::providers::ProviderTrait;
+use crate::providers::helpers::{bearer, send_checked, send_json, RequestOptions};
+use crate::providers::registry::ProviderConfig;
+use crate::providers::{http_client, ProviderTrait};
+
+/// Default Ollama server.
+pub const OLLAMA_DEFAULT_BASE: &str = "http://localhost:11434";
 
 /// Ollama provider for local model inference
 pub struct OllamaProvider {
-    client: Client,
+    client: &'static Client,
     base_url: String,
     model_id: String,
-}
-
-#[derive(Debug, Serialize)]
-struct OllamaChatRequest {
-    model: String,
-    messages: Vec<OllamaMessage>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    options: Option<OllamaOptions>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stream: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    format: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    keep_alive: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct OllamaMessage {
-    role: String,
-    content: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    images: Option<Vec<String>>,
-}
-
-#[derive(Debug, Serialize)]
-struct OllamaOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    temperature: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    top_p: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    top_k: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    num_predict: Option<i32>, // max_tokens equivalent
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stop: Option<Vec<String>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OllamaChatResponse {
-    model: String,
-    created_at: String,
-    message: OllamaResponseMessage,
-    done: bool,
-    #[serde(default)]
-    total_duration: Option<u64>,
-    #[serde(default)]
-    load_duration: Option<u64>,
-    #[serde(default)]
-    prompt_eval_count: Option<u32>,
-    #[serde(default)]
-    prompt_eval_duration: Option<u64>,
-    #[serde(default)]
-    eval_count: Option<u32>,
-    #[serde(default)]
-    eval_duration: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OllamaResponseMessage {
-    role: String,
-    content: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct OllamaModelsResponse {
-    models: Vec<OllamaModel>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OllamaModel {
-    name: String,
-    model: String,
-    modified_at: String,
-    size: u64,
-    digest: String,
-    details: Option<OllamaModelDetails>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct OllamaModelDetails {
-    parent_model: Option<String>,
-    format: String,
-    family: Option<String>,
-    families: Option<Vec<String>>,
-    parameter_size: Option<String>,
-    quantization_level: Option<String>,
+    api_key: String,
+    opts: RequestOptions,
 }
 
 impl OllamaProvider {
     pub fn new(base_url: String, model_id: String) -> Self {
         Self {
-            client: Client::new(),
-            base_url,
+            client: http_client::get_client(),
+            base_url: base_url.trim_end_matches('/').to_string(),
             model_id,
+            api_key: String::new(),
+            opts: RequestOptions::default(),
         }
     }
 
     pub fn from_model_string(model: &str, base_url: Option<String>) -> Result<Self> {
-        let model_id = if model.starts_with("ollama/") {
-            model.strip_prefix("ollama/").unwrap().to_string()
-        } else {
-            model.to_string()
-        };
-
-        let base_url = base_url.unwrap_or_else(|| "http://localhost:11434".to_string());
-        Ok(Self::new(base_url, model_id))
+        let model_id =
+            crate::providers::helpers::parse_model_id(model, &["ollama_chat/", "ollama/"]);
+        Ok(Self::new(
+            base_url.unwrap_or_else(|| OLLAMA_DEFAULT_BASE.to_string()),
+            model_id,
+        ))
     }
 
-    fn get_api_url(&self, endpoint: &str) -> String {
-        format!("{}/api/{}", self.base_url.trim_end_matches('/'), endpoint)
+    /// Create a provider for a deployment.
+    pub fn from_config(cfg: &ProviderConfig) -> Result<Self> {
+        let mut p =
+            Self::from_model_string(&cfg.model, cfg.api_base.clone().filter(|b| !b.is_empty()))?;
+        p.api_key = cfg.api_key.clone().unwrap_or_default();
+        p.opts = RequestOptions::from_config(cfg);
+        Ok(p)
     }
 
-    /// Popular models available in Ollama
-    pub fn popular_models() -> Vec<&'static str> {
-        vec![
-            // Llama models
-            "llama3.1:405b",
-            "llama3.1:70b",
-            "llama3.1:8b",
-            "llama3.1:latest",
-            "llama3:70b",
-            "llama3:8b",
-            "llama3:latest",
-            "llama2:70b",
-            "llama2:13b",
-            "llama2:7b",
-            "llama2:latest",
-            "code-llama:34b",
-            "code-llama:13b",
-            "code-llama:7b",
-            // Mistral models
-            "mistral:7b",
-            "mistral:latest",
-            "mixtral:8x7b",
-            "mixtral:latest",
-            "mistral-large:latest",
-            // Gemma models
-            "gemma2:27b",
-            "gemma2:9b",
-            "gemma2:2b",
-            "gemma:7b",
-            "gemma:2b",
-            // Qwen models
-            "qwen2.5:72b",
-            "qwen2.5:32b",
-            "qwen2.5:14b",
-            "qwen2.5:7b",
-            "qwen2.5:3b",
-            "qwen2.5:1.5b",
-            "qwen2.5:0.5b",
-            // Specialized models
-            "deepseek-coder:33b",
-            "deepseek-coder:6.7b",
-            "deepseek-coder:1.3b",
-            "phi3:mini",
-            "phi3:medium",
-            "neural-chat:7b",
-            "starling-lm:7b",
-            "vicuna:33b",
-            "vicuna:13b",
-            "vicuna:7b",
-            // Vision models
-            "llava:34b",
-            "llava:13b",
-            "llava:7b",
-            "llava-llama3:8b",
-            "bakllava:7b",
-        ]
+    fn url(&self, endpoint: &str) -> String {
+        format!("{}/api/{}", self.base_url, endpoint)
     }
 
-    fn convert_openai_to_ollama_messages(&self, messages: &Value) -> Result<Vec<OllamaMessage>> {
-        let messages_array = messages
-            .as_array()
-            .ok_or_else(|| anyhow!("Messages must be an array"))?;
-
-        let mut ollama_messages = Vec::new();
-
-        for msg in messages_array {
-            let role = msg
-                .get("role")
-                .and_then(|r| r.as_str())
-                .ok_or_else(|| anyhow!("Message must have a role"))?;
-
-            let content = msg
-                .get("content")
-                .and_then(|c| c.as_str())
-                .ok_or_else(|| anyhow!("Message must have content"))?;
-
-            // Handle images if present (for vision models)
-            let images = msg.get("images").and_then(|i| i.as_array()).map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect()
-            });
-
-            ollama_messages.push(OllamaMessage {
-                role: role.to_string(),
-                content: content.to_string(),
-                images,
-            });
-        }
-
-        Ok(ollama_messages)
+    fn post(&self, endpoint: &str, body: &Value) -> reqwest::RequestBuilder {
+        bearer(self.client.post(self.url(endpoint)), &self.api_key).json(body)
     }
+}
 
-    fn convert_ollama_to_openai_response(&self, response: OllamaChatResponse) -> Value {
-        json!({
-            "id": uuid::Uuid::new_v4().to_string(),
-            "object": "chat.completion",
-            "created": chrono::Utc::now().timestamp(),
-            "model": response.model,
-            "choices": [{
-                "index": 0,
-                "message": {
-                    "role": response.message.role,
-                    "content": response.message.content
-                },
-                "finish_reason": if response.done { "stop" } else { "length" }
-            }],
-            "usage": {
-                "prompt_tokens": response.prompt_eval_count.unwrap_or(0),
-                "completion_tokens": response.eval_count.unwrap_or(0),
-                "total_tokens": response.prompt_eval_count.unwrap_or(0) + response.eval_count.unwrap_or(0)
-            },
-            "ollama_metadata": {
-                "total_duration": response.total_duration,
-                "load_duration": response.load_duration,
-                "prompt_eval_duration": response.prompt_eval_duration,
-                "eval_duration": response.eval_duration
+/// Split OpenAI content into Ollama `content` text and base64 `images`.
+fn split_content(content: &Value) -> (String, Vec<String>) {
+    match content {
+        Value::String(s) => (s.clone(), vec![]),
+        Value::Array(parts) => {
+            let mut text = String::new();
+            let mut images = Vec::new();
+            for p in parts {
+                match p.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        text.push_str(p.get("text").and_then(Value::as_str).unwrap_or(""))
+                    }
+                    Some("image_url") => {
+                        let url = p
+                            .pointer("/image_url/url")
+                            .or_else(|| p.get("image_url"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        // Ollama takes raw base64; strip a data: URL header.
+                        let data = url.split_once(";base64,").map(|(_, d)| d).unwrap_or(url);
+                        images.push(data.to_string());
+                    }
+                    _ => {}
+                }
             }
-        })
+            (text, images)
+        }
+        Value::Null => (String::new(), vec![]),
+        other => (other.to_string(), vec![]),
     }
+}
+
+/// Build an `/api/chat` body from OpenAI messages and parameters.
+pub fn build_ollama_chat_request(
+    model: &str,
+    messages: &Value,
+    params: &HashMap<String, Value>,
+    stream: bool,
+) -> Result<Value> {
+    let msgs = messages
+        .as_array()
+        .ok_or_else(|| anyhow!("messages must be an array"))?;
+    let mut out = Vec::new();
+    for m in msgs {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+        let (content, images) = split_content(m.get("content").unwrap_or(&Value::Null));
+        let mut msg = Map::new();
+        msg.insert(
+            "role".into(),
+            json!(if role == "developer" { "system" } else { role }),
+        );
+        msg.insert("content".into(), json!(content));
+        if !images.is_empty() {
+            msg.insert("images".into(), json!(images));
+        }
+        if let Some(calls) = m.get("tool_calls").and_then(Value::as_array) {
+            let calls: Vec<Value> = calls
+                .iter()
+                .map(|c| {
+                    let args = c
+                        .pointer("/function/arguments")
+                        .and_then(Value::as_str)
+                        .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                        .unwrap_or_else(|| json!({}));
+                    json!({"function": {"name": c.pointer("/function/name").cloned().unwrap_or(json!("")), "arguments": args}})
+                })
+                .collect();
+            msg.insert("tool_calls".into(), Value::Array(calls));
+        }
+        out.push(Value::Object(msg));
+    }
+
+    let mut options = Map::new();
+    for (from, to) in [
+        ("temperature", "temperature"),
+        ("top_p", "top_p"),
+        ("top_k", "top_k"),
+        ("seed", "seed"),
+        ("frequency_penalty", "frequency_penalty"),
+        ("presence_penalty", "presence_penalty"),
+        ("num_ctx", "num_ctx"),
+    ] {
+        if let Some(v) = params.get(from).filter(|v| !v.is_null()) {
+            options.insert(to.into(), v.clone());
+        }
+    }
+    if let Some(v) = params
+        .get("max_completion_tokens")
+        .or_else(|| params.get("max_tokens"))
+        .filter(|v| !v.is_null())
+    {
+        options.insert("num_predict".into(), v.clone());
+    }
+    match params.get("stop") {
+        Some(Value::String(s)) => {
+            options.insert("stop".into(), json!([s]));
+        }
+        Some(Value::Array(a)) => {
+            options.insert("stop".into(), Value::Array(a.clone()));
+        }
+        _ => {}
+    }
+
+    let mut body = Map::new();
+    body.insert("model".into(), json!(model));
+    body.insert("messages".into(), Value::Array(out));
+    body.insert("stream".into(), json!(stream));
+    if !options.is_empty() {
+        body.insert("options".into(), Value::Object(options));
+    }
+    if let Some(tools) = params.get("tools").filter(|v| v.is_array()) {
+        body.insert("tools".into(), tools.clone());
+    }
+    // response_format -> format ("json" or a JSON schema)
+    match params.get("response_format") {
+        Some(rf) if rf.get("type").and_then(Value::as_str) == Some("json_object") => {
+            body.insert("format".into(), json!("json"));
+        }
+        Some(rf) if rf.get("type").and_then(Value::as_str) == Some("json_schema") => {
+            if let Some(schema) = rf.pointer("/json_schema/schema") {
+                body.insert("format".into(), schema.clone());
+            }
+        }
+        _ => {}
+    }
+    for key in ["format", "keep_alive", "think"] {
+        if let Some(v) = params.get(key).filter(|v| !v.is_null()) {
+            body.insert(key.into(), v.clone());
+        }
+    }
+    Ok(Value::Object(body))
+}
+
+/// `/api/chat` response -> OpenAI `chat.completion`.
+pub fn ollama_response_to_openai(resp: &Value, model: &str) -> Value {
+    let message = resp.get("message").cloned().unwrap_or(json!({}));
+    let content = message.get("content").and_then(Value::as_str).unwrap_or("");
+    let tool_calls: Vec<Value> = message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .map(|calls| {
+            calls
+                .iter()
+                .map(|c| {
+                    let f = c.get("function").cloned().unwrap_or(json!({}));
+                    let args = match f.get("arguments") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(Value::Null) | None => "{}".into(),
+                        Some(other) => other.to_string(),
+                    };
+                    json!({
+                        "id": format!("call_{}", uuid::Uuid::new_v4().simple()),
+                        "type": "function",
+                        "function": {"name": f.get("name").cloned().unwrap_or(json!("")), "arguments": args}
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let finish = if !tool_calls.is_empty() {
+        "tool_calls"
+    } else if resp.get("done_reason").and_then(Value::as_str) == Some("length") {
+        "length"
+    } else {
+        "stop"
+    };
+    let mut msg = json!({"role": "assistant", "content": content});
+    if !tool_calls.is_empty() {
+        msg["tool_calls"] = Value::Array(tool_calls);
+    }
+    if let Some(t) = message
+        .get("thinking")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+    {
+        msg["reasoning_content"] = json!(t);
+    }
+    let prompt = resp
+        .get("prompt_eval_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let completion = resp.get("eval_count").and_then(Value::as_u64).unwrap_or(0);
+    json!({
+        "id": format!("chatcmpl-{}", uuid::Uuid::new_v4().simple()),
+        "object": "chat.completion",
+        "created": chrono::Utc::now().timestamp(),
+        "model": model,
+        "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+        "usage": {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion}
+    })
 }
 
 #[async_trait]
@@ -257,183 +270,80 @@ impl ProviderTrait for OllamaProvider {
         messages: Value,
         params: HashMap<String, Value>,
     ) -> Result<Value> {
-        let ollama_messages = self.convert_openai_to_ollama_messages(&messages)?;
-
-        let options = OllamaOptions {
-            temperature: params.get("temperature").and_then(|v| v.as_f64()),
-            top_p: params.get("top_p").and_then(|v| v.as_f64()),
-            top_k: params
-                .get("top_k")
-                .and_then(|v| v.as_u64().map(|n| n as u32)),
-            num_predict: params
-                .get("max_tokens")
-                .and_then(|v| v.as_i64().map(|n| n as i32)),
-            stop: params.get("stop").and_then(|v| v.as_array()).map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect()
-            }),
-        };
-
-        let request = OllamaChatRequest {
-            model: self.model_id.clone(),
-            messages: ollama_messages,
-            options: Some(options),
-            stream: params.get("stream").and_then(|v| v.as_bool()),
-            format: params
-                .get("format")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            keep_alive: params
-                .get("keep_alive")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-        };
-
-        let response = self
-            .client
-            .post(self.get_api_url("chat"))
-            .header("Content-Type", "application/json")
-            .json(&request)
-            .send()
-            .await
-            .map_err(|e| anyhow!("Failed to send request to Ollama: {}", e))?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(anyhow!("Ollama API error {}: {}", status, error_text));
-        }
-
-        let ollama_response: OllamaChatResponse = response
-            .json()
-            .await
-            .map_err(|e| anyhow!("Failed to parse Ollama response: {}", e))?;
-
-        Ok(self.convert_ollama_to_openai_response(ollama_response))
+        let body = build_ollama_chat_request(&self.model_id, &messages, &params, false)?;
+        let resp = send_json(self.post("chat", &body), &self.opts, "ollama").await?;
+        Ok(ollama_response_to_openai(&resp, &self.model_id))
     }
 
-    async fn embedding(&self, input: Value, _params: HashMap<String, Value>) -> Result<Value> {
-        let text = if let Some(text_str) = input.as_str() {
-            text_str
-        } else {
-            return Err(anyhow!("Input must be a string for Ollama embeddings"));
-        };
+    async fn chat_completion_stream(
+        &self,
+        messages: Value,
+        params: HashMap<String, Value>,
+    ) -> Result<Option<reqwest::Response>> {
+        let body = build_ollama_chat_request(&self.model_id, &messages, &params, true)?;
+        send_checked(self.post("chat", &body), &self.opts, "ollama", true)
+            .await
+            .map(Some)
+    }
 
-        let request = json!({
+    fn supports_streaming(&self) -> bool {
+        true
+    }
+
+    async fn embedding(&self, input: Value, params: HashMap<String, Value>) -> Result<Value> {
+        let mut body = json!({"model": self.model_id, "input": input});
+        if let Some(d) = params.get("dimensions").filter(|v| !v.is_null()) {
+            body["dimensions"] = d.clone();
+        }
+        let resp = send_json(self.post("embed", &body), &self.opts, "ollama").await?;
+        let data: Vec<Value> = resp
+            .get("embeddings")
+            .and_then(Value::as_array)
+            .map(|es| {
+                es.iter()
+                    .enumerate()
+                    .map(|(i, e)| json!({"object": "embedding", "index": i, "embedding": e}))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tokens = resp
+            .get("prompt_eval_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        Ok(json!({
+            "object": "list",
+            "data": data,
             "model": self.model_id,
-            "prompt": text
-        });
-
-        let response = self
-            .client
-            .post(self.get_api_url("embeddings"))
-            .header("Content-Type", "application/json")
-            .json(&request)
-            .send()
-            .await
-            .map_err(|e| anyhow!("Failed to send embedding request to Ollama: {}", e))?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(anyhow!("Ollama API error {}: {}", status, error_text));
-        }
-
-        let embedding_response: Value = response
-            .json()
-            .await
-            .map_err(|e| anyhow!("Failed to parse Ollama embedding response: {}", e))?;
-
-        // Convert to OpenAI format
-        if let Some(embedding) = embedding_response.get("embedding") {
-            Ok(json!({
-                "object": "list",
-                "data": [{
-                    "object": "embedding",
-                    "embedding": embedding,
-                    "index": 0
-                }],
-                "model": self.model_id,
-                "usage": {
-                    "prompt_tokens": 0,
-                    "total_tokens": 0
-                }
-            }))
-        } else {
-            Ok(embedding_response)
-        }
+            "usage": {"prompt_tokens": tokens, "total_tokens": tokens}
+        }))
     }
 
     async fn list_models(&self) -> Result<Value> {
-        let response = self
-            .client
-            .get(self.get_api_url("tags"))
-            .send()
-            .await
-            .map_err(|e| anyhow!("Failed to list Ollama models: {}", e))?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(anyhow!("Ollama API error {}: {}", status, error_text));
-        }
-
-        let ollama_response: OllamaModelsResponse = response
-            .json()
-            .await
-            .map_err(|e| anyhow!("Failed to parse Ollama models response: {}", e))?;
-
-        // Convert to OpenAI format
-        let models: Vec<Value> = ollama_response
-            .models
-            .into_iter()
-            .map(|model| {
-                json!({
-                    "id": model.name,
-                    "object": "model",
-                    "created": 1677610602,
-                    "owned_by": "ollama",
-                    "permission": [],
-                    "root": model.model,
-                    "parent": model.details.as_ref().and_then(|d| d.parent_model.clone()),
-                    "ollama_metadata": {
-                        "size": model.size,
-                        "digest": model.digest,
-                        "modified_at": model.modified_at,
-                        "details": model.details
-                    }
-                })
+        let resp = send_json(
+            bearer(self.client.get(self.url("tags")), &self.api_key),
+            &self.opts,
+            "ollama",
+        )
+        .await?;
+        let data: Vec<Value> = resp
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|ms| {
+                ms.iter()
+                    .map(|m| json!({"id": m.get("name").cloned().unwrap_or(json!("")), "object": "model", "owned_by": "ollama"}))
+                    .collect()
             })
-            .collect();
-
-        Ok(json!({
-            "object": "list",
-            "data": models
-        }))
+            .unwrap_or_default();
+        Ok(json!({"object": "list", "data": data}))
     }
 
     fn get_model_info(&self) -> Value {
         json!({
             "id": self.model_id,
             "provider": "ollama",
+            "api_base": self.base_url,
             "supports_streaming": true,
-            "supports_vision": self.supports_vision(),
-            "supports_code": self.supports_code(),
-            "supports_embeddings": true,
-            "local_inference": true,
-            "self_hosted": true,
-            "base_url": self.base_url,
-            "model_family": self.get_model_family()
+            "supports_function_calling": true,
         })
     }
 
@@ -442,111 +352,69 @@ impl ProviderTrait for OllamaProvider {
     }
 }
 
-impl OllamaProvider {
-    fn supports_vision(&self) -> bool {
-        self.model_id.contains("llava") || self.model_id.contains("bakllava")
-    }
-
-    fn supports_code(&self) -> bool {
-        self.model_id.contains("code")
-            || self.model_id.contains("deepseek")
-            || self.model_id.contains("llama") // Many Llama models support code
-    }
-
-    fn get_model_family(&self) -> &str {
-        if self.model_id.contains("llama") {
-            "llama"
-        } else if self.model_id.contains("mistral") || self.model_id.contains("mixtral") {
-            "mistral"
-        } else if self.model_id.contains("gemma") {
-            "gemma"
-        } else if self.model_id.contains("qwen") {
-            "qwen"
-        } else if self.model_id.contains("phi") {
-            "phi"
-        } else if self.model_id.contains("deepseek") {
-            "deepseek"
-        } else if self.model_id.contains("llava") {
-            "llava"
-        } else if self.model_id.contains("vicuna") {
-            "vicuna"
-        } else {
-            "unknown"
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_model_parsing() {
-        let provider = OllamaProvider::from_model_string("ollama/llama3.1:8b", None).unwrap();
-        assert_eq!(provider.model_id, "llama3.1:8b");
-        assert_eq!(provider.base_url, "http://localhost:11434");
-
-        let provider = OllamaProvider::from_model_string(
-            "mistral:7b",
-            Some("http://my-ollama:11434".to_string()),
-        )
-        .unwrap();
-        assert_eq!(provider.model_id, "mistral:7b");
-        assert_eq!(provider.base_url, "http://my-ollama:11434");
-    }
-
-    #[test]
-    fn test_capabilities() {
-        let provider = OllamaProvider::new(
-            "http://localhost:11434".to_string(),
-            "llava:13b".to_string(),
-        );
-        assert!(provider.supports_vision());
-        assert_eq!(provider.get_model_family(), "llava");
-
-        let provider = OllamaProvider::new(
-            "http://localhost:11434".to_string(),
-            "code-llama:34b".to_string(),
-        );
-        assert!(provider.supports_code());
-        assert_eq!(provider.get_model_family(), "llama");
-
-        let provider = OllamaProvider::new(
-            "http://localhost:11434".to_string(),
-            "mistral:7b".to_string(),
-        );
-        assert_eq!(provider.get_model_family(), "mistral");
-    }
-
-    #[test]
-    fn test_popular_models() {
-        let models = OllamaProvider::popular_models();
-        assert!(models.contains(&"llama3.1:8b"));
-        assert!(models.contains(&"mistral:7b"));
-        assert!(models.contains(&"llava:13b"));
-        assert!(models.len() > 40);
-    }
-
-    #[test]
-    fn test_message_conversion() {
-        let provider = OllamaProvider::new(
-            "http://localhost:11434".to_string(),
-            "llama3.1:8b".to_string(),
-        );
-
-        let messages = json!([
-            {"role": "system", "content": "You are helpful"},
-            {"role": "user", "content": "Hello", "images": ["image1.jpg"]},
-            {"role": "assistant", "content": "Hi there!"}
-        ]);
-
-        let ollama_messages = provider
-            .convert_openai_to_ollama_messages(&messages)
+    fn prefixes_and_default_base() {
+        let p = OllamaProvider::from_model_string("ollama_chat/llama3.1:8b", None).unwrap();
+        assert_eq!(p.model_id, "llama3.1:8b");
+        assert_eq!(p.url("chat"), "http://localhost:11434/api/chat");
+        let p = OllamaProvider::from_model_string("ollama/qwen2.5", Some("http://h:1/".into()))
             .unwrap();
-        assert_eq!(ollama_messages.len(), 3);
+        assert_eq!(p.model_id, "qwen2.5");
+        assert_eq!(p.url("embed"), "http://h:1/api/embed");
+    }
+
+    #[test]
+    fn chat_request_mapping() {
+        let messages = json!([
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": [{"type": "text", "text": "see"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}]},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c", "type": "function",
+                "function": {"name": "f", "arguments": "{\"a\":1}"}}]},
+            {"role": "tool", "tool_call_id": "c", "content": "ok"}
+        ]);
+        let params: HashMap<String, Value> = [
+            ("temperature", json!(0.1)),
+            ("max_tokens", json!(50)),
+            ("stop", json!("X")),
+            ("seed", json!(3)),
+            ("response_format", json!({"type": "json_object"})),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let body = build_ollama_chat_request("m", &messages, &params, false).unwrap();
+        assert_eq!(body["messages"][1]["images"], json!(["QUJD"]));
         assert_eq!(
-            ollama_messages[1].images,
-            Some(vec!["image1.jpg".to_string()])
+            body["messages"][2]["tool_calls"][0]["function"]["arguments"],
+            json!({"a": 1})
         );
+        assert_eq!(body["messages"][3]["role"], "tool");
+        assert_eq!(
+            body["options"],
+            json!({"temperature": 0.1, "num_predict": 50, "stop": ["X"], "seed": 3})
+        );
+        assert_eq!(body["format"], "json");
+        assert_eq!(body["stream"], false);
+    }
+
+    #[test]
+    fn response_mapping() {
+        let out = ollama_response_to_openai(
+            &json!({"model": "m", "message": {"role": "assistant", "content": "",
+                     "tool_calls": [{"function": {"name": "f", "arguments": {"x": 1}}}]},
+                     "done": true, "done_reason": "stop", "prompt_eval_count": 4, "eval_count": 6}),
+            "m",
+        );
+        assert_eq!(out["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(
+            out["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"x\":1}"
+        );
+        assert_eq!(out["usage"]["total_tokens"], 10);
     }
 }
