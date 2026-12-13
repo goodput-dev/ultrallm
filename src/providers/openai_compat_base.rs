@@ -15,13 +15,13 @@ use std::collections::HashMap;
 
 use super::error::ProviderError;
 use super::helpers::{
-    bearer, join_url, openai_chat_body, openai_embedding_body, send_checked, send_json,
-    RequestOptions,
+    bearer, join_url, openai_audio_form, openai_chat_body, openai_embedding_body,
+    openai_model_body, send_checked, send_json, send_raw, RequestOptions,
 };
 use super::http_client;
 use super::openai_models::OpenAIResponse;
 use super::registry::ProviderConfig;
-use super::ProviderTrait;
+use super::{AudioFile, ProviderTrait, RawResponse};
 
 /// Configuration trait for OpenAI-compatible providers.
 ///
@@ -214,6 +214,46 @@ impl<C: OpenAICompatibleConfig + 'static> ProviderTrait for GenericOpenAIProvide
         let body = openai_embedding_body(&self.model_id, input, &params);
         send_json(
             self.post("embeddings", &body),
+            &self.opts,
+            self.config.provider_name(),
+        )
+        .await
+    }
+
+    async fn image_generation(&self, params: HashMap<String, Value>) -> Result<Value> {
+        let body = openai_model_body(&self.model_id, &params);
+        send_json(
+            self.post("images/generations", &body),
+            &self.opts,
+            self.config.provider_name(),
+        )
+        .await
+    }
+
+    async fn audio_speech(&self, params: HashMap<String, Value>) -> Result<RawResponse> {
+        let body = openai_model_body(&self.model_id, &params);
+        send_raw(
+            self.post("audio/speech", &body),
+            &self.opts,
+            self.config.provider_name(),
+        )
+        .await
+    }
+
+    async fn audio_transcription(
+        &self,
+        translate: bool,
+        file: AudioFile,
+        fields: Vec<(String, String)>,
+    ) -> Result<RawResponse> {
+        let op = if translate {
+            "audio/translations"
+        } else {
+            "audio/transcriptions"
+        };
+        let form = openai_audio_form(&self.model_id, file, fields)?;
+        send_raw(
+            bearer(self.client.post(self.url(op)), &self.api_key).multipart(form),
             &self.opts,
             self.config.provider_name(),
         )

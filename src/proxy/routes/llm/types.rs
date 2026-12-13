@@ -79,6 +79,12 @@ pub const PROXY_ONLY_PARAMS: &[&str] = &[
     "additional_drop_params",
 ];
 
+/// Whether a client request key is forwarded to the provider (not proxy-only,
+/// not `litellm_*`, not null).
+pub fn is_forwardable_param(key: &str, value: &Value) -> bool {
+    !PROXY_ONLY_PARAMS.contains(&key) && !key.starts_with("litellm_") && !value.is_null()
+}
+
 impl ChatCompletionRequest {
     /// The parameters sent to the provider: the named OpenAI fields that are
     /// set, plus every key in [`Self::extra`] that is not proxy-only. `model`
@@ -87,11 +93,7 @@ impl ChatCompletionRequest {
         let mut params: HashMap<String, Value> = self
             .extra
             .iter()
-            .filter(|(k, v)| {
-                !PROXY_ONLY_PARAMS.contains(&k.as_str())
-                    && !k.starts_with("litellm_")
-                    && !v.is_null()
-            })
+            .filter(|(k, v)| is_forwardable_param(k, v))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let mut put = |key: &str, value: Option<Value>| {

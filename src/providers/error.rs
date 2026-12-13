@@ -476,6 +476,18 @@ impl ProviderError {
 
     /// The client-facing OpenAI-shaped body:
     /// `{"error": {"message", "type", "param", "code"}}`.
+    /// HTTP status and OpenAI error body for any provider-call failure:
+    /// the [`ProviderError`] in the chain if there is one, else 500.
+    pub fn http_parts(err: &anyhow::Error) -> (u16, Value) {
+        match Self::find(err) {
+            Some(pe) => (pe.status_code(), pe.openai_error_body()),
+            None => (
+                500,
+                json!({"error": {"message": err.to_string(), "type": "internal_server_error", "param": null, "code": "500"}}),
+            ),
+        }
+    }
+
     pub fn openai_error_body(&self) -> Value {
         let param = match self {
             Self::Upstream(e) => e.param.clone(),

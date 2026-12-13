@@ -65,9 +65,54 @@ pub use registry::{
     ProviderConfig, ProviderFactoryTrait, ProviderRegistry, ProviderRequirements, Requirement,
 };
 
+/// An uploaded audio file for transcription or translation.
+#[derive(Debug, Clone)]
+pub struct AudioFile {
+    pub bytes: Vec<u8>,
+    pub filename: String,
+    pub content_type: Option<String>,
+}
+
+/// A non-JSON (or passthrough) upstream answer: audio bytes, text/SRT/VTT
+/// transcripts, or JSON kept as returned.
+#[derive(Debug, Clone)]
+pub struct RawResponse {
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+fn unsupported<T>(provider: &str, what: &str) -> Result<T> {
+    Err(error::ProviderError::Unsupported(format!(
+        "{what} is not supported by provider {provider}"
+    ))
+    .into())
+}
+
 /// Trait for all LLM providers
 #[async_trait]
 pub trait ProviderTrait: Send + Sync {
+    /// `POST /images/generations`: `params` is the client's OpenAI request
+    /// (its `model` is replaced by the deployment's model).
+    async fn image_generation(&self, _params: HashMap<String, Value>) -> Result<Value> {
+        unsupported(self.get_provider_name(), "image generation")
+    }
+
+    /// `POST /audio/speech`: returns the audio bytes and their content type.
+    async fn audio_speech(&self, _params: HashMap<String, Value>) -> Result<RawResponse> {
+        unsupported(self.get_provider_name(), "text-to-speech")
+    }
+
+    /// `POST /audio/transcriptions` (or `/audio/translations` when
+    /// `translate`): the file plus the other multipart form fields.
+    async fn audio_transcription(
+        &self,
+        _translate: bool,
+        _file: AudioFile,
+        _fields: Vec<(String, String)>,
+    ) -> Result<RawResponse> {
+        unsupported(self.get_provider_name(), "audio transcription")
+    }
+
     /// Generate a chat completion
     async fn chat_completion(
         &self,
