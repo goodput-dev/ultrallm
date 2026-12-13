@@ -198,7 +198,7 @@ required-features = ["server"]
 
 [dev-dependencies]
 tempfile = "3.10"
-# Decodes OTLP protobuf in tests/observability_callbacks_test.rs (already in the tree via tonic).
+# Decodes OTLP protobuf in tests/observability_callbacks_test.rs (Apache-2.0).
 prost = "0.14"
 wiremock = "0.6"
 
