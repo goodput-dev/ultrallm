@@ -52,8 +52,13 @@ These are read:
   UltraLLM `auth` and `database` sections), plus `allowed_routes` and `admin_only_routes`
 - `litellm_settings.turn_off_message_logging` (redacts messages in request logs) and
   `redact_user_api_key_info` (drops user and key IDs from callback payloads)
-- `router_settings.routing_strategy`: `simple-shuffle`, `least-busy`,
-  `usage-based-routing` and `latency-based-routing` are accepted as aliases
+- `router_settings.routing_strategy`: `simple-shuffle` (the default, weighted by `weight`,
+  `rpm` or `tpm`), `least-busy`, `usage-based-routing(-v2)` and `latency-based-routing`,
+  with LiteLLM's semantics; per-deployment `rpm`/`tpm`, `order`, wildcard deployments and
+  `model_info.id`
+- Retries, cooldowns and fallbacks as in LiteLLM: 429/timeouts/5xx retried, other 4xx not;
+  `cooldown_time` (default 5 s) and `allowed_fails`; context-window and content-policy
+  fallbacks chosen by the error
 - `fallbacks` in LiteLLM's list-of-maps form (`[{"gpt-4": ["gpt-3.5-turbo"]}]`) and
   `default_fallbacks` as a flat list, in either `litellm_settings` or `router_settings`
   (`router_settings` wins when both set a model)
@@ -72,8 +77,10 @@ silently ignored.
 
 Caveats:
 
-- `context_window_fallbacks`, `content_policy_fallbacks`, the per-exception counts in
-  `retry_policy` and `allowed_fails_policy` are parsed but not yet applied by the router.
+- `allowed_fails_policy` is parsed but not applied; `allowed_fails` applies to every error
+  kind. `stream_timeout` is not used.
+- Router state (cooldowns, per-minute usage, latency) is per process; LiteLLM can share it
+  through Redis.
 - `litellm_settings.success_callback` / `failure_callback` are parsed but ignored. Configure
   Langfuse, Datadog or Sentry under the `callbacks:` section instead (see
   [TELEMETRY.md](TELEMETRY.md)).
