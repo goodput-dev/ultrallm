@@ -393,26 +393,58 @@ pub struct GeneralSettings {
     pub pass_through_endpoints: Option<Vec<PassThroughEndpoint>>,
 }
 
-/// Pass-through endpoint configuration
+/// Pass-through endpoint configuration (`general_settings.pass_through_endpoints`,
+/// LiteLLM-compatible). See docs/PASS_THROUGH.md.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PassThroughEndpoint {
-    /// Path pattern (e.g., "/custom/endpoint")
+    /// Path the endpoint is served at on the proxy (e.g. "/v1/rerank-custom")
     pub path: String,
 
-    /// Target URL to forward requests to
+    /// Target URL requests are forwarded to
     pub target: String,
 
-    /// HTTP methods allowed (GET, POST, etc.)
+    /// HTTP methods allowed (GET, POST, etc.); all methods when unset
     pub methods: Option<Vec<String>>,
 
-    /// Headers to forward from original request
-    pub forward_headers: Option<Vec<String>>,
+    /// Client headers to forward: `true` forwards all of them (LiteLLM), a list forwards
+    /// only the named ones. Unset/`false`: only `headers` and `x-pass-*` headers are sent.
+    pub forward_headers: Option<ForwardHeaders>,
 
-    /// Additional headers to add to forwarded request
+    /// Headers added to every forwarded request (e.g. the target's API key)
     pub headers: Option<HashMap<String, String>>,
 
-    /// Require authentication for this endpoint
+    /// LiteLLM `auth`: require a valid proxy key. ultrallm defaults to `true`; set
+    /// `auth: false` to forward unauthenticated requests.
+    pub auth: Option<bool>,
+
+    /// Older ultrallm name for `auth`, used when `auth` is unset
     pub require_auth: Option<bool>,
+
+    /// Also serve and forward sub-paths (`<path>/...` -> `<target>/...`)
+    pub include_subpath: Option<bool>,
+
+    /// Upstream timeout in seconds (default 600)
+    pub timeout: Option<f64>,
+
+    /// Query parameters added to the target URL unless the client sends them
+    pub default_query_params: Option<HashMap<String, serde_json::Value>>,
+}
+
+impl PassThroughEndpoint {
+    /// Whether a valid proxy key is required (default: yes).
+    pub fn requires_auth(&self) -> bool {
+        self.auth.or(self.require_auth).unwrap_or(true)
+    }
+}
+
+/// `forward_headers` of a pass-through endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ForwardHeaders {
+    /// LiteLLM form: `true` forwards every client header
+    All(bool),
+    /// Forward only these client headers
+    Only(Vec<String>),
 }
 
 /// Guardrail configuration (LiteLLM compatible)

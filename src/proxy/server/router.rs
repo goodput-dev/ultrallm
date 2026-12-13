@@ -220,7 +220,15 @@ impl ProxyServer {
             .route("/v1/completions", post(routes::llm::completions))
             .route("/v1/embeddings", post(routes::llm::embeddings))
             .route("/v1/rerank", post(routes::llm::rerank))
+            // LiteLLM serves rerank at /rerank, /v1/rerank and /v2/rerank.
+            .route("/rerank", post(routes::llm::rerank))
+            .route("/v2/rerank", post(routes::llm::rerank))
             .route("/v1/models", get(routes::llm::list_models))
+            // OpenAI Responses API and Anthropic Messages API, translated to and from
+            // chat completions for any deployment (see routes/llm/inbound.rs)
+            .route("/v1/responses", post(routes::llm::inbound::responses))
+            .route("/responses", post(routes::llm::inbound::responses))
+            .route("/v1/messages", post(routes::llm::inbound::messages))
             .route("/v1/moderations", post(routes::llm::moderations))
             // Image generation endpoints (OpenAI compatible)
             .route(
@@ -371,6 +379,17 @@ impl ProxyServer {
             .route("/cache/ping", get(routes::cache::cache_ping))
             .with_state(state.clone());
 
+        // LiteLLM model info (any valid credential may read it; no secrets returned).
+        let model_info_router = Router::new()
+            .route("/model/info", get(routes::model_info::model_info))
+            .route("/v1/model/info", get(routes::model_info::model_info))
+            .route(
+                "/model_group/info",
+                get(routes::model_info::model_group_info),
+            )
+            .route_layer(middleware::from_fn(authenticated_guard_middleware))
+            .with_state(state.clone());
+
         let spend_router = Router::new()
             .route("/spend/analytics", get(routes::spend::get_spend_analytics))
             .route("/spend/trend", get(routes::spend::get_cost_trend))
@@ -392,6 +411,25 @@ impl ProxyServer {
                 post(routes::feedback::add_to_episode),
             )
             .route("/v1/episodes/{id}/end", post(routes::feedback::end_episode))
+            .route_layer(middleware::from_fn(authenticated_guard_middleware))
+            .with_state(state.clone());
+
+        // The Responses API is stateless: stored-response routes need valid credentials
+        // and always answer 404 (nothing is stored).
+        let responses_state_router = Router::new()
+            .route(
+                "/v1/responses/{response_id}",
+                get(routes::llm::inbound::stored_response)
+                    .delete(routes::llm::inbound::stored_response),
+            )
+            .route(
+                "/v1/responses/{response_id}/input_items",
+                get(routes::llm::inbound::stored_response),
+            )
+            .route(
+                "/v1/responses/{response_id}/cancel",
+                post(routes::llm::inbound::stored_response),
+            )
             .route_layer(middleware::from_fn(authenticated_guard_middleware))
             .with_state(state.clone());
 
@@ -455,16 +493,25 @@ impl ProxyServer {
         app = app
             .merge(admin_router)
             .merge(spend_router)
+            .merge(model_info_router)
             .merge(feedback_router)
+            .merge(responses_state_router)
             .merge(feedback_admin_router)
             .merge(org_team_router)
             .merge(litellm_compat_admin_router)
             .merge(litellm_compat_router);
 
-        // Add pass-through routes if configured
-        if let Some(passthrough_router) = routes::passthrough::create_passthrough_routes(&state) {
-            app = app.merge(passthrough_router);
-        }
+        // Provider pass-through routes (/openai/*, /anthropic/*, /gemini/*, ...). Custom
+        // `general_settings.pass_through_endpoints` are served from the fallback at their
+        // configured paths, so they can't collide with (or panic on) built-in routes.
+        routes::passthrough::log_custom_endpoints(&self.config);
+        app = app
+            .merge(routes::passthrough::provider_passthrough_routes(&state))
+            .merge(
+                Router::new()
+                    .fallback(routes::passthrough::fallback)
+                    .with_state(state.clone()),
+            );
 
         // Apply shared middleware stack once for all API routes.
         app = app.layer(middleware_stack);

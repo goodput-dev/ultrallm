@@ -15,8 +15,9 @@ use std::collections::HashMap;
 
 use super::error::ProviderError;
 use super::helpers::{
-    bearer, join_url, openai_audio_form, openai_chat_body, openai_embedding_body,
-    openai_model_body, send_checked, send_json, send_raw, RequestOptions,
+    bearer, join_url, normalize_rerank_response, openai_audio_form, openai_chat_body,
+    openai_embedding_body, openai_model_body, rerank_body, send_checked, send_json, send_raw,
+    RequestOptions,
 };
 use super::http_client;
 use super::openai_models::OpenAIResponse;
@@ -65,6 +66,21 @@ pub trait OpenAICompatibleConfig: Send + Sync {
     /// Additional model info fields for `get_model_info()`
     fn extra_model_info(&self, _model_id: &str) -> Option<Value> {
         None
+    }
+
+    /// Whether `POST {base}/rerank` (Cohere-style body) is supported.
+    fn supports_rerank(&self) -> bool {
+        false
+    }
+
+    /// Rerank request field for the result count (`top_n`; Voyage: `top_k`).
+    fn rerank_top_field(&self) -> &str {
+        "top_n"
+    }
+
+    /// The embeddings request body (default: OpenAI's).
+    fn embedding_body(&self, model: &str, input: Value, params: &HashMap<String, Value>) -> Value {
+        openai_embedding_body(model, input, params)
     }
 }
 
@@ -211,13 +227,47 @@ impl<C: OpenAICompatibleConfig + 'static> ProviderTrait for GenericOpenAIProvide
             ))
             .into());
         }
-        let body = openai_embedding_body(&self.model_id, input, &params);
+        let body = self.config.embedding_body(&self.model_id, input, &params);
         send_json(
             self.post("embeddings", &body),
             &self.opts,
             self.config.provider_name(),
         )
         .await
+    }
+
+    async fn rerank(
+        &self,
+        query: String,
+        documents: Vec<Value>,
+        params: HashMap<String, Value>,
+    ) -> Result<Value> {
+        if !self.config.supports_rerank() {
+            return Err(ProviderError::Unsupported(format!(
+                "{} does not support rerank",
+                self.config.provider_name()
+            ))
+            .into());
+        }
+        let body = rerank_body(
+            &self.model_id,
+            &query,
+            &documents,
+            &params,
+            self.config.rerank_top_field(),
+        );
+        let resp = send_json(
+            self.post("rerank", &body),
+            &self.opts,
+            self.config.provider_name(),
+        )
+        .await?;
+        Ok(normalize_rerank_response(
+            &resp,
+            &documents,
+            &params,
+            &self.model_id,
+        ))
     }
 
     async fn image_generation(&self, params: HashMap<String, Value>) -> Result<Value> {
@@ -567,8 +617,75 @@ impl OpenAICompatibleConfig for TogetherConfig {
     fn supports_embeddings(&self) -> bool {
         true
     }
+    fn supports_rerank(&self) -> bool {
+        true
+    }
     fn get_max_tokens(&self, _model_id: &str) -> u32 {
         128000
+    }
+}
+
+/// Jina AI: OpenAI-style `/v1/embeddings` and Cohere-style `/v1/rerank`
+/// (<https://api.jina.ai/redoc>).
+pub struct JinaConfig;
+impl OpenAICompatibleConfig for JinaConfig {
+    fn provider_name(&self) -> &str {
+        "jina"
+    }
+    fn base_url(&self) -> &str {
+        "https://api.jina.ai/v1"
+    }
+    fn prefixes(&self) -> &[&str] {
+        &["jina_ai/", "jina/"]
+    }
+    fn supports_streaming(&self) -> bool {
+        false
+    }
+    fn supports_embeddings(&self) -> bool {
+        true
+    }
+    fn supports_rerank(&self) -> bool {
+        true
+    }
+}
+
+/// Voyage AI: `/v1/embeddings` (`input_type`, `output_dimension`) and
+/// `/v1/rerank` (`top_k`) (<https://docs.voyageai.com/reference>).
+pub struct VoyageConfig;
+impl OpenAICompatibleConfig for VoyageConfig {
+    fn provider_name(&self) -> &str {
+        "voyage"
+    }
+    fn base_url(&self) -> &str {
+        "https://api.voyageai.com/v1"
+    }
+    fn prefixes(&self) -> &[&str] {
+        &["voyage/"]
+    }
+    fn supports_streaming(&self) -> bool {
+        false
+    }
+    fn supports_embeddings(&self) -> bool {
+        true
+    }
+    fn supports_rerank(&self) -> bool {
+        true
+    }
+    fn rerank_top_field(&self) -> &str {
+        "top_k"
+    }
+    fn embedding_body(&self, model: &str, input: Value, params: &HashMap<String, Value>) -> Value {
+        let mut body = openai_embedding_body(model, input, params);
+        if let Some(obj) = body.as_object_mut() {
+            if let Some(d) = obj.remove("dimensions") {
+                obj.insert("output_dimension".into(), d);
+            }
+            // Voyage accepts only `base64` (or no) encoding_format.
+            if obj.get("encoding_format").and_then(Value::as_str) == Some("float") {
+                obj.remove("encoding_format");
+            }
+        }
+        body
     }
 }
 
@@ -621,6 +738,8 @@ pub type MistralProvider = GenericOpenAIProvider<MistralConfig>;
 pub type OpenRouterProvider = GenericOpenAIProvider<OpenRouterConfig>;
 pub type VllmProvider = GenericOpenAIProvider<VllmConfig>;
 pub type TogetherAIProvider = GenericOpenAIProvider<TogetherConfig>;
+pub type JinaProvider = GenericOpenAIProvider<JinaConfig>;
+pub type VoyageAIProvider = GenericOpenAIProvider<VoyageConfig>;
 pub type GeminiProvider = GenericOpenAIProvider<GeminiConfig>;
 
 // ============================================================================

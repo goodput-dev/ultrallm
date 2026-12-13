@@ -43,9 +43,19 @@ pub async fn chat_completions_pipeline(
     // Build request context
     let params = build_request_params(&request);
     let mut ctx = RequestContext::new(model_name, request.messages.clone(), params, false, headers);
+<<<<<<< HEAD
     if let Some(cache) = &request.cache {
         ctx.cache_control.apply_body(cache);
     }
+=======
+    // Pre-request cost estimate from the cost map, priced by the group's deployments.
+    ctx.estimated_cost = state.cost_service.estimate_request_cost(
+        state.router.models(),
+        &ctx.model_name,
+        ctx.estimated_input_tokens as u64,
+        crate::proxy::cost::model_map::requested_max_output_tokens(&ctx.params),
+    );
+>>>>>>> origin/main
 
     // Execute pipeline
     let pipeline = PipelineBuilder::chat_completions();

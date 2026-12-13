@@ -76,8 +76,13 @@ pub async fn rerank(
         }
     };
 
-    // Build parameters
-    let mut params = HashMap::new();
+    // Build parameters: every forwardable client key plus the named fields.
+    let mut params: HashMap<String, serde_json::Value> = request
+        .extra
+        .iter()
+        .filter(|(k, v)| super::types::is_forwardable_param(k, v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     if let Some(top_n) = request.top_n {
         params.insert("top_n".to_string(), serde_json::Value::from(top_n));
     }
@@ -144,7 +149,9 @@ pub async fn rerank(
         }
         Err(err) => {
             let error_message = err.to_string();
-            let error_status = infer_status_code_from_error(&error_message);
+            let error_status = crate::providers::error::ProviderError::find(&err)
+                .and_then(|pe| StatusCode::from_u16(pe.status_code()).ok())
+                .unwrap_or_else(|| infer_status_code_from_error(&error_message));
             let latency_ms = start_time.elapsed().as_millis() as i32;
 
             // Log failed request to database
@@ -178,6 +185,9 @@ pub async fn rerank(
                 }
             });
 
+            if let Some(pe) = crate::providers::error::ProviderError::find(&err) {
+                return (error_status, Json(pe.openai_error_body())).into_response();
+            }
             let error = ErrorResponse::new("rerank_error", error_status.as_str(), error_message);
             (error_status, Json(error)).into_response()
         }

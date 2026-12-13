@@ -17,16 +17,16 @@ use crate::providers::{
     huggingface::HuggingFaceProvider, nvidia_nim::NvidiaNIMProvider, ollama::OllamaProvider,
     openai::OpenAIProvider, openai_compatible::OpenAICompatibleProvider, qianfan::QianfanProvider,
     replicate::ReplicateProvider, sagemaker::SageMakerProvider, vertex_ai::VertexAIProvider,
-    voyage::VoyageProvider, writer::WriterProvider, zhipu::ZhipuProvider,
+    writer::WriterProvider, zhipu::ZhipuProvider,
 };
 
 // Import providers using the generic OpenAI-compatible base
 use crate::providers::openai_compat_base::{
     gemini_openai_base, DeepInfraConfig, DeepInfraProvider, DeepseekConfig, DeepseekProvider,
     FireworksConfig, FireworksProvider, GeminiConfig, GeminiProvider, GroqConfig, GroqProvider,
-    MistralConfig, MistralProvider, OpenRouterConfig, OpenRouterProvider, PerplexityConfig,
-    PerplexityProvider, TogetherAIProvider, TogetherConfig, VllmConfig, VllmProvider, XaiConfig,
-    XaiProvider,
+    JinaConfig, JinaProvider, MistralConfig, MistralProvider, OpenRouterConfig, OpenRouterProvider,
+    PerplexityConfig, PerplexityProvider, TogetherAIProvider, TogetherConfig, VllmConfig,
+    VllmProvider, VoyageAIProvider, VoyageConfig, XaiConfig, XaiProvider,
 };
 
 // Re-use the macro from parent module
@@ -445,12 +445,11 @@ impl ProviderFactoryTrait for VoyageProviderFactory {
     }
 
     fn create(&self, config: &ProviderConfig) -> Result<Arc<dyn ProviderTrait>> {
-        let api_key = config
-            .api_key
-            .clone()
-            .ok_or_else(|| anyhow!("API key required for Voyage provider"))?;
-        let provider = VoyageProvider::from_model_string(&config.model, api_key)?;
-        Ok(Arc::new(provider))
+        Ok(Arc::new(VoyageAIProvider::from_provider_config(
+            config,
+            VoyageConfig,
+            true,
+        )?))
     }
 
     fn requirements(&self) -> ProviderRequirements {
@@ -1046,12 +1045,9 @@ impl ProviderFactoryTrait for JinaProviderFactory {
     }
 
     fn create(&self, config: &ProviderConfig) -> Result<Arc<dyn ProviderTrait>> {
-        let api_key = config
-            .api_key
-            .clone()
-            .ok_or_else(|| anyhow!("API key required for Jina AI provider"))?;
-        let provider = OpenAICompatibleProvider::jina(api_key, config.model.clone());
-        Ok(Arc::new(provider))
+        Ok(Arc::new(JinaProvider::from_provider_config(
+            config, JinaConfig, true,
+        )?))
     }
 
     fn requirements(&self) -> ProviderRequirements {
