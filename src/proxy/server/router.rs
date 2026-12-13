@@ -220,6 +220,9 @@ impl ProxyServer {
             .route("/v1/completions", post(routes::llm::completions))
             .route("/v1/embeddings", post(routes::llm::embeddings))
             .route("/v1/rerank", post(routes::llm::rerank))
+            // LiteLLM serves rerank at /rerank, /v1/rerank and /v2/rerank.
+            .route("/rerank", post(routes::llm::rerank))
+            .route("/v2/rerank", post(routes::llm::rerank))
             .route("/v1/models", get(routes::llm::list_models))
             // OpenAI Responses API and Anthropic Messages API, translated to and from
             // chat completions for any deployment (see routes/llm/inbound.rs)

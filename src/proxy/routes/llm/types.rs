@@ -170,6 +170,14 @@ pub struct EmbeddingRequest {
     pub input: Value,
     pub encoding_format: Option<String>,
     pub dimensions: Option<i32>,
+    /// End-user id, forwarded upstream.
+    #[serde(default)]
+    pub user: Option<String>,
+    /// Other provider parameters (`input_type`, `task_type`, ...), forwarded
+    /// unless proxy-only.
+    #[serde(flatten)]
+    #[schema(ignore)]
+    pub extra: HashMap<String, Value>,
 }
 
 impl EmbeddingRequest {
@@ -226,6 +234,11 @@ pub struct RerankRequest {
     pub return_documents: Option<bool>,
     /// Maximum chunks per document (for long documents)
     pub max_chunks_per_doc: Option<usize>,
+    /// Other provider parameters (`rank_fields`, `max_tokens_per_doc`, ...),
+    /// forwarded unless proxy-only.
+    #[serde(flatten)]
+    #[schema(ignore)]
+    pub extra: HashMap<String, Value>,
 }
 
 impl RerankRequest {
