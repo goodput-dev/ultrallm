@@ -157,7 +157,7 @@ pub async fn image_generations(
         return (StatusCode::FORBIDDEN, Json(error)).into_response();
     }
 
-    let request: ImageGenerationRequest = match serde_json::from_value(raw.clone()) {
+    let request = match <ImageGenerationRequest as serde::Deserialize>::deserialize(&raw) {
         Ok(r) => r,
         Err(err) => {
             let error = ErrorResponse::new("invalid_request", "BAD_REQUEST", err.to_string());

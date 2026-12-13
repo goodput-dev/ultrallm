@@ -383,7 +383,7 @@ pub async fn text_to_speech(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let request: TextToSpeechRequest = match serde_json::from_value(raw.clone()) {
+    let request = match <TextToSpeechRequest as serde::Deserialize>::deserialize(&raw) {
         Ok(r) => r,
         Err(err) => {
             return error_response(StatusCode::BAD_REQUEST, "invalid_request", err.to_string())
