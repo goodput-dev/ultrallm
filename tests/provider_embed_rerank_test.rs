@@ -141,7 +141,7 @@ async fn jina_together_cohere_rerank_and_aliases() {
             format!("Bearer {cohere_key}").as_str(),
         ))
         .respond_with(ResponseTemplate::new(429).set_body_json(json!({"message": "rate limited"})))
-        .expect(1)
+        .expect(1..) // the router retries 429s
         .mount(&upstream)
         .await;
 
