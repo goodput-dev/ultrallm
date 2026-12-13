@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-13
+
+### Fixed
+- **Batches:** each line of a batch runs as the API key (or user) that submitted the batch,
+  so its model allow-list, budget and rate limits apply. A line must be a `POST` to the
+  batch's own endpoint; other lines fail without being sent. Before, lines ran with the
+  master key at any gateway URL (#66).
+- **Webhooks:** signing secrets and credential headers are masked when webhooks are read
+  back (`has_secret` says whether one is set). An update that omits the secret, or sends
+  back the masked value, keeps the stored secret (#58).
+- **Health:** `/health` reports `uptime_seconds` since startup and a readable `uptime`.
+  The admin UI's Health page shows the uptime instead of `NaN`, and the database state
+  from `/ready` (#57).
+- **Metrics:** Prometheus label values are matched to their label names, so HTTP metrics
+  no longer swap `method`, `path` and `status` values (#67).
+- **Routing:** a non-streaming request returns `429 rate_limit_exceeded` instead of `500`
+  when no deployment of the model can take it (#68).
+- **Spend:** streamed responses are priced by the deployment that served them, not the
+  model alias (#56).
+
+### Tests
+- A regression test pins the v0.2.0 fix for early `BUDGET_EXCEEDED` refusals from the
+  flat-rate cost estimate (#70).
+
 ## [0.2.0] - 2026-12-13
 
 LiteLLM parity release. The row-by-row status is in `docs/LITELLM_PARITY.md`.

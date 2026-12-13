@@ -19,7 +19,7 @@ tracing = "0.1"
 
 [package]
 name = "ultrallm"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "The LLM gateway your security and compliance teams sign off on — a single, signed, dependency-light Rust proxy with tamper-evident audit lineage, supply-chain provenance, and FIPS."
 license = "MIT"

@@ -1,6 +1,6 @@
 {
   "name": "@ultrallm/node",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "High-performance LLM provider access for 35+ providers",
   "main": "index.js",
   "types": "index.d.ts",
