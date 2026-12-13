@@ -84,12 +84,54 @@ fn error_response(status: StatusCode, error_code: &str, message: impl Into<Strin
     (status, Json(error)).into_response()
 }
 
+/// Headers other API clients put the proxy key in: Anthropic SDKs send `x-api-key`,
+/// Azure-style clients `api-key`, Google GenAI SDKs `x-goog-api-key`.
+pub const ALTERNATE_KEY_HEADERS: [&str; 3] = ["x-api-key", "api-key", "x-goog-api-key"];
+
+/// Marker in the request extensions: the `Authorization` header was not sent by the
+/// client but built by [`auth_middleware`] from one of [`ALTERNATE_KEY_HEADERS`].
+#[derive(Clone, Debug)]
+pub struct SynthesizedAuthorization {
+    /// The header the key came from.
+    pub source: &'static str,
+}
+
+/// When a request has no `Authorization` header but carries its key in one of
+/// [`ALTERNATE_KEY_HEADERS`], add `Authorization: Bearer <key>` so authentication, rate
+/// limiting and the handlers all see the same credential (LiteLLM accepts these headers too).
+fn normalize_credentials(request: &mut Request) {
+    if request.headers().contains_key("authorization") {
+        return;
+    }
+    for name in ALTERNATE_KEY_HEADERS {
+        let Some(key) = request
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        else {
+            continue;
+        };
+        let key = key.strip_prefix("Bearer ").unwrap_or(key);
+        if let Ok(value) = HeaderValue::from_str(&format!("Bearer {key}")) {
+            request.headers_mut().insert("authorization", value);
+            request
+                .extensions_mut()
+                .insert(SynthesizedAuthorization { source: name });
+        }
+        return;
+    }
+}
+
 /// Authentication middleware
 pub async fn auth_middleware(
     State(state): State<AppState>,
     mut request: Request,
     next: Next,
 ) -> Response {
+    normalize_credentials(&mut request);
+
     // Extract authorization header
     let auth_header = request
         .headers()

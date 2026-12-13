@@ -94,6 +94,10 @@ pub struct RequestContext {
     // === Metadata ===
     /// Timestamp when request was received
     pub created_at: DateTime<Utc>,
+
+    /// The public endpoint the client called, recorded in the request log
+    /// (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`).
+    pub endpoint: &'static str,
 }
 
 impl RequestContext {
@@ -159,6 +163,7 @@ impl RequestContext {
             #[cfg(feature = "plugins")]
             plugin_context: None,
             created_at: Utc::now(),
+            endpoint: "/v1/chat/completions",
         }
     }
 
