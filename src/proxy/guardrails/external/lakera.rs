@@ -1,239 +1,137 @@
-//! Lakera AI Guardrail
+//! `lakera_v2` (alias `lakera`): Lakera Guard v2.
 //!
-//! Lakera Guard provides protection against prompt injection attacks,
-//! jailbreaks, and other LLM security vulnerabilities.
+//! `POST {api_base}/v2/guard` (default `https://api.lakera.ai`) with
+//! `Authorization: Bearer <api_key>` and
+//! `{"messages": [{"role": "user", "content": <text>}], "breakdown": true,
+//!   "project_id"?: ...}`. The response's `flagged` decides; `breakdown[]` entries with
+//! `detected: true` become detections. The checked text is sent as a single user
+//! message (system prompts included), not as the original message list.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use serde_json::{json, Value};
+use std::time::Instant;
 
-use super::{ExternalGuardrailProvider, GuardrailContext, GuardrailResult};
-use crate::proxy::guardrails::{Detection, GuardrailAction};
+use super::{http_client, vendor_error};
+use crate::proxy::guardrails::{
+    Detection, Guardrail, GuardrailAction, GuardrailContext, GuardrailResult,
+};
 
-const LAKERA_DEFAULT_URL: &str = "https://api.lakera.ai/v1/prompt_injection";
+pub const LAKERA_DEFAULT_BASE: &str = "https://api.lakera.ai";
 
-/// Lakera AI guardrail for prompt injection detection
 pub struct LakeraGuardrail {
+    name: String,
+    action: GuardrailAction,
     client: Client,
     api_key: String,
-    endpoint: String,
-    threshold: f64,
-    timeout_ms: u64,
+    api_base: String,
+    project_id: Option<String>,
 }
 
 impl LakeraGuardrail {
-    /// Create a new Lakera guardrail
     pub fn new(
+        name: String,
+        action: GuardrailAction,
         api_key: String,
-        endpoint: Option<String>,
-        threshold: Option<f64>,
+        api_base: Option<String>,
+        project_id: Option<String>,
         timeout_ms: Option<u64>,
     ) -> Self {
-        let timeout = timeout_ms.unwrap_or(5000);
-        let client = Client::builder()
-            .timeout(Duration::from_millis(timeout))
-            .build()
-            .expect("Failed to create HTTP client");
-
         Self {
-            client,
+            name,
+            action,
+            client: http_client(timeout_ms),
             api_key,
-            endpoint: endpoint.unwrap_or_else(|| LAKERA_DEFAULT_URL.to_string()),
-            threshold: threshold.unwrap_or(0.5),
-            timeout_ms: timeout,
+            api_base: api_base
+                .unwrap_or_else(|| LAKERA_DEFAULT_BASE.into())
+                .trim_end_matches('/')
+                .to_string(),
+            project_id,
         }
     }
-}
 
-/// Lakera API request
-#[derive(Debug, Serialize)]
-struct LakeraRequest {
-    input: String,
-}
-
-/// Lakera API response
-#[derive(Debug, Deserialize)]
-struct LakeraResponse {
-    model: String,
-    results: Vec<LakeraResult>,
-}
-
-#[derive(Debug, Deserialize)]
-struct LakeraResult {
-    categories: LakeraCategories,
-    category_scores: LakeraScores,
-    flagged: bool,
-    payload: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct LakeraCategories {
-    prompt_injection: bool,
-    jailbreak: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct LakeraScores {
-    prompt_injection: f64,
-    jailbreak: f64,
-}
-
-impl LakeraResult {
-    fn get_flagged_categories(&self, threshold: f64) -> Vec<Detection> {
-        let mut detections = Vec::new();
-
-        if self.categories.prompt_injection || self.category_scores.prompt_injection >= threshold {
-            detections.push(Detection {
-                detection_type: "prompt_injection".to_string(),
-                matched_text: None,
-                position: None,
-                confidence: self.category_scores.prompt_injection,
-            });
+    async fn guard(&self, role: &str, content: &str) -> Result<GuardrailResult> {
+        let start = Instant::now();
+        let mut body = json!({
+            "messages": [{"role": role, "content": content}],
+            "breakdown": true
+        });
+        if let Some(p) = &self.project_id {
+            body["project_id"] = json!(p);
         }
-
-        if self.categories.jailbreak || self.category_scores.jailbreak >= threshold {
-            detections.push(Detection {
-                detection_type: "jailbreak".to_string(),
-                matched_text: None,
-                position: None,
-                confidence: self.category_scores.jailbreak,
-            });
+        let resp = self
+            .client
+            .post(format!("{}/v2/guard", self.api_base))
+            .bearer_auth(&self.api_key)
+            .json(&body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(vendor_error("lakera", resp).await);
         }
-
-        detections
+        let v: Value = resp.json().await?;
+        let ms = start.elapsed().as_millis() as u64;
+        let flagged = v
+            .get("flagged")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| anyhow::anyhow!("lakera response has no `flagged`"))?;
+        if !flagged {
+            return Ok(GuardrailResult::pass(&self.name, ms));
+        }
+        let detections: Vec<Detection> = v
+            .get("breakdown")
+            .and_then(Value::as_array)
+            .map(|b| {
+                b.iter()
+                    .filter(|d| d.get("detected").and_then(Value::as_bool) == Some(true))
+                    .map(|d| Detection {
+                        detection_type: d
+                            .get("detector_type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("lakera")
+                            .to_string(),
+                        matched_text: None,
+                        position: None,
+                        confidence: 1.0,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let kinds: Vec<&str> = detections
+            .iter()
+            .map(|d| d.detection_type.as_str())
+            .collect();
+        let msg = if kinds.is_empty() {
+            "Lakera Guard flagged the content".to_string()
+        } else {
+            format!("Lakera Guard flagged the content: {}", kinds.join(", "))
+        };
+        Ok(GuardrailResult::fail(
+            &self.name,
+            self.action.clone(),
+            msg,
+            detections,
+            ms,
+        ))
     }
 }
 
 #[async_trait]
-impl ExternalGuardrailProvider for LakeraGuardrail {
+impl Guardrail for LakeraGuardrail {
     fn name(&self) -> &str {
-        "lakera"
+        &self.name
     }
 
-    async fn check_content(
-        &self,
-        content: &str,
-        _context: &GuardrailContext,
-    ) -> Result<GuardrailResult> {
-        let start = Instant::now();
-
-        let request = LakeraRequest {
-            input: content.to_string(),
-        };
-
-        let response = self
-            .client
-            .post(&self.endpoint)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .json(&request)
-            .send()
-            .await
-            .context("Failed to send request to Lakera API")?;
-
-        let latency_ms = start.elapsed().as_millis() as u64;
-
-        if !response.status().is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            return Ok(GuardrailResult {
-                passed: true, // Fail open
-                guardrail_name: self.name().to_string(),
-                message: Some(format!("Lakera API error: {}", error_text)),
-                detections: vec![],
-                action: GuardrailAction::Allow,
-                latency_ms,
-            });
-        }
-
-        let lakera_response: LakeraResponse = response
-            .json()
-            .await
-            .context("Failed to parse Lakera response")?;
-
-        // Check if any content was flagged
-        if let Some(result) = lakera_response.results.first() {
-            let detections = result.get_flagged_categories(self.threshold);
-            let passed = detections.is_empty();
-
-            return Ok(GuardrailResult {
-                passed,
-                guardrail_name: self.name().to_string(),
-                message: if passed {
-                    None
-                } else {
-                    let types: Vec<String> = detections
-                        .iter()
-                        .map(|d| d.detection_type.clone())
-                        .collect();
-                    Some(format!("Lakera detected: {}", types.join(", ")))
-                },
-                detections,
-                action: if passed {
-                    GuardrailAction::Allow
-                } else {
-                    GuardrailAction::Block
-                },
-                latency_ms,
-            });
-        }
-
-        Ok(GuardrailResult {
-            passed: true,
-            guardrail_name: self.name().to_string(),
-            message: None,
-            detections: vec![],
-            action: GuardrailAction::Allow,
-            latency_ms,
-        })
+    fn kind(&self) -> &'static str {
+        "lakera_v2"
     }
 
-    fn timeout_ms(&self) -> u64 {
-        self.timeout_ms
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_default_endpoint() {
-        let guardrail = LakeraGuardrail::new("test-key".to_string(), None, None, None);
-
-        assert_eq!(guardrail.endpoint, LAKERA_DEFAULT_URL);
+    async fn check_input(&self, content: &str, _: &GuardrailContext) -> Result<GuardrailResult> {
+        self.guard("user", content).await
     }
 
-    #[test]
-    fn test_custom_endpoint() {
-        let guardrail = LakeraGuardrail::new(
-            "test-key".to_string(),
-            Some("https://custom.lakera.ai/v1/check".to_string()),
-            None,
-            None,
-        );
-
-        assert_eq!(guardrail.endpoint, "https://custom.lakera.ai/v1/check");
-    }
-
-    #[test]
-    fn test_flagged_categories() {
-        let result = LakeraResult {
-            categories: LakeraCategories {
-                prompt_injection: true,
-                jailbreak: false,
-            },
-            category_scores: LakeraScores {
-                prompt_injection: 0.9,
-                jailbreak: 0.1,
-            },
-            flagged: true,
-            payload: None,
-        };
-
-        let detections = result.get_flagged_categories(0.5);
-        assert_eq!(detections.len(), 1);
-        assert_eq!(detections[0].detection_type, "prompt_injection");
+    async fn check_output(&self, content: &str, _: &GuardrailContext) -> Result<GuardrailResult> {
+        self.guard("assistant", content).await
     }
 }

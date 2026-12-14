@@ -59,6 +59,12 @@ impl RequestLogRepository for SqliteRequestLogRepository {
         .execute(&self.pool)
         .await?;
 
+        add_spend(
+            super::governance::SqlGovernanceRepository::sqlite(self.pool.clone()),
+            &log,
+        )
+        .await;
+
         Ok(log)
     }
 
@@ -308,6 +314,12 @@ impl RequestLogRepository for PostgresRequestLogRepository {
         .execute(&self.pool)
         .await?;
 
+        add_spend(
+            super::governance::SqlGovernanceRepository::postgres(self.pool.clone()),
+            &log,
+        )
+        .await;
+
         Ok(log)
     }
 
@@ -493,5 +505,16 @@ impl RequestLogRepository for PostgresRequestLogRepository {
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected())
+    }
+}
+
+/// Add a logged request's cost to its key, team, organisation and user.
+async fn add_spend(repo: super::governance::SqlGovernanceRepository, log: &RequestLog) {
+    use super::governance::GovernanceRepository;
+    let Some(cost) = log.cost.filter(|c| *c > 0.0) else {
+        return;
+    };
+    if let Err(e) = repo.add_spend(log.api_key_id, log.user_id, cost).await {
+        tracing::warn!("Failed to record spend for request {}: {e}", log.id);
     }
 }

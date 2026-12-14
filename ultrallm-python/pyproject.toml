@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "ultrallm"
-version = "0.1.0"
+version = "0.2.1"
 description = "High-performance LLM provider access for 35+ providers"
 readme = "README.md"
 license = { text = "MIT" }

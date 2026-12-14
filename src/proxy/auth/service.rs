@@ -340,6 +340,45 @@ impl AuthService {
         }
     }
 
+    /// Authenticate as a stored API key or user, by id, for work the gateway does on
+    /// their behalf (batch lines). The caller must already hold the master key. The key
+    /// must still be active and unexpired, and the user active, at the time of the call.
+    pub async fn authenticate_as(
+        &self,
+        api_key_id: Option<Uuid>,
+        user_id: Option<Uuid>,
+    ) -> Result<AuthResult, AuthError> {
+        if let Some(key_id) = api_key_id {
+            let api_key = self
+                .database
+                .api_keys()
+                .find_by_id(key_id)
+                .await?
+                .ok_or(AuthError::ApiKeyNotFound)?;
+            if !api_key.is_valid() {
+                if api_key.expires_at.is_some_and(|at| at <= Utc::now()) {
+                    return Err(AuthError::ApiKeyExpired);
+                }
+                return Err(AuthError::ApiKeyInactive);
+            }
+            let user = self.database.users().find_by_id(api_key.user_id).await?;
+            return Ok(AuthResult::ApiKey(api_key, user));
+        }
+        if let Some(user_id) = user_id {
+            let user = self
+                .database
+                .users()
+                .find_by_id(user_id)
+                .await?
+                .ok_or(AuthError::UserNotFound)?;
+            if !user.is_active {
+                return Err(AuthError::UserNotFound);
+            }
+            return Ok(AuthResult::User(user));
+        }
+        Ok(AuthResult::MasterKey)
+    }
+
     /// Generate a new API key
     fn generate_api_key(&self) -> String {
         let mut rng = rand::thread_rng();
@@ -355,6 +394,12 @@ impl AuthService {
             HmacSha256::new_from_slice(&self.api_key_secret).expect("HMAC accepts any key size");
         mac.update(api_key.as_bytes());
         hex::encode(mac.finalize().into_bytes())
+    }
+
+    /// Find a stored API key from its secret value (`sk-...`).
+    pub async fn find_api_key_by_value(&self, api_key: &str) -> anyhow::Result<Option<ApiKey>> {
+        let hash = self.hash_api_key(api_key);
+        self.database.api_keys().find_by_hash(&hash).await
     }
 
     /// Get JWT service

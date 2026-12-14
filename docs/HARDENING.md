@@ -1,37 +1,36 @@
-# Secure-by-Default Hardening
+# Hardening
 
-*Free core. Roadmap W5.*
-
-UltraLLM ships safe defaults and gives you a one-command audit. Run it in CI.
+*MIT core.*
 
 ## `ultrallm doctor`
 
 ```bash
-ultrallm doctor --config prod.yaml
-# exits non-zero if any FAIL is found
+ultrallm doctor --config prod.yaml     # or --dev for the built-in dev config
 ```
 
-Checks:
+It prints one line per check and a summary, and exits 1 if any check FAILs, so you can run it in CI.
 
-| Check | Severity | Why |
-|---|---|---|
-| Weak/default `JWT_SECRET` / `MASTER_KEY` | FAIL | credential takeover |
-| Wildcard CORS (`*`) | FAIL | cross-origin abuse |
-| TLS not configured | WARN | plaintext transport |
-| Verbose logging (`RUST_LOG=debug/trace`) | WARN | sensitive-data leakage |
-| Provider `api_base` is private/loopback/link-local or `169.254.169.254` | WARN | SSRF / cloud-metadata exfiltration (cf. LiteLLM CVE-class #24952) |
-| Audit / offline / FIPS posture | INFO | trust configuration |
+| Check | Result |
+|---|---|
+| `JWT_SECRET` / `MASTER_KEY` **environment variables** are empty, contain `dev-secret` or `change`, or `MASTER_KEY` equals `sk-master-key-for-admin` | FAIL |
+| `JWT_SECRET` / `MASTER_KEY` not set in the environment | WARN (values set only in the config file are not inspected) |
+| `server.cors_allowed_origins` contains `*` | FAIL |
+| `server.ssl` not configured | WARN |
+| `RUST_LOG` contains `debug` or `trace` | WARN |
+| A `model_list` entry's `api_base` host is `169.254.169.254`, `*.metadata.google.internal`, a private, loopback or link-local IPv4 address, or IPv6 loopback | WARN |
+| Audit lineage (`security.audit.enabled`), `security.offline`, `security.fips` | PASS / INFO only |
 
-## Baseline already enforced
+Known gap: hostnames such as `localhost` are not flagged, only IP literals ([#8](https://github.com/goodput-dev/ultrallm/issues/8)). The audit line reports the config flag only. It does not show whether the server will actually record audit events (see [AUDIT_LINEAGE.md](AUDIT_LINEAGE.md)).
 
-- Config loader rejects known weak dev secrets unless `ALLOW_INSECURE_SECRETS=true`.
-- Trusted-proxy validation guards against IP spoofing; DB credentials are sanitized in logs.
-- CORS is restrictive (same-origin) unless origins are explicitly configured.
+## Baseline enforced at startup
 
-## Follow-ups (enforced-by-default, in progress)
+- The config loader requires `JWT_SECRET` to be at least 32 characters. It rejects secrets containing known weak values (`secret`, `change-me`, `test`, `insecure`, ...) unless `ALLOW_INSECURE_SECRETS=true`. A master key must be at least 32 characters.
+- CORS, when enabled, allows no cross-origin requests unless `server.cors_allowed_origins` lists them.
+- Trusted-proxy settings (`server.trusted_proxies`) control which forwarded client-IP headers are believed.
+- The database URL is logged with its credentials stripped.
 
-These detection checks are being promoted to runtime enforcement, mirroring real LiteLLM CVEs:
+## Not enforced yet
 
-- **Authenticated `/metrics` by default** (LiteLLM #24530 leaked PII to anonymous scrapers).
-- **Fail-closed guardrails** — evaluation errors block rather than pass (LiteLLM #30728 failed open).
-- **Runtime SSRF blocking** on `api_base` using `ssrf_host_risk()` (currently surfaced by `doctor`).
+- `/metrics` (Prometheus) is served without authentication. Restrict it at the network layer.
+- A guardrail that errors is skipped (logged as a warning), and a plugin that errors is skipped too: both fail open.
+- Risky provider `api_base` values are not blocked at runtime. `doctor` only reports them.

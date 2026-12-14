@@ -53,14 +53,16 @@ pub struct S3Cache {
     bucket: String,
     /// Key prefix for cache entries
     prefix: String,
-    /// S3 endpoint URL (for custom S3-compatible storage)
-    endpoint: String,
+    /// Custom endpoint (path-style addressing); `None` means AWS virtual-hosted style
+    endpoint: Option<String>,
     /// AWS region
     region: String,
     /// Access key ID
     access_key_id: String,
     /// Secret access key
     secret_access_key: String,
+    /// Session token for temporary credentials
+    session_token: Option<String>,
     /// Statistics
     stats: Arc<AtomicStats>,
 }
@@ -81,144 +83,199 @@ pub struct S3CacheConfig {
     pub access_key_id: String,
     /// AWS secret access key
     pub secret_access_key: String,
+    /// AWS session token (temporary credentials)
+    pub session_token: Option<String>,
+}
+
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(data))
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key)?;
+    mac.update(data);
+    Ok(mac.finalize().into_bytes().to_vec())
+}
+
+/// AWS Signature Version 4 for one request (header-based auth, no query string).
+/// `headers` are the lower-cased headers to sign (must include `host`); returns the
+/// `Authorization` header value.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sigv4_authorization(
+    method: &str,
+    canonical_uri: &str,
+    headers: &[(String, String)],
+    payload_hash: &str,
+    amz_date: &str,
+    region: &str,
+    service: &str,
+    access_key_id: &str,
+    secret_access_key: &str,
+) -> Result<String> {
+    let mut headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    headers.sort();
+    let canonical_headers: String = headers.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
+    let signed_headers = headers
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .collect::<Vec<_>>()
+        .join(";");
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
+    let date_stamp = amz_date
+        .get(0..8)
+        .ok_or_else(|| anyhow!("bad x-amz-date {amz_date:?}"))?;
+    let scope = format!("{date_stamp}/{region}/{service}/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+    let k_date = hmac_sha256(
+        format!("AWS4{secret_access_key}").as_bytes(),
+        date_stamp.as_bytes(),
+    )?;
+    let k_region = hmac_sha256(&k_date, region.as_bytes())?;
+    let k_service = hmac_sha256(&k_region, service.as_bytes())?;
+    let k_signing = hmac_sha256(&k_service, b"aws4_request")?;
+    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes())?);
+    Ok(format!(
+        "AWS4-HMAC-SHA256 Credential={access_key_id}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    ))
 }
 
 impl S3Cache {
     /// Create a new S3 cache
     pub fn new(config: S3CacheConfig) -> Self {
-        let endpoint = config
-            .endpoint_url
-            .unwrap_or_else(|| format!("https://s3.{}.amazonaws.com", config.region));
-
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .unwrap_or_default(),
             bucket: config.bucket,
             prefix: config.prefix,
-            endpoint,
+            endpoint: config.endpoint_url,
             region: config.region,
             access_key_id: config.access_key_id,
             secret_access_key: config.secret_access_key,
+            session_token: config.session_token,
             stats: Arc::new(AtomicStats::new()),
         }
     }
 
-    /// Get the full S3 key for a cache key
+    /// Get the object key for a cache key. Cache keys can hold characters that need
+    /// escaping in URLs (`:` and any namespace), so the object name is their SHA-256.
     fn get_s3_key(&self, key: &str) -> String {
+        let name = sha256_hex(key.as_bytes());
         if self.prefix.is_empty() {
-            format!("{}.json", key)
+            format!("{}.json", name)
         } else {
-            format!("{}/{}.json", self.prefix, key)
+            format!("{}/{}.json", self.prefix, name)
         }
     }
 
-    /// Get the full S3 URL for a key
+    /// Get the full URL for a cache key: path-style on a custom endpoint, virtual-hosted
+    /// style on AWS.
     fn get_url(&self, key: &str) -> String {
         let s3_key = self.get_s3_key(key);
-        format!("{}/{}/{}", self.endpoint, self.bucket, s3_key)
+        self.object_url(&s3_key)
     }
 
-    /// Generate AWS Signature Version 4 authorization header
-    /// This is a simplified implementation - in production, use aws-sdk-s3
-    fn sign_request(
+    fn object_url(&self, object: &str) -> String {
+        match &self.endpoint {
+            Some(endpoint) => format!("{}/{}/{}", endpoint, self.bucket, object),
+            None => format!(
+                "https://{}.s3.{}.amazonaws.com/{}",
+                self.bucket, self.region, object
+            ),
+        }
+    }
+
+    /// Send a signed request.
+    async fn send(
         &self,
-        method: &str,
+        method: reqwest::Method,
         url: &str,
-        content_hash: &str,
-        _date: &str,
-    ) -> Result<String> {
-        use hmac::{Hmac, Mac};
-        use sha2::Sha256;
-
-        type HmacSha256 = Hmac<Sha256>;
-
-        let datetime = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-        let date_stamp = &datetime[0..8];
-
-        // Parse URL to get host and path
-        let parsed_url = url::Url::parse(url)?;
-        let host = parsed_url
-            .host_str()
-            .ok_or_else(|| anyhow!("No host in URL"))?;
-        let path = parsed_url.path();
-
-        // Create canonical request
-        let canonical_request = format!(
-            "{}\n{}\n\nhost:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n\nhost;x-amz-content-sha256;x-amz-date\n{}",
-            method, path, host, content_hash, datetime, content_hash
-        );
-
-        // Create string to sign
-        let credential_scope = format!("{}/{}/s3/aws4_request", date_stamp, self.region);
-        let canonical_request_hash = {
-            use sha2::Digest;
-            let mut hasher = Sha256::new();
-            hasher.update(canonical_request.as_bytes());
-            hex::encode(hasher.finalize())
+        body: Option<Vec<u8>>,
+    ) -> Result<reqwest::Response> {
+        let parsed = url::Url::parse(url)?;
+        let host = match (parsed.host_str(), parsed.port()) {
+            (Some(h), Some(p)) => format!("{h}:{p}"),
+            (Some(h), None) => h.to_string(),
+            _ => return Err(anyhow!("no host in S3 URL {url}")),
         };
-
-        let string_to_sign = format!(
-            "AWS4-HMAC-SHA256\n{}\n{}\n{}",
-            datetime, credential_scope, canonical_request_hash
-        );
-
-        // Calculate signing key
-        let k_date = {
-            let mut mac =
-                HmacSha256::new_from_slice(format!("AWS4{}", self.secret_access_key).as_bytes())?;
-            mac.update(date_stamp.as_bytes());
-            mac.finalize().into_bytes()
+        let payload_hash = match &body {
+            Some(b) => sha256_hex(b),
+            None => EMPTY_SHA256.to_string(),
         };
+        let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+        let mut headers = vec![
+            ("host".to_string(), host),
+            ("x-amz-content-sha256".to_string(), payload_hash.clone()),
+            ("x-amz-date".to_string(), amz_date.clone()),
+        ];
+        if let Some(token) = &self.session_token {
+            headers.push(("x-amz-security-token".to_string(), token.clone()));
+        }
+        let authorization = sigv4_authorization(
+            method.as_str(),
+            parsed.path(),
+            &headers,
+            &payload_hash,
+            &amz_date,
+            &self.region,
+            "s3",
+            &self.access_key_id,
+            &self.secret_access_key,
+        )?;
+        let mut req = self
+            .client
+            .request(method, url)
+            .header("Authorization", authorization);
+        for (k, v) in headers.iter().filter(|(k, _)| k != "host") {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        if let Some(b) = body {
+            req = req.header("Content-Type", "application/json").body(b);
+        }
+        Ok(req.send().await?)
+    }
 
-        let k_region = {
-            let mut mac = HmacSha256::new_from_slice(&k_date)?;
-            mac.update(self.region.as_bytes());
-            mac.finalize().into_bytes()
-        };
-
-        let k_service = {
-            let mut mac = HmacSha256::new_from_slice(&k_region)?;
-            mac.update(b"s3");
-            mac.finalize().into_bytes()
-        };
-
-        let k_signing = {
-            let mut mac = HmacSha256::new_from_slice(&k_service)?;
-            mac.update(b"aws4_request");
-            mac.finalize().into_bytes()
-        };
-
-        // Calculate signature
-        let signature = {
-            let mut mac = HmacSha256::new_from_slice(&k_signing)?;
-            mac.update(string_to_sign.as_bytes());
-            hex::encode(mac.finalize().into_bytes())
-        };
-
-        // Create authorization header
-        let auth_header = format!(
-            "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={}",
-            self.access_key_id, credential_scope, signature
-        );
-
-        Ok(auth_header)
+    /// Check at startup that the bucket answers and accepts the credentials: a GET of an
+    /// object that does not exist must give 404 (403 means bad credentials or no access).
+    pub async fn check(&self) -> Result<()> {
+        let url = self.object_url(&if self.prefix.is_empty() {
+            "ultrallm-cache-probe.json".to_string()
+        } else {
+            format!("{}/ultrallm-cache-probe.json", self.prefix)
+        });
+        let resp = self
+            .send(reqwest::Method::GET, &url, None)
+            .await
+            .map_err(|e| anyhow!("S3 cache: cannot reach {url}: {e}"))?;
+        let status = resp.status();
+        if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
+            Ok(())
+        } else {
+            let body = resp.text().await.unwrap_or_default();
+            Err(anyhow!(
+                "S3 cache: bucket {} rejected the probe request: {status} {body}",
+                self.bucket
+            ))
+        }
     }
 
     /// Make a GET request to S3
     async fn s3_get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         let url = self.get_url(key);
-        let datetime = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-        let content_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; // Empty body hash
-
-        let auth_header = self.sign_request("GET", &url, content_hash, &datetime)?;
-
-        let response = self
-            .client
-            .get(&url)
-            .header("Authorization", auth_header)
-            .header("x-amz-content-sha256", content_hash)
-            .header("x-amz-date", datetime)
-            .send()
-            .await?;
+        let response = self.send(reqwest::Method::GET, &url, None).await?;
 
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
@@ -236,27 +293,8 @@ impl S3Cache {
     /// Make a PUT request to S3
     async fn s3_put(&self, key: &str, data: &[u8]) -> Result<()> {
         let url = self.get_url(key);
-        let datetime = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-
-        // Calculate content hash
-        let content_hash = {
-            use sha2::Digest;
-            let mut hasher = sha2::Sha256::new();
-            hasher.update(data);
-            hex::encode(hasher.finalize())
-        };
-
-        let auth_header = self.sign_request("PUT", &url, &content_hash, &datetime)?;
-
         let response = self
-            .client
-            .put(&url)
-            .header("Authorization", auth_header)
-            .header("x-amz-content-sha256", &content_hash)
-            .header("x-amz-date", datetime)
-            .header("Content-Type", "application/json")
-            .body(data.to_vec())
-            .send()
+            .send(reqwest::Method::PUT, &url, Some(data.to_vec()))
             .await?;
 
         if !response.status().is_success() {
@@ -271,19 +309,7 @@ impl S3Cache {
     /// Make a DELETE request to S3
     async fn s3_delete(&self, key: &str) -> Result<()> {
         let url = self.get_url(key);
-        let datetime = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-        let content_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-
-        let auth_header = self.sign_request("DELETE", &url, content_hash, &datetime)?;
-
-        let response = self
-            .client
-            .delete(&url)
-            .header("Authorization", auth_header)
-            .header("x-amz-content-sha256", content_hash)
-            .header("x-amz-date", datetime)
-            .send()
-            .await?;
+        let response = self.send(reqwest::Method::DELETE, &url, None).await?;
 
         if !response.status().is_success() && response.status() != reqwest::StatusCode::NOT_FOUND {
             let status = response.status();
@@ -297,20 +323,7 @@ impl S3Cache {
     /// Make a HEAD request to S3 to check existence
     async fn s3_exists(&self, key: &str) -> Result<bool> {
         let url = self.get_url(key);
-        let datetime = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-        let content_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-
-        let auth_header = self.sign_request("HEAD", &url, content_hash, &datetime)?;
-
-        let response = self
-            .client
-            .head(&url)
-            .header("Authorization", auth_header)
-            .header("x-amz-content-sha256", content_hash)
-            .header("x-amz-date", datetime)
-            .send()
-            .await?;
-
+        let response = self.send(reqwest::Method::HEAD, &url, None).await?;
         Ok(response.status().is_success())
     }
 }
@@ -421,10 +434,21 @@ mod tests {
             endpoint_url: None,
             access_key_id: "test".to_string(),
             secret_access_key: "test".to_string(),
+            session_token: None,
         };
 
         let cache = S3Cache::new(config);
-        assert_eq!(cache.get_s3_key("test-key"), "cache/test-key.json");
+        assert_eq!(
+            cache.get_s3_key("test-key"),
+            format!("cache/{}.json", sha256_hex(b"test-key"))
+        );
+        assert_eq!(
+            cache.get_url("test-key"),
+            format!(
+                "https://test-bucket.s3.us-east-1.amazonaws.com/cache/{}.json",
+                sha256_hex(b"test-key")
+            )
+        );
     }
 
     #[test]
@@ -436,10 +460,47 @@ mod tests {
             endpoint_url: None,
             access_key_id: "test".to_string(),
             secret_access_key: "test".to_string(),
+            session_token: None,
         };
 
         let cache = S3Cache::new(config);
-        assert_eq!(cache.get_s3_key("test-key"), "test-key.json");
+        assert_eq!(
+            cache.get_s3_key("ns:ultrallm:chat:abc"),
+            format!("{}.json", sha256_hex(b"ns:ultrallm:chat:abc"))
+        );
+    }
+
+    /// The "GET Object" example from the AWS SigV4 documentation
+    /// (<https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html>).
+    #[test]
+    fn test_sigv4_matches_aws_documented_example() {
+        let headers = vec![
+            (
+                "host".to_string(),
+                "examplebucket.s3.amazonaws.com".to_string(),
+            ),
+            ("range".to_string(), "bytes=0-9".to_string()),
+            ("x-amz-content-sha256".to_string(), EMPTY_SHA256.to_string()),
+            ("x-amz-date".to_string(), "20130524T000000Z".to_string()),
+        ];
+        let auth = sigv4_authorization(
+            "GET",
+            "/test.txt",
+            &headers,
+            EMPTY_SHA256,
+            "20130524T000000Z",
+            "us-east-1",
+            "s3",
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        )
+        .unwrap();
+        assert_eq!(
+            auth,
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, \
+             SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, \
+             Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+        );
     }
 
     #[test]

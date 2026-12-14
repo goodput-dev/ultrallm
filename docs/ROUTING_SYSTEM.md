@@ -1,651 +1,150 @@
-# Model Routing System
+# Model Routing
 
-The UltraLLM proxy includes a comprehensive model routing system with intelligent request distribution, automatic fallbacks, and retry logic.
+Every LLM request names a `model`. The router (`src/proxy/router/`) looks up all
+`model_list` entries with that `model_name` (the "deployments"), drops deployments whose
+circuit breaker is open, picks one with the configured strategy, and calls it with
+retries and fallbacks.
 
-## Features
+The router is used by `/v1/chat/completions` (streaming and non-streaming),
+`/v1/completions`, `/v1/embeddings` and `/v1/rerank`.
 
-### 1. Multiple Routing Strategies
+## Load balancing across deployments
 
-- **Simple**: First available deployment (fastest, lowest overhead)
-- **Round Robin**: Evenly distribute requests across deployments
-- **Random**: Randomly select a deployment
-- **Lowest Cost**: Select the cheapest deployment based on pricing
-- **Weighted**: Distribute based on configured weights
-- **Latency-Based**: Route to deployment with lowest average latency
-- **Adaptive**: Intelligent routing combining latency, cost, and success rate
-- **Semantic**: Intent-based routing using local embedding models (see [SEMANTIC_ROUTING.md](./SEMANTIC_ROUTING.md))
-
-### 2. Automatic Fallback Chains
-
-If a request fails, the router automatically tries alternative models:
-- Configure fallback models in `router_settings.fallbacks`
-- Exhausts all retries on primary model before trying fallbacks
-- Maintains request history for debugging
-
-### 3. Retry Logic with Exponential Backoff
-
-- Configurable maximum retries (default: 3)
-- Exponential backoff between retries (default: 2x factor)
-- Maximum backoff limit (default: 60 seconds)
-- Per-model retry tracking
-
-### 4. Health-Based Routing
-
-- Circuit breaker pattern for failing deployments
-- Success rate tracking
-- Average latency monitoring
-- Automatic circuit opening/closing based on metrics
-
-#### Circuit States:
-- **Closed**: Normal operation, all requests flow
-- **Open**: Deployment is unhealthy, requests blocked for 30 seconds
-- **Half-Open**: Testing deployment with limited requests
-
-### 5. Tag-Based Filtering
-
-Route requests to specific deployments based on tags:
+List the same `model_name` more than once to get multiple deployments:
 
 ```yaml
 model_list:
-  - model_name: gpt-4
+  - model_name: gpt-4o
     litellm_params:
-      model: openai/gpt-4
-      api_key: ${OPENAI_API_KEY}
-    tags:
-      - "production"
-      - "us-region"
-
-  - model_name: gpt-4
+      model: openai/gpt-4o
+      api_key: os.environ/OPENAI_API_KEY_A
+  - model_name: gpt-4o
     litellm_params:
-      model: azure/gpt-4
-      api_key: ${AZURE_API_KEY}
-    tags:
-      - "production"
-      - "eu-region"
+      model: azure/gpt-4o
+      api_key: os.environ/AZURE_API_KEY
+      api_base: https://my-resource.openai.azure.com
 
 router_settings:
-  enable_tag_filtering: true
+  routing_strategy: round_robin
 ```
 
-Request with tags:
-```bash
-curl -X POST http://localhost:4000/v1/chat/completions \
-  -d '{"model": "gpt-4", "messages": [...], "metadata": {"tags": ["eu-region"]}}'
+A deployment is identified internally as `<model_name>:<litellm_params.model>:<api_base or "default">`.
+
+Known issue: the OpenAI provider ignores the deployment's `litellm_params.model` and
+always sends `gpt-4o-mini` upstream
+([#5](https://github.com/goodput-dev/ultrallm/issues/5)).
+
+## Strategies
+
+Set with `router_settings.routing_strategy`. If `router_settings` is omitted entirely the
+server uses `simple-shuffle` (random); if `router_settings` is present without
+`routing_strategy` it uses `simple`. Unknown names log a warning and fall back to `simple`.
+
+| Name(s) | Behaviour |
+|---------|-----------|
+| `simple` | Always the first healthy deployment, in `model_list` order. |
+| `random`, `shuffle`, `simple-shuffle` | Uniformly random healthy deployment. |
+| `round_robin`, `load_balancing`, `least-busy` | Rotates through healthy deployments using one counter shared by all models, so per-model rotation is only even when a single model gets the traffic. `least-busy` is an alias; it does not track in-flight requests. |
+| `weighted`, `usage-based-routing` | Weighted random. Weights can only be set from Rust (`WeightedStrategy::set_weight`); with no weights set (always the case in the server) it is uniformly random. `usage-based-routing` does not look at usage. |
+| `lowest_cost` | Picks the deployment with the lowest estimated cost (assumes 500 output tokens). See limitations. |
+| `latency`, `lowest_latency`, `latency-based-routing` | Picks the deployment with the lowest EWMA latency from a `LatencyTracker`. See limitations. |
+| `adaptive` | Weighted score: 0.4 latency + 0.3 cost + 0.3 failure rate, lowest wins. See limitations. |
+| `semantic`, `intent`, `intent-based` | Not available in the server: logs a warning and uses `adaptive`. See [SEMANTIC_ROUTING.md](SEMANTIC_ROUTING.md). |
+
+### Strategy limitations
+
+- **Latency and adaptive have no data.** The server never records request latencies into
+  the `LatencyTracker` that these strategies read (only the health checker is updated).
+  In practice `latency` always picks the first deployment, and `adaptive` ranks only on
+  estimated cost.
+- **Cost estimates are per requested model, not per deployment.** `lowest_cost` and
+  `adaptive` price every deployment using the requested `model_name` plus the provider
+  prefix of `litellm_params.model`, so deployments of the same model behind the same
+  provider always tie (and the first one wins). Pre-request cost estimates are also
+  imprecise ([#6](https://github.com/goodput-dev/ultrallm/issues/6)).
+- `ConditionalStrategy` (rule-based routing on request metadata) exists in
+  `src/proxy/router/strategy/conditional.rs` but cannot be selected from config.
+
+## Retries and fallbacks
+
+```yaml
+router_settings:
+  retry_policy:
+    max_retries: 3        # attempts per model, default 3
+    backoff_factor: 2.0   # default 2.0
+    max_backoff: 60       # seconds, default 60
+  fallbacks: [gpt-4o-mini, claude-3-5-haiku]
 ```
 
-### 6. Background Health Checks
+- `max_retries` is the total number of attempts per model (3 means up to 3 calls, not
+  1 + 3). Between attempts the router sleeps `backoff_factor ^ attempt` seconds, truncated
+  to an integer and capped at `max_backoff` (2 s, 4 s, ... with the defaults).
+- After all attempts on the requested model fail, each model in `fallbacks` is tried in
+  order with the same retry policy. `fallbacks` is a single flat list applied to every
+  model; LiteLLM's per-model `[{model: [fallbacks]}]` form is not supported.
+- Any error is retried, including 4xx errors from the provider.
+- `model_group_alias` (`{alias: model_name}`) is applied before lookup.
 
-Enable proactive health monitoring:
+## Health and circuit breaking
+
+Each attempt records success or failure (with latency) for the chosen deployment. A
+deployment's circuit opens when, over its lifetime, it has at least 10 requests and a
+success rate below 50%. Open deployments are skipped; if every deployment of a model is
+unhealthy, the strategy chooses among all of them. After `router_settings.cooldown_time`
+seconds (default 30) the circuit moves to half-open.
+
+Health data is in memory, per instance, and visible at `GET /health/deployments`.
+
+Limitations:
+
+- A half-open deployment is still reported unhealthy and is skipped while any other
+  deployment is healthy, so in practice it only receives traffic again when all
+  deployments are unhealthy.
+- Counters are cumulative and never decay, so the success-rate thresholds are computed
+  over all traffic since startup.
+
+### Background health checks
 
 ```yaml
 general_settings:
   background_health_checks: true
-  health_check_interval: 60  # seconds
+  health_check_interval: 60   # seconds, default 60
 ```
 
-Benefits:
-- Detects unhealthy deployments before user requests
-- Faster failover when issues arise
-- Reduces user-visible errors
-
-### 7. Load Balancing
-
-Multiple deployments of the same model are automatically load-balanced:
-```yaml
-model_list:
-  - model_name: gpt-4
-    litellm_params:
-      model: openai/gpt-4
-      api_key: ${OPENAI_API_KEY}
-      api_base: https://api.openai.com/v1
-
-  - model_name: gpt-4  # Second deployment
-    litellm_params:
-      model: openai/gpt-4
-      api_key: ${AZURE_OPENAI_API_KEY}
-      api_base: https://your-azure.openai.azure.com
-```
-
-## Configuration
-
-### Basic Configuration
-
-```yaml
-router_settings:
-  routing_strategy: "simple"  # or "round_robin", "random", "lowest_cost", "weighted"
-  fallbacks:
-    - "gpt-3.5-turbo"  # Fallback if primary model fails
-    - "claude-3-haiku"  # Second fallback
-  retry_policy:
-    max_retries: 3
-    backoff_factor: 2.0
-    max_backoff: 60
-  timeout: 120  # Request timeout in seconds
-```
-
-### Strategy-Specific Configuration
-
-#### Simple Strategy
-```yaml
-router_settings:
-  routing_strategy: "simple"
-```
-- Always uses first available deployment
-- Lowest latency, no overhead
-- Best for single deployment scenarios
-
-#### Round Robin Strategy
-```yaml
-router_settings:
-  routing_strategy: "round_robin"
-```
-- Distributes requests evenly across deployments
-- Perfect for load balancing
-- Maintains internal counter
-
-#### Random Strategy
-```yaml
-router_settings:
-  routing_strategy: "random"
-```
-- Randomly selects a deployment
-- Good for simple load distribution
-- No state tracking required
-
-#### Lowest Cost Strategy
-```yaml
-router_settings:
-  routing_strategy: "lowest_cost"
-```
-- Calculates cost for each deployment
-- Selects cheapest option
-- Requires cost service to be enabled
-- Considers:
-  - Input/output token pricing
-  - Provider-specific discounts
-  - Estimated token usage
-
-#### Weighted Strategy
-```yaml
-router_settings:
-  routing_strategy: "weighted"
-```
-- Distributes based on configured weights
-- Allows fine-grained control
-- Weights set programmatically or via API
-
-#### Latency-Based Strategy
-```yaml
-router_settings:
-  routing_strategy: "latency"  # or "lowest_latency"
-```
-- Routes to deployment with lowest average response time
-- Tracks latency using exponentially weighted moving average (EWMA)
-- Adapts to changing performance conditions
-- Requires minimum sample size before routing decisions
-- Best for: latency-sensitive applications
-
-**How it works:**
-1. Each deployment's latency is tracked per request
-2. EWMA smooths latency measurements (alpha=0.3 by default)
-3. New deployments start with no stats (given priority for sampling)
-4. Minimum 3 samples required before reliable routing
-
-#### Adaptive Strategy
-```yaml
-router_settings:
-  routing_strategy: "adaptive"
-```
-- Combines multiple factors for intelligent routing
-- Weighted scoring across: latency (40%), cost (30%), success rate (30%)
-- Self-tuning based on real-time performance
-- Best for: production workloads requiring balance of speed, cost, and reliability
-
-**Scoring Formula:**
-```
-score = (latency_weight × latency_score) +
-        (cost_weight × cost_score) +
-        (success_weight × success_score)
-```
-
-**Weights are configurable:**
-```rust
-AdaptiveStrategy::new(tracker, cost_service)
-    .with_latency_weight(0.5)   // Prioritize speed
-    .with_cost_weight(0.3)      // Consider cost
-    .with_success_weight(0.2)   // Factor in reliability
-```
-
-#### Semantic Strategy (Intent-Based Routing)
-
-```yaml
-router_settings:
-  routing_strategy: "semantic"
-
-  semantic_routing:
-    enabled: true
-    embedding:
-      provider: "local"
-      model: "all-MiniLM-L6-v2"
-    default_by_complexity:
-      simple: "llama-3.1-8b"
-      complex: "gpt-4o"
-```
-
-- **Content-aware**: Analyzes request semantics to determine intent
-- **Specialized routing**: Routes code queries to CodeLlama, math to DeepSeek Math, etc.
-- **Cost optimization**: Simple queries → cheap models, complex → powerful models
-- **Local inference**: 5-20ms embedding latency using ONNX Runtime
-- Best for: Multi-model deployments, cost optimization, specialized workloads
-
-**Supported Intents:**
-- Code, Math, Creative, Factual, Conversation, DocumentAnalysis, Translation, Vision
-
-**Complexity Levels:**
-- Simple → Llama 3.1 8B ($0.0002/1K)
-- Moderate → GPT-4o-mini ($0.00015/1K)
-- Complex → GPT-4o ($0.03/1K)
-- Expert → Claude 3.5 Sonnet ($0.015/1K)
-
-For complete documentation, see [SEMANTIC_ROUTING.md](./SEMANTIC_ROUTING.md).
-
-## Usage Examples
-
-### Example 1: High Availability with Fallbacks
-
-```yaml
-model_list:
-  # Primary deployment (Azure OpenAI)
-  - model_name: gpt-4-turbo
-    litellm_params:
-      model: azure/gpt-4-turbo
-      api_key: ${AZURE_API_KEY}
-      api_base: ${AZURE_ENDPOINT}
-    rpm: 1000
-    tpm: 150000
-
-router_settings:
-  routing_strategy: "simple"
-  fallbacks:
-    - "gpt-4"  # Fallback to standard GPT-4
-    - "claude-3-5-sonnet"  # Then try Claude
-  retry_policy:
-    max_retries: 2
-    backoff_factor: 2.0
-```
-
-**Behavior**:
-1. Try gpt-4-turbo (2 retries with backoff)
-2. If still failing, try gpt-4 (2 retries)
-3. Finally try claude-3-5-sonnet (2 retries)
-
-### Example 2: Load Balancing Across Regions
-
-```yaml
-model_list:
-  - model_name: gpt-4
-    litellm_params:
-      model: openai/gpt-4
-      api_key: ${OPENAI_KEY_US}
-      api_base: https://api.openai.com/v1
-    rpm: 500
-
-  - model_name: gpt-4
-    litellm_params:
-      model: openai/gpt-4
-      api_key: ${OPENAI_KEY_EU}
-      api_base: https://api.openai.com/v1
-    rpm: 500
-
-router_settings:
-  routing_strategy: "round_robin"
-  retry_policy:
-    max_retries: 1
-```
-
-**Behavior**: Requests alternate between US and EU deployments
-
-### Example 3: Cost Optimization
-
-```yaml
-model_list:
-  - model_name: gpt-4
-    litellm_params:
-      model: openai/gpt-4
-      api_key: ${OPENAI_API_KEY}
-
-  - model_name: gpt-4
-    litellm_params:
-      model: azure/gpt-4
-      api_key: ${AZURE_API_KEY}
-      api_base: ${AZURE_ENDPOINT}
-
-router_settings:
-  routing_strategy: "lowest_cost"
-```
-
-**Behavior**: Always routes to the cheapest deployment based on real pricing
-
-### Example 4: Latency-Optimized Routing
-
-```yaml
-model_list:
-  - model_name: gpt-4
-    litellm_params:
-      model: openai/gpt-4
-      api_key: ${OPENAI_API_KEY}
-      api_base: https://api.openai.com/v1
-
-  - model_name: gpt-4
-    litellm_params:
-      model: azure/gpt-4
-      api_key: ${AZURE_API_KEY}
-      api_base: ${AZURE_US_EAST_ENDPOINT}
-
-  - model_name: gpt-4
-    litellm_params:
-      model: azure/gpt-4
-      api_key: ${AZURE_API_KEY}
-      api_base: ${AZURE_EU_WEST_ENDPOINT}
-
-router_settings:
-  routing_strategy: "latency"
-  retry_policy:
-    max_retries: 2
-```
-
-**Behavior**:
-- Initially samples all deployments to gather latency data
-- After warmup period, routes requests to fastest responding deployment
-- Automatically adapts if a deployment becomes slower
-
-### Example 5: Adaptive Multi-Factor Routing
-
-```yaml
-model_list:
-  - model_name: claude-3
-    litellm_params:
-      model: anthropic/claude-3-sonnet-20240229
-      api_key: ${ANTHROPIC_API_KEY}
-
-  - model_name: claude-3
-    litellm_params:
-      model: bedrock/anthropic.claude-3-sonnet-20240229-v1:0
-      api_key: ${AWS_ACCESS_KEY}
-
-router_settings:
-  routing_strategy: "adaptive"
-  fallbacks:
-    - "claude-3-haiku"
-```
-
-**Behavior**:
-- Balances latency (40%), cost (30%), and success rate (30%)
-- Routes more traffic to reliable, fast, cost-effective deployments
-- Automatically reduces traffic to struggling deployments
-
-### Example 6: Semantic Routing for Cost Optimization
-
-```yaml
-model_list:
-  # Cost-effective for simple queries
-  - model_name: llama-3.1-8b
-    litellm_params:
-      model: together_ai/meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo
-      api_key: ${TOGETHER_API_KEY}
-    tags: [simple, cheap]
-
-  # Code specialist
-  - model_name: codellama-34b
-    litellm_params:
-      model: ollama/codellama:34b
-      api_base: http://localhost:11434
-    tags: [code]
-
-  # Math specialist
-  - model_name: deepseek-math
-    litellm_params:
-      model: deepseek/deepseek-math-7b-instruct
-      api_key: ${DEEPSEEK_API_KEY}
-    tags: [math]
-
-  # Powerful general model
-  - model_name: gpt-4o
-    litellm_params:
-      model: openai/gpt-4o
-      api_key: ${OPENAI_API_KEY}
-    tags: [powerful]
-
-router_settings:
-  routing_strategy: "semantic"
-
-  semantic_routing:
-    enabled: true
-
-    embedding:
-      provider: "local"
-      model: "all-MiniLM-L6-v2"
-      num_threads: 4
-      cache_embeddings: true
-
-    default_similarity_threshold: 0.75
-    use_complexity: true
-
-    default_by_complexity:
-      simple: "llama-3.1-8b"      # $0.0002/1K tokens
-      moderate: "gpt-4o-mini"      # $0.00015/1K tokens
-      complex: "gpt-4o"            # $0.03/1K tokens
-
-  fallbacks:
-    - "gpt-4o"
-```
-
-**Behavior**:
-- "Hello, how are you?" → Routes to llama-3.1-8b (90% cost savings)
-- "Write a Python function" → Routes to codellama-34b (specialized)
-- "Solve ∫x²dx" → Routes to deepseek-math (specialized)
-- "Analyze trade-offs between..." → Routes to gpt-4o (complex reasoning)
-
-**Typical Cost Savings**: 70-90% for workloads with many simple queries.
-
-## Health Monitoring
-
-### Circuit Breaker Thresholds
-
-- **Open Circuit**: Success rate < 50% over 10+ requests
-- **Half-Open**: After 30 seconds in open state
-- **Close Circuit**: Success rate > 70% in half-open state
-
-### Metrics Tracked
-
-- Total requests
-- Successful requests
-- Failed requests
-- Success rate (%)
-- Average latency (ms)
-- Circuit state
-
-### Example Health Stats
-
-```rust
-let stats = router.get_stats().await;
-
-// Output:
-RouterStats {
-    total_models: 5,
-    healthy_deployments: 4,
-    total_deployments: 6,
-    deployment_stats: {
-        "gpt-4:openai/gpt-4:default": ProviderHealth {
-            is_healthy: true,
-            total_requests: 1000,
-            successful_requests: 995,
-            failed_requests: 5,
-            success_rate: 0.995,
-            avg_latency_ms: 1250.5,
-            circuit_state: Closed,
-        },
-        ...
-    }
-}
-```
-
-## API Integration
-
-### Programmatic Usage
+Every interval the server sends `GET <api_base>/health` to each deployment that has an
+`api_base` (a 2xx or 404 counts as success). Results are currently recorded under the
+bare `model_name` rather than the deployment ID the router uses, so they show up in
+`/health/deployments` but do not affect routing.
+
+## Settings that are parsed but not used
+
+These `router_settings` keys are accepted for LiteLLM compatibility but have no effect:
+`timeout`, `num_retries`, `allowed_fails`, `allowed_fails_policy`,
+`health_check_interval` (use the `general_settings` key above), `redis_host`,
+`redis_port`, `redis_password`, `redis_db`, `content_policy_fallbacks`,
+`context_window_fallbacks`, `enable_tag_filtering`, `caching_groups`, `client_ttl`,
+`semantic_routing`.
+
+Tag-based routing (`tags` on deployments plus `enable_tag_filtering`) is implemented in
+`ModelRouter::route_request_with_tags` but no endpoint calls it, so request tags are
+ignored. Wiring these in is on the roadmap (see [../ROADMAP.md](../ROADMAP.md)).
+
+## Rust API
 
 ```rust
 use ultrallm::proxy::router::ModelRouter;
 
-// Create router
-let router = ModelRouter::new(models, settings, Some(cost_service));
-
-// Execute request with automatic retries and fallbacks
-let (response, route) = router.execute_with_retries(
-    "gpt-4",
-    Some(1000), // estimated input tokens
-    |provider| async move {
-        provider.chat_completion(messages, params).await
-    }
-).await?;
-
-println!("Response served by deployment {}", route.deployment_id);
-
-// Get health statistics
-let stats = router.get_stats().await;
-println!("Healthy deployments: {}/{}",
-    stats.healthy_deployments,
-    stats.total_deployments
-);
+let router = ModelRouter::new(models, router_settings, Some(cost_service));
+let (response, route) = router
+    .execute_with_retries("gpt-4o", Some(1000), |provider| async move {
+        provider.chat_completion(/* ... */).await
+    })
+    .await?;
+println!("served by {}", route.deployment_id);
 ```
 
-## Performance Considerations
+Custom strategies implement `ultrallm::proxy::router::strategy::RoutingStrategy`
+(`select_deployment`, `name`) and can be registered in a `StrategyRegistry`; `ModelRouter`
+itself only builds strategies by name.
 
-### Strategy Overhead
-
-| Strategy | Overhead | Use Case |
-|----------|----------|----------|
-| Simple | Minimal | Single deployment, lowest latency |
-| Round Robin | Low | Even distribution, multiple deployments |
-| Random | Low | Simple load balancing |
-| Lowest Cost | Medium | Cost optimization, pricing queries |
-| Weighted | Low | Fine-grained control |
-| Latency | Low | Performance-critical applications |
-| Adaptive | Medium | Production workloads needing balanced optimization |
-| Semantic | Low-Medium (5-20ms) | Multi-model routing, cost optimization, specialized workloads |
-
-### Best Practices
-
-1. **Use Simple for single deployments** - No overhead, fastest response
-2. **Use Round Robin for load balancing** - Predictable distribution
-3. **Use Lowest Cost when cost matters** - Accept small latency overhead
-4. **Use Semantic for multi-model deployments** - Route by content type
-5. **Configure appropriate retry limits** - Balance reliability vs latency
-6. **Monitor health metrics** - Track circuit breaker states
-7. **Set reasonable fallbacks** - Similar capability models
-
-## Troubleshooting
-
-### All Requests Failing
-
-```
-Error: All retries exhausted for model 'gpt-4' and fallbacks
-```
-
-**Causes**:
-- All deployments are unhealthy
-- Network connectivity issues
-- Invalid API keys
-- Provider outages
-
-**Solution**:
-1. Check health stats: `router.get_stats().await`
-2. Verify API keys are valid
-3. Check provider status pages
-4. Review circuit breaker states
-
-### Circuit Breaker Stuck Open
-
-**Symptoms**: Deployment marked unhealthy even though provider is working
-
-**Solution**:
-```rust
-// Reset health statistics
-router.health_checker.reset_deployment("deployment-id").await;
-```
-
-### High Latency
-
-**Causes**:
-- Cost calculation overhead (lowest_cost strategy)
-- Too many retries
-- Circuit breaker testing
-
-**Solutions**:
-- Switch to simple/round_robin strategy
-- Reduce max_retries
-- Increase circuit breaker thresholds
-
-## Monitoring
-
-### Recommended Metrics
-
-- Request success rate by deployment
-- Average latency by deployment
-- Circuit breaker state changes
-- Fallback invocation count
-- Retry attempt distribution
-
-### Example Prometheus Queries
-
-```promql
-# Success rate
-sum(rate(llm_requests_total{status="success"}[5m])) by (deployment)
-/ sum(rate(llm_requests_total[5m])) by (deployment)
-
-# Circuit breaker states
-llm_circuit_state{state="open"}
-
-# Fallback usage
-rate(llm_fallback_attempts_total[5m])
-```
-
-## Advanced Topics
-
-### Custom Routing Logic
-
-For custom routing logic beyond the provided strategies, implement the `RoutingStrategy` trait:
-
-```rust
-use ultrallm::proxy::router::strategy::{RoutingStrategy, RouteDecision};
-
-struct CustomStrategy;
-
-#[async_trait]
-impl RoutingStrategy for CustomStrategy {
-    async fn select_deployment<'a>(
-        &self,
-        deployments: &'a [&'a ModelConfig],
-        model_name: &str,
-        input_tokens: Option<u32>,
-    ) -> Result<RouteDecision<'a>> {
-        // Your custom logic here
-        todo!()
-    }
-
-    fn name(&self) -> &str {
-        "custom"
-    }
-}
-```
-
-### Dynamic Weight Updates
-
-```rust
-if let RoutingStrategy::Weighted(weighted) = &router.strategy {
-    weighted.set_weight("gpt-4:openai".to_string(), 0.7).await;
-    weighted.set_weight("gpt-4:azure".to_string(), 0.3).await;
-}
-```
-
-This gives 70% of traffic to OpenAI, 30% to Azure.
+Known bugs in this area are tracked in [#16](https://github.com/goodput-dev/ultrallm/issues/16).

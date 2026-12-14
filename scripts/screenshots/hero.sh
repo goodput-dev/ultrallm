@@ -13,15 +13,15 @@ OUT="$WORK/hero.ansi"
     | sed -E 's/ultrallm::proxy::(server|database::migrations|metrics)/ultrallm/'
   echo
   prompt "curl -s localhost:$PORT/v1/chat/completions -H \"Authorization: Bearer \$MASTER_KEY\" \\"
-  printf '\033[1m%s\033[0m\n' "    -d '{\"model\":\"gpt-4o-mini\",\"max_tokens\":12,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}' | jq '{model, usage}'"
+  printf '\033[1m%s\033[0m\n' "    -d '{\"model\":\"gpt-4o-mini\",\"max_tokens\":12,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}' | jq -c '{model, usage: .usage | {prompt_tokens, completion_tokens, total_tokens}}'"
   curl -s "http://127.0.0.1:$PORT/v1/chat/completions" -H "Authorization: Bearer $MASTER_KEY" \
     -H 'Content-Type: application/json' \
     -d '{"model":"gpt-4o-mini","max_tokens":12,"messages":[{"role":"user","content":"Hi"}]}' \
-    | jq -C '{model, usage}'
+    | jq -C -c '{model, usage: .usage | {prompt_tokens, completion_tokens, total_tokens}}'
   sleep 0.3
   echo
   printf '\033[2m%s\033[0m\n' "# gateway log for that request:"
   server_log "$WORK/server.log" | grep -E 'Request succeeded' | tail -n 1 \
     | sed -E 's/ultrallm::proxy::router/ultrallm/'
 } > "$OUT"
-shot -o "$ASSETS/hero.png" -t "ultrallm" --cols 146 --max-lines 40 --ansi "$OUT"
+shot -o "$ASSETS/hero.png" -t "ultrallm" --cols 160 --max-lines 40 --ansi "$OUT"

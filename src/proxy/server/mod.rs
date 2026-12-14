@@ -8,7 +8,7 @@ use tracing::{info, warn};
 
 use super::auth::AuthService;
 use super::batch::BatchProcessor;
-use super::cache::{CacheBackend, CacheConfig, CacheManager};
+use super::cache::CacheManager;
 use super::callbacks::{CallbackManager, DatadogCallback, LangfuseCallback, SentryCallback};
 use super::config::{ProxyConfig, RouterSettings};
 use super::cost::CostService;
@@ -37,6 +37,7 @@ pub struct ProxyServer {
     guardrail_manager: Arc<GuardrailManager>,
     callback_manager: Option<Arc<CallbackManager>>,
     cache_manager: Option<Arc<CacheManager>>,
+    observability: Arc<super::observability::ObservabilityHub>,
 }
 
 /// Core services required by every request (auth, database, metrics)
@@ -97,6 +98,11 @@ pub struct AppState {
     /// Tamper-evident audit-lineage sink (enterprise; `None` in the community build
     /// or without a valid license). Wired in `create_router`.
     pub audit_sink: Option<Arc<dyn crate::proxy::audit::AuditSink>>,
+    /// Request-completed events: LLM Prometheus metrics and the
+    /// `litellm_settings` success/failure callbacks.
+    pub observability: Arc<crate::proxy::observability::ObservabilityHub>,
+    /// Budgets and rate limits of keys, teams, organisations and users.
+    pub governance: Arc<crate::proxy::governance::GovernanceService>,
 }
 
 pub mod init;
@@ -229,6 +235,11 @@ impl ProxyServer {
     /// Get metrics service
     pub fn metrics_service(&self) -> &Arc<MetricsService> {
         &self.metrics_service
+    }
+
+    /// Get the request-completed observability hub (LLM metrics and callbacks)
+    pub fn observability(&self) -> &Arc<crate::proxy::observability::ObservabilityHub> {
+        &self.observability
     }
 }
 

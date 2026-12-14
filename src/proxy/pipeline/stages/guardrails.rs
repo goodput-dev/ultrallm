@@ -1,13 +1,45 @@
-//! Guardrail stages for input and output validation
+//! Guardrail stages.
+//!
+//! - [`InputGuardrailStage`] (before the provider): runs `pre_call` guardrails, which
+//!   block or mask `ctx.messages` in place, then starts `during_call` guardrails in the
+//!   background.
+//! - [`OutputGuardrailStage`] (after the provider): awaits the `during_call` checks,
+//!   runs `post_call` guardrails on the response (block or mask), and starts
+//!   `logging_only` checks.
 
 use anyhow::Result;
 use async_trait::async_trait;
+use axum::http::StatusCode;
 
-use crate::proxy::guardrails::GuardrailContext;
+use crate::proxy::guardrails::{text, GuardrailBlocked, GuardrailContext, GuardrailManager};
 use crate::proxy::pipeline::{PipelineStage, RequestContext, StageError, StageResult};
 use crate::proxy::server::AppState;
 
-/// Input guardrail stage - validates request content before processing
+fn guardrail_context(ctx: &RequestContext, is_output: bool) -> GuardrailContext {
+    GuardrailContext {
+        user_id: ctx
+            .user_context
+            .as_ref()
+            .and_then(|uc| uc.user_id.map(|u| u.to_string())),
+        api_key_id: ctx
+            .user_context
+            .as_ref()
+            .and_then(|uc| uc.api_key_id.map(|k| k.to_string())),
+        model: Some(ctx.model_name.clone()),
+        is_output,
+        ..Default::default()
+    }
+}
+
+fn stage_error(b: GuardrailBlocked) -> StageResult {
+    StageResult::Error(StageError::new(
+        StatusCode::from_u16(b.status).unwrap_or(StatusCode::BAD_REQUEST),
+        b.code,
+        b.message,
+    ))
+}
+
+/// Runs `pre_call` guardrails and starts `during_call` ones.
 pub struct InputGuardrailStage;
 
 #[async_trait]
@@ -17,41 +49,30 @@ impl PipelineStage for InputGuardrailStage {
     }
 
     async fn process(&self, ctx: &mut RequestContext, state: &AppState) -> Result<StageResult> {
-        let input_text = ctx.input_text();
-
-        let guardrail_context = GuardrailContext {
-            user_id: ctx
-                .user_context
-                .as_ref()
-                .and_then(|uc| uc.user_id.map(|u| u.to_string())),
-            model: Some(ctx.model_name.clone()),
-            is_output: false,
-            ..Default::default()
-        };
-
-        let result = state
+        let gctx = guardrail_context(ctx, false);
+        let requested = ctx.requested_guardrails.clone();
+        if let Err(blocked) = state
             .guardrail_manager
-            .check_input(&input_text, &guardrail_context)
-            .await;
-
-        if !result.passed {
-            let blocked_by = result.blocked_by.clone().unwrap_or_default();
+            .pre_call_messages(&requested, &mut ctx.messages, &gctx)
+            .await
+        {
             tracing::warn!(
-                "Request blocked by guardrail: request_id={}, blocked_by={}",
+                "Request blocked by guardrail: request_id={}, guardrail={}",
                 ctx.request_id,
-                blocked_by
+                blocked.guardrail
             );
-            return Ok(StageResult::Error(StageError::bad_request(
-                "content_policy_violation",
-                format!("Content blocked by: {}", blocked_by),
-            )));
+            return Ok(stage_error(blocked));
         }
-
+        ctx.during_call_guardrails = state.guardrail_manager.spawn_during_call(
+            &requested,
+            text::message_texts(&ctx.messages),
+            &gctx,
+        );
         Ok(StageResult::Continue)
     }
 }
 
-/// Output guardrail stage - validates response content before returning
+/// Awaits `during_call`, runs `post_call`, starts `logging_only`.
 pub struct OutputGuardrailStage;
 
 #[async_trait]
@@ -61,53 +82,49 @@ impl PipelineStage for OutputGuardrailStage {
     }
 
     async fn process(&self, ctx: &mut RequestContext, state: &AppState) -> Result<StageResult> {
-        // Skip if no response (error case)
-        if ctx.response.is_none() {
-            return Ok(StageResult::Continue);
+        if let Err(blocked) =
+            GuardrailManager::finish_during_call(ctx.during_call_guardrails.take()).await
+        {
+            tracing::warn!(
+                "Request blocked by during_call guardrail: request_id={}, guardrail={}",
+                ctx.request_id,
+                blocked.guardrail
+            );
+            ctx.response = None;
+            return Ok(stage_error(blocked));
         }
 
-        let output_text = ctx.output_text();
-
-        let guardrail_context = GuardrailContext {
-            user_id: ctx
-                .user_context
-                .as_ref()
-                .and_then(|uc| uc.user_id.map(|u| u.to_string())),
-            model: Some(ctx.model_name.clone()),
-            is_output: true,
-            ..Default::default()
+        let Some(mut response) = ctx.response.take() else {
+            return Ok(StageResult::Continue);
         };
-
-        let result = state
+        let gctx = guardrail_context(ctx, true);
+        let requested = ctx.requested_guardrails.clone();
+        let outcome = state
             .guardrail_manager
-            .check_output(&output_text, &guardrail_context)
+            .post_call_response(&requested, &mut response, &gctx)
             .await;
-
-        if !result.passed {
+        if let Err(blocked) = outcome {
             tracing::warn!(
-                "Response blocked by output guardrail: request_id={}, blocked_by={:?}",
+                "Response blocked by output guardrail: request_id={}, guardrail={}",
                 ctx.request_id,
-                result.blocked_by
+                blocked.guardrail
             );
-
-            // Fire callback error if configured
             if let Some(callback_manager) = &state.callback_manager {
                 if let Some(callback_ctx) = &ctx.callback_context {
                     let mut cb_ctx = callback_ctx.clone();
                     cb_ctx.provider = ctx.provider_name.clone().unwrap_or_default();
-                    callback_manager
-                        .on_error(&cb_ctx, "Output filtered by content policy")
-                        .await;
+                    callback_manager.on_error(&cb_ctx, &blocked.message).await;
                 }
             }
-
-            return Ok(StageResult::Error(StageError::new(
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "output_filtered",
-                "Response filtered by content policy",
-            )));
+            return Ok(stage_error(blocked));
         }
-
+        state.guardrail_manager.spawn_logging_only(
+            &requested,
+            text::message_texts(&ctx.messages),
+            text::response_texts(&response),
+            &gctx,
+        );
+        ctx.response = Some(response);
         Ok(StageResult::Continue)
     }
 }

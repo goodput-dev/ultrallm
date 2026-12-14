@@ -1,5 +1,6 @@
 //! Chat completions and legacy text completions handlers
 
+use crate::proxy::observability::{Operation, RequestEvent};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -13,7 +14,7 @@ use uuid::Uuid;
 use super::types::{ChatCompletionRequest, CompletionRequest};
 use super::{extract_user_context, infer_status_code_from_error, resolve_requested_model_name};
 use crate::{
-    providers::registry::{ProviderConfig, ProviderRegistry},
+    providers::registry::ProviderRegistry,
     proxy::{auth::Permission, database::RequestLog, routes::ErrorResponse, server::AppState},
 };
 
@@ -87,19 +88,7 @@ pub async fn chat_completions(
         .expect("resolved model must exist");
 
     // Create provider configuration
-    let provider_config = ProviderConfig {
-        provider_type: "".to_string(), // Will be auto-detected
-        model: model_config.litellm_params.model.clone(),
-        api_key: model_config.litellm_params.api_key.clone(),
-        api_base: model_config.litellm_params.api_base.clone(),
-        additional_params: model_config
-            .litellm_params
-            .additional_params
-            .clone()
-            .into_iter()
-            .map(|(k, v)| (k, v.to_string()))
-            .collect(),
-    };
+    let provider_config = crate::proxy::router::ModelRouter::provider_config_for(model_config);
 
     // Create provider instance
     let registry = ProviderRegistry::with_defaults();
@@ -329,7 +318,7 @@ pub async fn chat_completions(
 pub async fn completions(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<CompletionRequest>,
+    Json(mut request): Json<CompletionRequest>,
 ) -> impl IntoResponse {
     let start_time = Instant::now();
 
@@ -370,6 +359,35 @@ pub async fn completions(
             return (StatusCode::BAD_REQUEST, Json(error)).into_response();
         }
     };
+
+    // Guardrails: pre_call blocks or masks the prompt; during_call runs alongside the
+    // provider call.
+    let requested_guardrails = crate::proxy::guardrails::manager::requested_guardrails(
+        &serde_json::json!({"guardrails": request.guardrails, "metadata": request.metadata}),
+    );
+    let guardrail_context = crate::proxy::guardrails::GuardrailContext {
+        user_id: user_context.user_id.map(|u| u.to_string()),
+        api_key_id: user_context.api_key_id.map(|k| k.to_string()),
+        model: Some(model_name.clone()),
+        ..Default::default()
+    };
+    if let Err(blocked) = state
+        .guardrail_manager
+        .pre_call_prompt(
+            &requested_guardrails,
+            &mut request.prompt,
+            &guardrail_context,
+        )
+        .await
+    {
+        return blocked.into_response();
+    }
+    let prompt_texts = crate::proxy::guardrails::text::prompt_texts(&request.prompt);
+    let mut during_call = state.guardrail_manager.spawn_during_call(
+        &requested_guardrails,
+        prompt_texts.clone(),
+        &guardrail_context,
+    );
 
     // Convert request parameters
     let mut params = HashMap::new();
@@ -425,11 +443,35 @@ pub async fn completions(
         .execute_with_retries(&model_name, None, |provider| {
             let prompt = request.prompt.clone();
             let params_clone = params.clone();
-            async move { provider.text_completion(prompt, params_clone).await }
+            let provider_name = provider.get_provider_name().to_string();
+            state
+                .observability
+                .observe_attempt(&model_name, &provider_name, async move {
+                    provider.text_completion(prompt, params_clone).await
+                })
         })
         .await
     {
-        Ok((response, route_result)) => {
+        Ok((mut response, route_result)) => {
+            if let Err(blocked) =
+                crate::proxy::guardrails::GuardrailManager::finish_during_call(during_call.take())
+                    .await
+            {
+                return blocked.into_response();
+            }
+            if let Err(blocked) = state
+                .guardrail_manager
+                .post_call_response(&requested_guardrails, &mut response, &guardrail_context)
+                .await
+            {
+                return blocked.into_response();
+            }
+            state.guardrail_manager.spawn_logging_only(
+                &requested_guardrails,
+                prompt_texts,
+                crate::proxy::guardrails::text::response_texts(&response),
+                &guardrail_context,
+            );
             let latency_ms = start_time.elapsed().as_millis() as i32;
             let provider_name = route_result.provider.get_provider_name().to_string();
 
@@ -484,6 +526,18 @@ pub async fn completions(
                 created_at: Utc::now(),
             };
 
+            state
+                .observability
+                .emit(
+                    RequestEvent::from_log(&request_log, Operation::TextCompletion)
+                        .with_user(Some(&user_context))
+                        .with_input(request.prompt.clone())
+                        .with_params(&params)
+                        .with_response(&response)
+                        .with_deployment(Some(route_result.deployment_id.clone())),
+                )
+                .await;
+
             // Store log in database (fire and forget to not block response)
             let db = state.database.clone();
             tokio::spawn(async move {
@@ -518,6 +572,16 @@ pub async fn completions(
                 cost: None,
                 created_at: Utc::now(),
             };
+
+            state
+                .observability
+                .emit(
+                    RequestEvent::from_log(&request_log, Operation::TextCompletion)
+                        .with_user(Some(&user_context))
+                        .with_input(request.prompt.clone())
+                        .with_params(&params),
+                )
+                .await;
 
             let db = state.database.clone();
             tokio::spawn(async move {

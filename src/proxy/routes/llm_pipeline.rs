@@ -42,7 +42,20 @@ pub async fn chat_completions_pipeline(
 
     // Build request context
     let params = build_request_params(&request);
-    let ctx = RequestContext::new(model_name, request.messages.clone(), params, false, headers);
+    let mut ctx = RequestContext::new(model_name, request.messages.clone(), params, false, headers);
+    ctx.requested_guardrails = crate::proxy::guardrails::manager::requested_guardrails(
+        &serde_json::json!({"guardrails": request.guardrails, "metadata": request.metadata}),
+    );
+    if let Some(cache) = &request.cache {
+        ctx.cache_control.apply_body(cache);
+    }
+    // Pre-request cost estimate from the cost map, priced by the group's deployments.
+    ctx.estimated_cost = state.cost_service.estimate_request_cost(
+        state.router.models(),
+        &ctx.model_name,
+        ctx.estimated_input_tokens as u64,
+        crate::proxy::cost::model_map::requested_max_output_tokens(&ctx.params),
+    );
 
     // Execute pipeline
     let pipeline = PipelineBuilder::chat_completions();
@@ -50,7 +63,15 @@ pub async fn chat_completions_pipeline(
     match pipeline.execute(ctx, &state).await {
         Ok(ctx) => {
             if let Some(response) = ctx.response {
-                (StatusCode::OK, Json(response)).into_response()
+                let mut resp = (StatusCode::OK, Json(response)).into_response();
+                if let Some(value) = ctx
+                    .cache_key
+                    .as_deref()
+                    .and_then(|k| axum::http::HeaderValue::from_str(k).ok())
+                {
+                    resp.headers_mut().insert("x-litellm-cache-key", value);
+                }
+                resp
             } else if let Some(error) = ctx.error {
                 create_error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -65,7 +86,10 @@ pub async fn chat_completions_pipeline(
                 )
             }
         }
-        Err(err) => create_error_response(err.status_code, &err.error_code, &err.message),
+        Err(err) => match err.body {
+            Some(body) => (err.status_code, Json(body)).into_response(),
+            None => create_error_response(err.status_code, &err.error_code, &err.message),
+        },
     }
 }
 
@@ -79,46 +103,8 @@ fn create_error_response(
     (status, Json(error)).into_response()
 }
 
-/// Build request parameters from ChatCompletionRequest
+/// Build the provider parameters from a ChatCompletionRequest: every
+/// OpenAI parameter the client sent (named or not), minus proxy-only keys.
 fn build_request_params(request: &ChatCompletionRequest) -> HashMap<String, serde_json::Value> {
-    let mut params = HashMap::new();
-
-    if let Some(temp) = request.temperature {
-        params.insert("temperature".to_string(), serde_json::Value::from(temp));
-    }
-    if let Some(max_tokens) = request.max_tokens {
-        params.insert(
-            "max_tokens".to_string(),
-            serde_json::Value::from(max_tokens),
-        );
-    }
-    if let Some(top_p) = request.top_p {
-        params.insert("top_p".to_string(), serde_json::Value::from(top_p));
-    }
-    if let Some(freq_penalty) = request.frequency_penalty {
-        params.insert(
-            "frequency_penalty".to_string(),
-            serde_json::Value::from(freq_penalty),
-        );
-    }
-    if let Some(pres_penalty) = request.presence_penalty {
-        params.insert(
-            "presence_penalty".to_string(),
-            serde_json::Value::from(pres_penalty),
-        );
-    }
-    if let Some(ref stop) = request.stop {
-        params.insert("stop".to_string(), stop.clone());
-    }
-    if let Some(stream) = request.stream {
-        params.insert("stream".to_string(), serde_json::Value::from(stream));
-    }
-    if let Some(ref tools) = request.tools {
-        params.insert("tools".to_string(), tools.clone());
-    }
-    if let Some(ref tool_choice) = request.tool_choice {
-        params.insert("tool_choice".to_string(), tool_choice.clone());
-    }
-
-    params
+    request.provider_params()
 }

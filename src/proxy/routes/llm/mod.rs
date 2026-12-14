@@ -2,6 +2,7 @@
 
 pub mod completions;
 pub mod embeddings;
+pub mod inbound;
 pub mod models;
 pub mod moderations;
 pub mod rerank;
@@ -84,12 +85,21 @@ pub(crate) fn collect_visible_model_names(config: &ProxyConfig) -> Vec<String> {
         }
     }
 
+    let hidden: HashSet<&str> = config
+        .router_settings
+        .as_ref()
+        .and_then(|settings| settings.hidden_model_group_aliases.as_ref())
+        .map(|h| h.iter().map(String::as_str).collect())
+        .unwrap_or_default();
     if let Some(aliases) = config
         .router_settings
         .as_ref()
         .and_then(|settings| settings.model_group_alias.as_ref())
     {
         for (alias, target) in aliases {
+            if hidden.contains(alias.as_str()) {
+                continue;
+            }
             let target_exists = config.model_list.iter().any(|m| m.model_name == *target);
             if target_exists && seen.insert(alias.clone()) {
                 names.push(alias.clone());

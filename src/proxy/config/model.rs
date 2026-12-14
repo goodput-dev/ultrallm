@@ -80,8 +80,11 @@ pub struct LiteLLMParams {
 }
 
 /// Model information and capabilities
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelInfo {
+    /// Deployment id (LiteLLM `model_info.id`); used for cooldowns and load tracking.
+    #[serde(default)]
+    pub id: Option<String>,
     pub max_tokens: Option<u32>,
     pub input_cost_per_token: Option<f64>,
     pub output_cost_per_token: Option<f64>,
@@ -96,8 +99,15 @@ pub struct RouterSettings {
     /// Routing strategy: "simple-shuffle", "least-busy", "usage-based-routing", "latency-based-routing"
     pub routing_strategy: Option<String>,
 
-    /// Fallback models if primary fails
-    pub fallbacks: Option<Vec<String>>,
+    /// Per-model fallbacks: `{model_name: [fallback model_names]}`. LiteLLM's list of
+    /// one-key maps is normalised into this by the config loader.
+    #[serde(default)]
+    pub fallbacks: Option<HashMap<String, Vec<String>>>,
+
+    /// Fallbacks for any model without its own entry in `fallbacks`
+    /// (LiteLLM: `litellm_settings.default_fallbacks`).
+    #[serde(default)]
+    pub default_fallbacks: Option<Vec<String>>,
 
     /// Enable automatic retries
     pub retry_policy: Option<RetryPolicy>,
@@ -111,11 +121,24 @@ pub struct RouterSettings {
     /// Model group aliasing (route requests from one model to another)
     pub model_group_alias: Option<HashMap<String, String>>,
 
+    /// Aliases that resolve but are not listed by `/v1/models` (LiteLLM:
+    /// `model_group_alias: {alias: {model: ..., hidden: true}}`).
+    #[serde(default)]
+    pub hidden_model_group_aliases: Option<Vec<String>>,
+
     /// Cooldown time in seconds for failed deployments
     pub cooldown_time: Option<u64>,
 
     /// Number of allowed failures before cooldown
     pub allowed_fails: Option<u32>,
+
+    /// Most fallback model groups tried per request (LiteLLM default: 5)
+    #[serde(default)]
+    pub max_fallbacks: Option<usize>,
+
+    /// Never put deployments into cooldown
+    #[serde(default)]
+    pub disable_cooldowns: Option<bool>,
 
     /// Per-error-type retry configuration
     pub allowed_fails_policy: Option<AllowedFailsPolicy>,
@@ -147,7 +170,9 @@ pub struct RouterSettings {
     /// Enable tag-based filtering for model selection
     pub enable_tag_filtering: Option<bool>,
 
-    /// Group models for shared caching (model_name -> group_name)
+    /// Group models for shared caching (model_name -> group_name). Also accepts
+    /// LiteLLM's list form, `[["gpt-4o", "azure-gpt-4o"], ...]`.
+    #[serde(default, deserialize_with = "de_caching_groups")]
     pub caching_groups: Option<HashMap<String, String>>,
 
     /// HTTP client connection TTL in seconds (default: 300)
@@ -235,23 +260,82 @@ pub struct HybridEmbeddingConfigYaml {
     pub local_weight: Option<f32>,
 }
 
-/// Per-error-type failure policy
+/// Failures of each error type a deployment may have in a minute before it is cooled
+/// down. Accepts LiteLLM's names (`RateLimitErrorAllowedFails`, ...).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AllowedFailsPolicy {
-    /// Retries for rate limit errors
-    pub rate_limit_error: Option<u32>,
-    /// Retries for timeout errors
-    pub timeout_error: Option<u32>,
-    /// Retries for API errors
-    pub api_error: Option<u32>,
-    /// Retries for authentication errors
+    #[serde(alias = "BadRequestErrorAllowedFails")]
+    pub bad_request_error: Option<u32>,
+    #[serde(alias = "AuthenticationErrorAllowedFails")]
     pub auth_error: Option<u32>,
+    #[serde(alias = "TimeoutErrorAllowedFails")]
+    pub timeout_error: Option<u32>,
+    #[serde(alias = "RateLimitErrorAllowedFails")]
+    pub rate_limit_error: Option<u32>,
+    #[serde(alias = "ContentPolicyViolationErrorAllowedFails")]
+    pub content_policy_error: Option<u32>,
+    #[serde(alias = "InternalServerErrorAllowedFails")]
+    pub api_error: Option<u32>,
 }
 
-/// Retry policy configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Retry policy. Accepts both ultrallm's form (`max_retries`, `backoff_factor`,
+/// `max_backoff`) and LiteLLM's per-exception retry counts (`RateLimitErrorRetries`, ...).
+/// A per-exception count, when set, replaces `num_retries` for that kind of error.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RetryPolicy {
-    pub max_retries: u32,
+    /// Total attempts per model (ultrallm form); prefer `router_settings.num_retries`.
+    pub max_retries: Option<u32>,
+    /// Exponential backoff base in seconds (default 1.0 -> 0.5s, 1s, 2s, ...).
     pub backoff_factor: Option<f64>,
+    /// Upper bound for one backoff sleep, in seconds.
     pub max_backoff: Option<u64>,
+    #[serde(rename = "BadRequestErrorRetries")]
+    pub bad_request_error_retries: Option<u32>,
+    #[serde(rename = "AuthenticationErrorRetries")]
+    pub authentication_error_retries: Option<u32>,
+    #[serde(rename = "TimeoutErrorRetries")]
+    pub timeout_error_retries: Option<u32>,
+    #[serde(rename = "RateLimitErrorRetries")]
+    pub rate_limit_error_retries: Option<u32>,
+    #[serde(rename = "ContentPolicyViolationErrorRetries")]
+    pub content_policy_violation_error_retries: Option<u32>,
+    #[serde(rename = "InternalServerErrorRetries")]
+    pub internal_server_error_retries: Option<u32>,
+}
+
+/// `caching_groups` as a `model_name -> group` map, or as LiteLLM's list of model-name
+/// tuples (each tuple becomes one group named after its members).
+fn de_caching_groups<'de, D>(deserializer: D) -> Result<Option<HashMap<String, String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Object(_) => serde_json::from_value(value)
+            .map(Some)
+            .map_err(D::Error::custom),
+        serde_json::Value::Array(groups) => {
+            let mut map = HashMap::new();
+            for group in groups {
+                let members: Vec<String> = serde_json::from_value(group).map_err(|e| {
+                    D::Error::custom(format!(
+                        "caching_groups entries must be lists of model names: {e}"
+                    ))
+                })?;
+                let name = members.join(",");
+                for m in members {
+                    map.insert(m, name.clone());
+                }
+            }
+            Ok(Some(map))
+        }
+        other => Err(D::Error::custom(format!(
+            "caching_groups must be a map or a list of model-name lists, got {other}"
+        ))),
+    }
 }

@@ -11,7 +11,7 @@ use axum::{
 use chrono::Utc;
 use serde_json::Value;
 use std::fmt;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 use uuid::Uuid;
 
 use crate::plugins::context::{CostInfo, PluginRequest, PluginResponse};
@@ -19,12 +19,13 @@ use crate::plugins::hooks::{HookResult, PluginHook};
 use crate::plugins::PluginContext;
 use crate::proxy::{
     auth::{Permission, UserContext},
-    cache::{CachedResponse, TokenUsage as CacheTokenUsage},
+    cache::{CacheControl, CachedResponse, ChatCacheRequest, TokenUsage as CacheTokenUsage},
     callbacks::{
         CallbackContext, CallbackRequestData, CallbackResponseData, CallbackStatus, TokenUsage,
     },
     database::RequestLog,
-    guardrails::{GuardrailAction, GuardrailContext},
+    guardrails::{text as guardrail_text, GuardrailContext, GuardrailManager},
+    observability::{stream::tap_sse_response, Operation, RequestEvent},
     routes::{ChatCompletionRequest, ErrorResponse},
     server::AppState,
 };
@@ -53,7 +54,10 @@ pub async fn chat_completions_integrated(
     // Extract fields to avoid borrow issues
     // Use get_model() to apply default model from config if not specified
     let model_name = request.get_model(&state);
-    let messages = request.messages.clone();
+    let mut messages = request.messages.clone();
+    let requested_guardrails = crate::proxy::guardrails::manager::requested_guardrails(
+        &serde_json::json!({"guardrails": request.guardrails, "metadata": request.metadata}),
+    );
 
     // 1. AUTHENTICATION
     let user_context = match extract_user_context(&state, &headers).await {
@@ -105,146 +109,62 @@ pub async fn chat_completions_integrated(
         );
     }
 
-    // 2.5 INPUT GUARDRAILS - Check content before processing
+    // 2.5 INPUT GUARDRAILS (pre_call: block or mask the messages sent upstream;
+    // during_call: started now, awaited before anything is returned)
+    let guardrail_context = GuardrailContext {
+        user_id: user_context.user_id.map(|u| u.to_string()),
+        api_key_id: user_context.api_key_id.map(|k| k.to_string()),
+        model: Some(model_name.clone()),
+        is_output: false,
+        ..Default::default()
+    };
+    if let Err(blocked) = state
+        .guardrail_manager
+        .pre_call_messages(&requested_guardrails, &mut messages, &guardrail_context)
+        .await
     {
-        let input_text = extract_input_text(&messages);
-        let guardrail_context = GuardrailContext {
-            user_id: user_context.user_id.map(|u| u.to_string()),
-            model: Some(model_name.clone()),
-            is_output: false,
-            ..Default::default()
-        };
-
-        let guardrail_result = state
-            .guardrail_manager
-            .check_input(&input_text, &guardrail_context)
-            .await;
-
-        if !guardrail_result.passed {
-            tracing::warn!(
-                "Request blocked by guardrail: request_id={}, blocked_by={:?}",
-                request_id,
-                guardrail_result.blocked_by
-            );
-
-            // Fire error hooks
-            let blocked_by = guardrail_result.blocked_by.clone().unwrap_or_default();
-            plugin_context.response = Some(PluginResponse {
-                data: serde_json::json!({
-                    "error": "content_policy_violation",
-                    "message": format!("Content blocked by: {}", blocked_by)
-                }),
-                status_code: StatusCode::BAD_REQUEST.as_u16(),
-                headers: std::collections::HashMap::new(),
-                latency_ms: start_time.elapsed().as_millis() as i64,
-            });
-            fire_plugin_hook(
-                &state.plugin_manager,
-                PluginHook::OnError,
-                plugin_context.clone(),
-            )
-            .await;
-            fire_plugin_hook(
-                &state.plugin_manager,
-                PluginHook::OnComplete,
-                plugin_context.clone(),
-            )
-            .await;
-
-            return create_error_response(
-                StatusCode::BAD_REQUEST,
-                "content_policy_violation",
-                &format!("Content blocked by: {}", blocked_by),
-            );
-        }
-
-        // Apply transformations if any (e.g., redaction)
-        if guardrail_result.action == GuardrailAction::Redact {
-            tracing::info!("Guardrail redaction applied: request_id={}", request_id);
-        }
+        tracing::warn!(
+            "Request blocked by guardrail: request_id={}, guardrail={}",
+            request_id,
+            blocked.guardrail
+        );
+        plugin_context.response = Some(PluginResponse {
+            data: blocked.body(),
+            status_code: blocked.status,
+            headers: std::collections::HashMap::new(),
+            latency_ms: start_time.elapsed().as_millis() as i64,
+        });
+        fire_plugin_hook(
+            &state.plugin_manager,
+            PluginHook::OnError,
+            plugin_context.clone(),
+        )
+        .await;
+        fire_plugin_hook(
+            &state.plugin_manager,
+            PluginHook::OnComplete,
+            plugin_context.clone(),
+        )
+        .await;
+        return blocked.into_response();
     }
-
-    // 3. CACHE CHECK (if not streaming, using shared cache_manager)
-    if !is_streaming {
-        if let Some(cache_manager) = &state.cache_manager {
-            // Generate cache key
-            let mut params = std::collections::HashMap::new();
-            if let Some(temp) = request.temperature {
-                params.insert("temperature".to_string(), serde_json::Value::from(temp));
-            }
-            if let Some(max_tokens) = request.max_tokens {
-                params.insert(
-                    "max_tokens".to_string(),
-                    serde_json::Value::from(max_tokens),
-                );
-            }
-
-            let cache_key =
-                cache_manager
-                    .key_generator()
-                    .generate_chat_key(&model_name, &messages, &params);
-
-            // Check cache
-            if let Ok(Some(cached)) = cache_manager.get(&cache_key).await {
-                tracing::info!(
-                    "Cache hit for request_id={}, model={}",
-                    request_id,
-                    model_name
-                );
-
-                plugin_context.response = Some(PluginResponse {
-                    data: cached.response.clone(),
-                    status_code: StatusCode::OK.as_u16(),
-                    headers: std::collections::HashMap::new(),
-                    latency_ms: start_time.elapsed().as_millis() as i64,
-                });
-                plugin_context = match invoke_plugin_hook(
-                    &state.plugin_manager,
-                    PluginHook::OnResponse,
-                    plugin_context,
-                )
-                .await
-                {
-                    Ok(ctx) => ctx,
-                    Err(response) => return response,
-                };
-                fire_plugin_hook(
-                    &state.plugin_manager,
-                    PluginHook::OnComplete,
-                    plugin_context.clone(),
-                )
-                .await;
-
-                // Log cached response
-                log_request(
-                    &state,
-                    &user_context,
-                    &request,
-                    &model_name,
-                    &cached.provider,
-                    Some(&cached.response),
-                    None,
-                    start_time.elapsed().as_millis() as i32,
-                    cached.tokens.as_ref().map(|t| t.input_tokens as i32),
-                    cached.tokens.as_ref().map(|t| t.output_tokens as i32),
-                    cached.cost,
-                    200,
-                )
-                .await;
-
-                return (StatusCode::OK, Json(cached.response.clone())).into_response();
-            }
-        }
-    }
+    let mut during_call = state.guardrail_manager.spawn_during_call(
+        &requested_guardrails,
+        guardrail_text::message_texts(&messages),
+        &guardrail_context,
+    );
 
     // 4. BUDGET ENFORCEMENT
     // Estimate cost for budget check
     let estimated_input_tokens = estimate_tokens(&messages);
-    let estimated_output_tokens = request.max_tokens.unwrap_or(500);
-
-    // Rough cost estimation (will be refined with actual usage)
-    let estimated_cost =
-        (estimated_input_tokens as f64 * 0.00001) + (estimated_output_tokens as f64 * 0.00003);
+    // Pre-request cost estimate from the model cost map, priced by the deployments of
+    // the requested model group (refined with actual usage after the response).
+    let estimated_cost = state.cost_service.estimate_request_cost(
+        state.router.models(),
+        &model_name,
+        estimated_input_tokens as u64,
+        request.max_tokens.map(u64::from),
+    );
 
     // Check user budget
     match state
@@ -341,6 +261,94 @@ pub async fn chat_completions_integrated(
         }
     }
 
+    // 4.5 CACHE LOOKUP (after the budget check, like the pipeline). Streaming requests
+    // share entries with non-streaming ones; a hit is replayed as an SSE stream.
+    let cache_lookup = match &state.cache_manager {
+        Some(cache_manager) => {
+            let (no_cache, no_store, ttl) =
+                crate::proxy::pipeline::context::parse_cache_control_headers(&headers);
+            let mut control = CacheControl::from_header_parts(no_cache, no_store, ttl);
+            if let Some(cache) = &request.cache {
+                control.apply_body(cache);
+            }
+            cache_manager
+                .lookup_chat(ChatCacheRequest {
+                    model: &model_name,
+                    messages: &messages,
+                    params: &params,
+                    user: Some(&user_context),
+                    control: &control,
+                })
+                .await
+        }
+        None => None,
+    };
+    if let Some(hit) = cache_lookup.as_ref().and_then(|l| l.hit.clone()) {
+        tracing::info!(
+            "Cache hit for request_id={}, model={}, streaming={}",
+            request_id,
+            model_name,
+            is_streaming
+        );
+        let cached = hit.response.clone();
+
+        plugin_context.response = Some(PluginResponse {
+            data: cached.response.clone(),
+            status_code: StatusCode::OK.as_u16(),
+            headers: std::collections::HashMap::new(),
+            latency_ms: start_time.elapsed().as_millis() as i64,
+        });
+        plugin_context = match invoke_plugin_hook(
+            &state.plugin_manager,
+            PluginHook::OnResponse,
+            plugin_context,
+        )
+        .await
+        {
+            Ok(ctx) => ctx,
+            Err(response) => return response,
+        };
+        fire_plugin_hook(
+            &state.plugin_manager,
+            PluginHook::OnComplete,
+            plugin_context.clone(),
+        )
+        .await;
+
+        // Log the cached response (nothing was spent upstream).
+        log_request(
+            &state,
+            &user_context,
+            &request,
+            &model_name,
+            &cached.provider,
+            Some(&cached.response),
+            None,
+            start_time.elapsed().as_millis() as i32,
+            cached.tokens.as_ref().map(|t| t.input_tokens as i32),
+            cached.tokens.as_ref().map(|t| t.output_tokens as i32),
+            Some(0.0),
+            200,
+        )
+        .await;
+
+        let mut response = if is_streaming {
+            let include_usage = params
+                .get("stream_options")
+                .and_then(|o| o.get("include_usage"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            crate::streaming::sse_from_chunks(crate::proxy::cache::stream::completion_to_chunks(
+                &cached.response,
+                include_usage,
+            ))
+        } else {
+            (StatusCode::OK, Json(cached.response.clone())).into_response()
+        };
+        set_cache_key_header(&mut response, &hit.key);
+        return response;
+    }
+
     // 5. PREPARE REQUEST PARAMETERS (already collected in `params`)
 
     // 5.5 FIRE CALLBACK ON_REQUEST_START
@@ -398,14 +406,78 @@ pub async fn chat_completions_integrated(
 
         match streaming_attempt {
             Ok((response, route_result)) => {
+                // during_call guardrails must pass before any streamed byte is returned.
+                // post_call guardrails do not run on streaming responses.
+                if let Err(blocked) = GuardrailManager::finish_during_call(during_call.take()).await
+                {
+                    return blocked.into_response();
+                }
+                state.guardrail_manager.spawn_logging_only(
+                    &requested_guardrails,
+                    guardrail_text::message_texts(&messages),
+                    Vec::new(),
+                    &guardrail_context,
+                );
                 let provider_name = route_result.provider.get_provider_name().to_string();
                 let handler = StreamingChatHandler::new(provider_name.clone());
 
+                // Store the finished stream in the cache, rebuilt as a chat completion.
+                let collector = match (&state.cache_manager, &cache_lookup) {
+                    (Some(cache_manager), Some(lookup)) if lookup.store_allowed => {
+                        let (tx, rx) = tokio::sync::oneshot::channel::<Vec<Value>>();
+                        let cache_manager = cache_manager.clone();
+                        let lookup = lookup.clone();
+                        let model = model_name.clone();
+                        let provider = provider_name.clone();
+                        tokio::spawn(async move {
+                            let Ok(chunks) = rx.await else {
+                                return;
+                            };
+                            let Some(completion) =
+                                crate::proxy::cache::stream::chunks_to_completion(&chunks)
+                            else {
+                                tracing::debug!("stream did not finish cleanly; not cached");
+                                return;
+                            };
+                            let tokens = completion.get("usage").and_then(|u| {
+                                Some(CacheTokenUsage {
+                                    input_tokens: u.get("prompt_tokens")?.as_u64()? as u32,
+                                    output_tokens: u.get("completion_tokens")?.as_u64()? as u32,
+                                    total_tokens: u.get("total_tokens")?.as_u64()? as u32,
+                                })
+                            });
+                            cache_manager
+                                .store_chat(
+                                    &lookup,
+                                    CachedResponse {
+                                        response: completion,
+                                        cached_at: Utc::now(),
+                                        model,
+                                        provider,
+                                        cost: None,
+                                        tokens,
+                                    },
+                                )
+                                .await;
+                        });
+                        Some(tx)
+                    }
+                    _ => None,
+                };
+
                 match handler
-                    .create_streaming_response(response, model_name.clone(), request_id.to_string())
+                    .create_streaming_response_with_collector(
+                        response,
+                        model_name.clone(),
+                        request_id.to_string(),
+                        collector,
+                    )
                     .await
                 {
-                    Ok(sse_response) => {
+                    Ok(mut sse_response) => {
+                        if let Some(lookup) = &cache_lookup {
+                            set_cache_key_header(&mut sse_response, &lookup.key);
+                        }
                         trigger_webhook(
                             &state,
                             WebhookEvent::StreamingStarted,
@@ -438,7 +510,35 @@ pub async fn chat_completions_integrated(
                         )
                         .await;
 
-                        return sse_response;
+                        // Completed from the stream itself (usage, model, TTFT) when it ends.
+                        let mut event =
+                            RequestEvent::new(Operation::Chat, "/v1/chat/completions", &model_name)
+                                .with_user(Some(&user_context))
+                                .with_input(messages.clone())
+                                .with_params(&params)
+                                .with_deployment(Some(route_result.deployment_id.clone()));
+                        event.request_id = request_id.to_string();
+                        event.provider = Some(provider_name.clone());
+                        event.start_time = SystemTime::now()
+                            .checked_sub(start_time.elapsed())
+                            .unwrap_or_else(SystemTime::now);
+                        let deployment = state
+                            .router
+                            .models()
+                            .iter()
+                            .find(|d| {
+                                crate::proxy::router::ModelRouter::deployment_id_of(d)
+                                    == route_result.deployment_id
+                            })
+                            .cloned();
+                        return tap_sse_response(
+                            sse_response,
+                            state.observability.clone(),
+                            Some(state.cost_service.clone()),
+                            deployment,
+                            event,
+                            start_time,
+                        );
                     }
                     Err(err) => {
                         tracing::error!("Failed to create streaming response: {}", err);
@@ -459,9 +559,23 @@ pub async fn chat_completions_integrated(
                 } else {
                     tracing::error!("Streaming request failed: {}", err);
 
+                    let mut event =
+                        RequestEvent::new(Operation::Chat, "/v1/chat/completions", &model_name)
+                            .with_user(Some(&user_context))
+                            .with_input(messages.clone())
+                            .with_params(&params);
+                    event.request_id = request_id.to_string();
+                    event.stream = true;
+                    event.start_time = SystemTime::now()
+                        .checked_sub(start_time.elapsed())
+                        .unwrap_or_else(SystemTime::now);
+                    event.status_code = 500;
+                    event.error = Some(err.to_string());
+                    state.observability.emit(event).await;
+
                     plugin_context.response = Some(PluginResponse {
                         data: serde_json::json!({"error": err.to_string()}),
-                        status_code: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                        status_code: provider_error_status(&err).as_u16(),
                         headers: std::collections::HashMap::new(),
                         latency_ms: start_time.elapsed().as_millis() as i64,
                     });
@@ -490,11 +604,7 @@ pub async fn chat_completions_integrated(
                     )
                     .await;
 
-                    return create_error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "streaming_error",
-                        &format!("Streaming error: {}", err),
-                    );
+                    return provider_error_response(&err, "streaming_error");
                 }
             }
         }
@@ -506,12 +616,20 @@ pub async fn chat_completions_integrated(
         .execute_with_retries(&model_name, Some(estimated_input_tokens), |provider| {
             let messages_clone = messages.clone();
             let params_clone = params.clone();
-            async move { provider.chat_completion(messages_clone, params_clone).await }
+            let provider_name = provider.get_provider_name().to_string();
+            state
+                .observability
+                .observe_attempt(&model_name, &provider_name, async move {
+                    provider.chat_completion(messages_clone, params_clone).await
+                })
         })
         .await;
 
     match response_result {
-        Ok((response, route_result)) => {
+        Ok((mut response, route_result)) => {
+            if let Err(blocked) = GuardrailManager::finish_during_call(during_call.take()).await {
+                return blocked.into_response();
+            }
             let latency_ms = start_time.elapsed().as_millis() as i32;
             let provider_name = route_result.provider.get_provider_name().to_string();
 
@@ -558,19 +676,28 @@ pub async fn chat_completions_integrated(
                 }
             }
 
-            // 11. CACHE RESPONSE (if not streaming)
-            if !is_streaming {
-                cache_response(
-                    &state,
-                    &request,
-                    &model_name,
-                    &response,
-                    &provider_name,
-                    input_tokens,
-                    output_tokens,
-                    cost,
-                )
-                .await;
+            // 11. CACHE RESPONSE
+            if let (Some(cache_manager), Some(lookup)) = (&state.cache_manager, &cache_lookup) {
+                cache_manager
+                    .store_chat(
+                        lookup,
+                        CachedResponse {
+                            response: response.clone(),
+                            cached_at: Utc::now(),
+                            model: model_name.clone(),
+                            provider: provider_name.clone(),
+                            cost,
+                            tokens: match (input_tokens, output_tokens) {
+                                (Some(input), Some(output)) => Some(CacheTokenUsage {
+                                    input_tokens: input.max(0) as u32,
+                                    output_tokens: output.max(0) as u32,
+                                    total_tokens: (input.max(0) + output.max(0)) as u32,
+                                }),
+                                _ => None,
+                            },
+                        },
+                    )
+                    .await;
             }
             plugin_context.response = Some(PluginResponse {
                 data: response.clone(),
@@ -607,44 +734,30 @@ pub async fn chat_completions_integrated(
             )
             .await;
 
-            // 11.5 OUTPUT GUARDRAILS - Check response content
+            // 11.5 OUTPUT GUARDRAILS (post_call: block, or mask the returned text)
+            if let Err(blocked) = state
+                .guardrail_manager
+                .post_call_response(&requested_guardrails, &mut response, &guardrail_context)
+                .await
             {
-                let output_text = extract_output_text(&response);
-                let guardrail_context = GuardrailContext {
-                    user_id: user_context.user_id.map(|u| u.to_string()),
-                    model: Some(model_name.clone()),
-                    is_output: true,
-                    ..Default::default()
-                };
-
-                let guardrail_result = state
-                    .guardrail_manager
-                    .check_output(&output_text, &guardrail_context)
-                    .await;
-
-                if !guardrail_result.passed {
-                    tracing::warn!(
-                        "Response blocked by output guardrail: request_id={}, blocked_by={:?}",
-                        request_id,
-                        guardrail_result.blocked_by
-                    );
-
-                    // Fire callback on_error if configured
-                    if let Some(callback_manager) = &state.callback_manager {
-                        let mut ctx = callback_context.clone();
-                        ctx.provider = provider_name.clone();
-                        callback_manager
-                            .on_error(&ctx, "Output filtered by content policy")
-                            .await;
-                    }
-
-                    return create_error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "output_filtered",
-                        "Response filtered by content policy",
-                    );
+                tracing::warn!(
+                    "Response blocked by output guardrail: request_id={}, guardrail={}",
+                    request_id,
+                    blocked.guardrail
+                );
+                if let Some(callback_manager) = &state.callback_manager {
+                    let mut ctx = callback_context.clone();
+                    ctx.provider = provider_name.clone();
+                    callback_manager.on_error(&ctx, &blocked.message).await;
                 }
+                return blocked.into_response();
             }
+            state.guardrail_manager.spawn_logging_only(
+                &requested_guardrails,
+                guardrail_text::message_texts(&messages),
+                guardrail_text::response_texts(&response),
+                &guardrail_context,
+            );
 
             // 11.6 FIRE CALLBACK ON_REQUEST_END
             if let Some(callback_manager) = &state.callback_manager {
@@ -715,7 +828,7 @@ pub async fn chat_completions_integrated(
         }
         Err(err) => {
             let error_message = err.to_string();
-            let error_status = infer_status_code_from_error(&error_message);
+            let error_status = provider_error_status(&err);
             let latency_ms = start_time.elapsed().as_millis() as i32;
             plugin_context.response = Some(PluginResponse {
                 data: serde_json::json!({"error": error_message}),
@@ -774,7 +887,7 @@ pub async fn chat_completions_integrated(
             )
             .await;
 
-            create_error_response(error_status, "completion_error", &error_message)
+            provider_error_response(&err, "completion_error")
         }
     }
 }
@@ -807,6 +920,29 @@ fn create_error_response(
 ) -> axum::response::Response {
     let error = ErrorResponse::new(error_code, error_code.to_uppercase(), message);
     (status, Json(error)).into_response()
+}
+
+/// HTTP status for a failed provider call: the typed upstream status when
+/// the error is a `ProviderError`, else a `status NNN` found in the message,
+/// else 500.
+fn provider_error_status(err: &anyhow::Error) -> StatusCode {
+    match crate::providers::error::ProviderError::find(err) {
+        Some(pe) => StatusCode::from_u16(pe.status_code()).unwrap_or(StatusCode::BAD_GATEWAY),
+        None => infer_status_code_from_error(&err.to_string()),
+    }
+}
+
+/// OpenAI-shaped error response for a failed provider call, keeping the
+/// upstream status and error code.
+fn provider_error_response(err: &anyhow::Error, fallback_code: &str) -> axum::response::Response {
+    match crate::providers::error::ProviderError::find(err) {
+        Some(pe) => (provider_error_status(err), Json(pe.openai_error_body())).into_response(),
+        None => create_error_response(
+            infer_status_code_from_error(&err.to_string()),
+            fallback_code,
+            &err.to_string(),
+        ),
+    }
 }
 
 fn infer_status_code_from_error(message: &str) -> StatusCode {
@@ -853,18 +989,6 @@ fn count_value_chars(value: &Value) -> u32 {
     }
 }
 
-/// Helper: Extract text content from messages for guardrail checking
-fn extract_input_text(messages: &Value) -> String {
-    if let Some(arr) = messages.as_array() {
-        arr.iter()
-            .filter_map(|msg| msg.get("content").and_then(|c| c.as_str()))
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        serde_json::to_string(messages).unwrap_or_default()
-    }
-}
-
 /// Helper: Extract output text from response for guardrail checking
 fn extract_output_text(response: &Value) -> String {
     response
@@ -878,68 +1002,11 @@ fn extract_output_text(response: &Value) -> String {
         .to_string()
 }
 
-///// Helper: Cache the response using shared cache_manager
-async fn cache_response(
-    state: &AppState,
-    request: &ChatCompletionRequest,
-    model_name: &str,
-    response: &Value,
-    provider_name: &str,
-    input_tokens: Option<i32>,
-    output_tokens: Option<i32>,
-    cost: Option<f64>,
-) {
-    let Some(cache_manager) = &state.cache_manager else {
-        return; // No cache manager configured
-    };
-
-    let mut params = std::collections::HashMap::new();
-    if let Some(temp) = request.temperature {
-        params.insert("temperature".to_string(), serde_json::Value::from(temp));
-    }
-    if let Some(max_tokens) = request.max_tokens {
-        params.insert(
-            "max_tokens".to_string(),
-            serde_json::Value::from(max_tokens),
-        );
-    }
-
-    let cache_key =
-        cache_manager
-            .key_generator()
-            .generate_chat_key(model_name, &request.messages, &params);
-
-    let default_ttl = state
-        .config
-        .caching
-        .as_ref()
-        .and_then(|c| c.default_ttl)
-        .unwrap_or(300);
-
-    let cached_response = CachedResponse {
-        response: response.clone(),
-        cached_at: Utc::now(),
-        model: model_name.to_string(),
-        provider: provider_name.to_string(),
-        cost,
-        tokens: if let (Some(input), Some(output)) = (input_tokens, output_tokens) {
-            Some(CacheTokenUsage {
-                input_tokens: input as u32,
-                output_tokens: output as u32,
-                total_tokens: (input + output) as u32,
-            })
-        } else {
-            None
-        },
-    };
-
-    if let Err(err) = cache_manager
-        .set(&cache_key, cached_response, default_ttl)
-        .await
-    {
-        tracing::warn!("Failed to cache response: {}", err);
-    } else {
-        tracing::debug!("Cached response for key: {}", cache_key);
+/// Helper: tell the client which cache key the request used (LiteLLM's
+/// `x-litellm-cache-key`, usable with `POST /cache/delete`).
+fn set_cache_key_header(response: &mut axum::response::Response, key: &str) {
+    if let Ok(value) = axum::http::HeaderValue::from_str(key) {
+        response.headers_mut().insert("x-litellm-cache-key", value);
     }
 }
 
@@ -977,6 +1044,16 @@ async fn log_request(
         created_at: Utc::now(),
     };
 
+    // Request-completed callbacks and LLM metrics.
+    let mut event = RequestEvent::from_log(&request_log, Operation::Chat)
+        .with_user(Some(user_context))
+        .with_input(request.messages.clone())
+        .with_params(&build_request_params(request));
+    if let Some(response) = response {
+        event = event.with_response(response);
+    }
+    state.observability.emit(event).await;
+
     let db = state.database.clone();
     tokio::spawn(async move {
         if let Err(err) = db.request_logs().create(request_log).await {
@@ -1007,49 +1084,12 @@ async fn trigger_webhook(
     });
 }
 
+/// Build the provider parameters from a ChatCompletionRequest: every
+/// OpenAI parameter the client sent (named or not), minus proxy-only keys.
 fn build_request_params(
     request: &ChatCompletionRequest,
 ) -> std::collections::HashMap<String, serde_json::Value> {
-    let mut params = std::collections::HashMap::new();
-
-    if let Some(temp) = request.temperature {
-        params.insert("temperature".to_string(), serde_json::Value::from(temp));
-    }
-    if let Some(max_tokens) = request.max_tokens {
-        params.insert(
-            "max_tokens".to_string(),
-            serde_json::Value::from(max_tokens),
-        );
-    }
-    if let Some(top_p) = request.top_p {
-        params.insert("top_p".to_string(), serde_json::Value::from(top_p));
-    }
-    if let Some(freq_penalty) = request.frequency_penalty {
-        params.insert(
-            "frequency_penalty".to_string(),
-            serde_json::Value::from(freq_penalty),
-        );
-    }
-    if let Some(pres_penalty) = request.presence_penalty {
-        params.insert(
-            "presence_penalty".to_string(),
-            serde_json::Value::from(pres_penalty),
-        );
-    }
-    if let Some(ref stop) = request.stop {
-        params.insert("stop".to_string(), stop.clone());
-    }
-    if let Some(stream) = request.stream {
-        params.insert("stream".to_string(), serde_json::Value::from(stream));
-    }
-    if let Some(ref tools) = request.tools {
-        params.insert("tools".to_string(), tools.clone());
-    }
-    if let Some(ref tool_choice) = request.tool_choice {
-        params.insert("tool_choice".to_string(), tool_choice.clone());
-    }
-
-    params
+    request.provider_params()
 }
 
 fn headers_to_map(headers: &HeaderMap) -> std::collections::HashMap<String, String> {

@@ -1,5 +1,6 @@
 //! Embeddings endpoint handler
 
+use crate::proxy::observability::{Operation, RequestEvent};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -76,8 +77,17 @@ pub async fn embeddings(
         }
     };
 
-    // Convert request parameters
-    let mut params = HashMap::new();
+    // Convert request parameters: every forwardable client key plus the
+    // named OpenAI fields.
+    let mut params: HashMap<String, serde_json::Value> = request
+        .extra
+        .iter()
+        .filter(|(k, v)| super::types::is_forwardable_param(k, v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if let Some(user) = &request.user {
+        params.insert("user".to_string(), serde_json::Value::from(user.clone()));
+    }
     if let Some(encoding_format) = request.encoding_format {
         params.insert(
             "encoding_format".to_string(),
@@ -97,7 +107,12 @@ pub async fn embeddings(
         .execute_with_retries(&model_name, None, |provider| {
             let input = request.input.clone();
             let params_clone = params.clone();
-            async move { provider.embedding(input, params_clone).await }
+            let provider_name = provider.get_provider_name().to_string();
+            state
+                .observability
+                .observe_attempt(&model_name, &provider_name, async move {
+                    provider.embedding(input, params_clone).await
+                })
         })
         .await
     {
@@ -149,6 +164,18 @@ pub async fn embeddings(
                 created_at: Utc::now(),
             };
 
+            state
+                .observability
+                .emit(
+                    RequestEvent::from_log(&request_log, Operation::Embeddings)
+                        .with_user(Some(&user_context))
+                        .with_input(request.input.clone())
+                        .with_params(&params)
+                        .with_response(&response)
+                        .with_deployment(Some(route_result.deployment_id.clone())),
+                )
+                .await;
+
             let db = state.database.clone();
             tokio::spawn(async move {
                 if let Err(err) = db.request_logs().create(request_log).await {
@@ -160,7 +187,9 @@ pub async fn embeddings(
         }
         Err(err) => {
             let error_message = err.to_string();
-            let error_status = infer_status_code_from_error(&error_message);
+            let error_status = crate::providers::error::ProviderError::find(&err)
+                .and_then(|pe| StatusCode::from_u16(pe.status_code()).ok())
+                .unwrap_or_else(|| infer_status_code_from_error(&error_message));
             let latency_ms = start_time.elapsed().as_millis() as i32;
 
             // Log failed request to database
@@ -183,6 +212,16 @@ pub async fn embeddings(
                 created_at: Utc::now(),
             };
 
+            state
+                .observability
+                .emit(
+                    RequestEvent::from_log(&request_log, Operation::Embeddings)
+                        .with_user(Some(&user_context))
+                        .with_input(request.input.clone())
+                        .with_params(&params),
+                )
+                .await;
+
             let db = state.database.clone();
             tokio::spawn(async move {
                 if let Err(err) = db.request_logs().create(request_log).await {
@@ -190,6 +229,9 @@ pub async fn embeddings(
                 }
             });
 
+            if let Some(pe) = crate::providers::error::ProviderError::find(&err) {
+                return (error_status, Json(pe.openai_error_body())).into_response();
+            }
             let error = ErrorResponse::new("embedding_error", error_status.as_str(), error_message);
             (error_status, Json(error)).into_response()
         }

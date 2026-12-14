@@ -2,6 +2,9 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
+use std::time::SystemTime;
+
+use crate::proxy::observability::{Operation, RequestEvent};
 
 use crate::proxy::pipeline::{PipelineStage, RequestContext, StageError, StageResult};
 use crate::proxy::server::AppState;
@@ -37,7 +40,12 @@ impl PipelineStage for ProviderExecuteStage {
             .execute_with_retries(&model_name, Some(estimated_input_tokens), |provider| {
                 let msgs = messages.clone();
                 let prms = params.clone();
-                async move { provider.chat_completion(msgs, prms).await }
+                let provider_name = provider.get_provider_name().to_string();
+                state
+                    .observability
+                    .observe_attempt(&model_name, &provider_name, async move {
+                        provider.chat_completion(msgs, prms).await
+                    })
             })
             .await;
 
@@ -75,12 +83,26 @@ impl PipelineStage for ProviderExecuteStage {
                     err
                 );
 
+                let stage_error = StageError::from_provider_failure(&err);
                 ctx.error = Some(err.to_string());
-                ctx.status_code = 500;
+                ctx.status_code = stage_error.status_code.as_u16();
 
-                Ok(StageResult::Error(StageError::internal_error(
-                    err.to_string(),
-                )))
+                // The pipeline stops here, so the logging stage never sees this request:
+                // report the failure to the failure callbacks and metrics now.
+                let mut event =
+                    RequestEvent::new(Operation::Chat, "/v1/chat/completions", &ctx.model_name)
+                        .with_user(ctx.user_context.as_ref())
+                        .with_input(ctx.messages.clone())
+                        .with_params(&ctx.params);
+                event.request_id = ctx.request_id.to_string();
+                event.start_time = SystemTime::now()
+                    .checked_sub(ctx.start_time.elapsed())
+                    .unwrap_or_else(SystemTime::now);
+                event.status_code = ctx.status_code;
+                event.error = ctx.error.clone();
+                state.observability.emit(event).await;
+
+                Ok(StageResult::Error(stage_error))
             }
         }
     }

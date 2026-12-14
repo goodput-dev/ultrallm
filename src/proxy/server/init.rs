@@ -1,12 +1,13 @@
 //! Server initialization — database, auth, metrics, cost services, plugins, callbacks, cache
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::sync::Arc;
 
 use super::*;
 impl ProxyServer {
     /// Create a new proxy server instance
     pub async fn new(config: ProxyConfig) -> Result<Self> {
+        crate::proxy::routes::health::mark_started();
         let config = Arc::new(config);
 
         // Get resolved configs using accessor methods
@@ -116,8 +117,22 @@ impl ProxyServer {
         let feedback_repository = database.feedback_repository();
         let feedback_service = Arc::new(FeedbackService::new(feedback_repository));
 
-        // Initialize guardrail manager with defaults
-        let guardrail_manager = Arc::new(GuardrailManager::with_defaults());
+        // Guardrails come only from the `guardrails:` config; none run by default.
+        let guardrail_manager = Arc::new(
+            GuardrailManager::from_configs(config.guardrails.as_deref().unwrap_or(&[]))
+                .context("invalid `guardrails` configuration")?,
+        );
+        if !guardrail_manager.is_empty() {
+            tracing::info!(
+                "Guardrails configured: {}",
+                guardrail_manager
+                    .list()
+                    .iter()
+                    .map(|g| g.guardrail_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
 
         // Initialize callback manager from config
         let callback_manager = if let Some(callbacks) = &config.callbacks {
@@ -196,42 +211,28 @@ impl ProxyServer {
             None
         };
 
-        // Initialize cache manager (shared across all requests)
-        let cache_manager = if let Some(caching) = &config.caching {
-            let cache_config = CacheConfig {
-                backend: match caching.cache_type.as_str() {
-                    "redis" => CacheBackend::Redis,
-                    "memory" => CacheBackend::Memory,
-                    "disk" => CacheBackend::Disk,
-                    "s3" => CacheBackend::S3,
-                    "qdrant" => CacheBackend::Qdrant,
-                    _ => CacheBackend::Disabled,
-                },
-                default_ttl: caching.default_ttl.unwrap_or(300),
-                max_size: Some(1000),
-                redis_url: caching.redis.as_ref().map(|r| r.url.clone()),
-                disk_config: None,   // Can be configured via YAML in future
-                s3_config: None,     // Can be configured via YAML in future
-                qdrant_config: None, // Qdrant requires embedding provider, use QdrantSemanticCache directly
-            };
-
-            if !matches!(cache_config.backend, CacheBackend::Disabled) {
-                match CacheManager::new(cache_config).await {
-                    Ok(manager) => {
-                        tracing::info!("Cache manager initialized");
-                        Some(Arc::new(manager))
-                    }
-                    Err(err) => {
-                        tracing::warn!("Failed to initialize cache manager: {}", err);
-                        None
-                    }
-                }
-            } else {
-                None
+        // Initialize the response cache (shared across all requests). Invalid cache
+        // settings or an unreachable backend stop startup rather than leaving the
+        // server silently uncached.
+        let cache_manager = match crate::proxy::cache::settings::resolve(&config)? {
+            Some(settings) => {
+                let type_name = settings.type_name.clone();
+                let manager = CacheManager::from_settings(settings, router.clone())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("cache ({type_name}) failed to start: {e:#}"))?;
+                tracing::info!("Response cache ready: {type_name}");
+                Some(Arc::new(manager))
             }
-        } else {
-            None
+            None => None,
         };
+
+        // Request-completed observability: LLM Prometheus metrics plus the
+        // litellm_settings success/failure callbacks (otel, lmstore, langfuse).
+        let observability = Arc::new(crate::proxy::observability::ObservabilityHub::from_config(
+            &config,
+            metrics_service.registry(),
+            Some(database.clone()),
+        ));
 
         Ok(Self {
             config,
@@ -247,6 +248,7 @@ impl ProxyServer {
             guardrail_manager,
             callback_manager,
             cache_manager,
+            observability,
         })
     }
 }

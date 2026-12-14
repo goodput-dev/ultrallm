@@ -34,6 +34,9 @@ pub struct StageError {
     pub status_code: StatusCode,
     pub error_code: String,
     pub message: String,
+    /// A complete OpenAI-shaped error body to return instead of one built
+    /// from `error_code`/`message` (set for upstream provider errors).
+    pub body: Option<serde_json::Value>,
 }
 
 impl StageError {
@@ -46,6 +49,36 @@ impl StageError {
             status_code,
             error_code: error_code.into(),
             message: message.into(),
+            body: None,
+        }
+    }
+
+    /// From a failed provider call: the upstream status (400/401/403/404/
+    /// 408/409/413/422/429 as they are, 5xx as 5xx) and the OpenAI-shaped
+    /// error body when the error is a typed `ProviderError`; 500 otherwise.
+    pub fn from_provider_failure(err: &anyhow::Error) -> Self {
+        match crate::providers::error::ProviderError::find(err) {
+            Some(pe) => {
+                let status =
+                    StatusCode::from_u16(pe.status_code()).unwrap_or(StatusCode::BAD_GATEWAY);
+                let mut e = Self::new(status, pe.openai_error_code(), pe.to_string());
+                e.body = Some(pe.openai_error_body());
+                e
+            }
+            // Every deployment is cooling down or at its rpm/tpm limit: a rate limit,
+            // as on the streaming path and in LiteLLM, not a server error.
+            None if err.chain().any(|e| {
+                e.downcast_ref::<crate::proxy::router::NoDeploymentAvailable>()
+                    .is_some()
+            }) =>
+            {
+                Self::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_exceeded",
+                    err.to_string(),
+                )
+            }
+            None => Self::internal_error(err.to_string()),
         }
     }
 
@@ -233,8 +266,10 @@ impl PipelineBuilder {
             .add_stage(Arc::new(AuthStage))
             .add_stage(Arc::new(AuthorizationStage))
             .add_stage(Arc::new(InputGuardrailStage))
-            .add_stage(Arc::new(CacheReadStage))
+            // Budgets are checked before the cache, so a caller over budget is refused
+            // even when the answer is cached (as in LiteLLM).
             .add_stage(Arc::new(BudgetCheckStage))
+            .add_stage(Arc::new(CacheReadStage))
             .add_stage(Arc::new(CallbackStartStage))
             .add_stage(Arc::new(ProviderExecuteStage))
             .add_stage(Arc::new(CostCalculateStage))
@@ -298,5 +333,28 @@ mod tests {
             }));
 
         assert_eq!(pipeline.stage_count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod stage_error_tests {
+    use super::*;
+
+    #[test]
+    fn no_deployment_available_is_a_429() {
+        let err: anyhow::Error = crate::proxy::router::NoDeploymentAvailable {
+            model: "gpt-4o".into(),
+            reason: "all 2 deployment(s) are at their rpm/tpm limit for this minute".into(),
+        }
+        .into();
+        let e = StageError::from_provider_failure(&err.context("routing failed"));
+        assert_eq!(e.status_code, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(e.error_code, "rate_limit_exceeded");
+
+        let other = anyhow::anyhow!("something else");
+        assert_eq!(
+            StageError::from_provider_failure(&other).status_code,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 }

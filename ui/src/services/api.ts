@@ -227,6 +227,12 @@ function normalizeTeamMember(raw: unknown, fallbackTeamId?: string): TeamMember 
   }
 }
 
+function logStatus(code?: number): RequestLog['status'] {
+  if (code === undefined || code < 400) return 'success'
+  if (code === 408 || code === 504) return 'timeout'
+  return 'error'
+}
+
 class ApiService {
   private client: AxiosInstance
 
@@ -435,7 +441,10 @@ class ApiService {
     })
     const page = filters?.page ?? 1
     const perPage = filters?.per_page ?? 20
-    return toPaginated<RequestLog>(response.data, page, perPage)
+    const paged = toPaginated<RequestLog & { status_code?: number }>(response.data, page, perPage)
+    // The gateway returns an HTTP status_code; the UI shows success, error or timeout.
+    paged.data = paged.data.map((log) => ({ ...log, status: log.status ?? logStatus(log.status_code) }))
+    return paged
   }
 
   // Spend analytics endpoints
@@ -785,9 +794,9 @@ class ApiService {
     return unwrapSuccessPayload<HealthStatus>(response.data)
   }
 
-  async getReady(): Promise<{ ready: boolean }> {
+  async getReady(): Promise<{ ready: boolean; checks?: Record<string, boolean> }> {
     const response = await this.client.get('/ready')
-    return unwrapSuccessPayload<{ ready: boolean }>(response.data)
+    return unwrapSuccessPayload<{ ready: boolean; checks?: Record<string, boolean> }>(response.data)
   }
 
   // Chat completions (for playground)

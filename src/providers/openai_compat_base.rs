@@ -13,10 +13,16 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-use super::helpers::{get_and_parse, openai_chat_body, send_and_parse, send_streaming};
+use super::error::ProviderError;
+use super::helpers::{
+    bearer, join_url, normalize_rerank_response, openai_audio_form, openai_chat_body,
+    openai_embedding_body, openai_model_body, rerank_body, send_checked, send_json, send_raw,
+    RequestOptions,
+};
 use super::http_client;
 use super::openai_models::OpenAIResponse;
-use super::ProviderTrait;
+use super::registry::ProviderConfig;
+use super::{AudioFile, ProviderTrait, RawResponse};
 
 /// Configuration trait for OpenAI-compatible providers.
 ///
@@ -61,26 +67,46 @@ pub trait OpenAICompatibleConfig: Send + Sync {
     fn extra_model_info(&self, _model_id: &str) -> Option<Value> {
         None
     }
+
+    /// Whether `POST {base}/rerank` (Cohere-style body) is supported.
+    fn supports_rerank(&self) -> bool {
+        false
+    }
+
+    /// Rerank request field for the result count (`top_n`; Voyage: `top_k`).
+    fn rerank_top_field(&self) -> &str {
+        "top_n"
+    }
+
+    /// The embeddings request body (default: OpenAI's).
+    fn embedding_body(&self, model: &str, input: Value, params: &HashMap<String, Value>) -> Value {
+        openai_embedding_body(model, input, params)
+    }
 }
 
 /// Generic OpenAI-compatible provider.
 ///
-/// Holds the HTTP client, API key, model ID, and a config that defines
-/// provider-specific behavior (URL, name, capabilities).
+/// Holds the HTTP client, API key, model ID, base URL, per-deployment request
+/// options and a config that defines provider-specific behavior (default URL,
+/// name, capabilities).
 pub struct GenericOpenAIProvider<C: OpenAICompatibleConfig> {
     client: &'static Client,
     api_key: String,
     model_id: String,
+    base_url: String,
+    opts: RequestOptions,
     config: C,
 }
 
 impl<C: OpenAICompatibleConfig> GenericOpenAIProvider<C> {
-    /// Create a new provider instance.
+    /// Create a new provider instance at the config's default base URL.
     pub fn new(api_key: String, model_id: String, config: C) -> Self {
         Self {
             client: http_client::get_client(),
             api_key,
             model_id,
+            base_url: config.base_url().to_string(),
+            opts: RequestOptions::default(),
             config,
         }
     }
@@ -91,16 +117,57 @@ impl<C: OpenAICompatibleConfig> GenericOpenAIProvider<C> {
         Ok(Self::new(api_key, model_id, config))
     }
 
-    fn chat_completions_url(&self) -> String {
-        format!("{}/chat/completions", self.config.base_url())
+    /// Create a provider for a deployment: the model with this provider's
+    /// prefix stripped, the deployment's `api_base` (else the provider's
+    /// default), key, timeouts and extra headers.
+    pub fn from_provider_config(
+        cfg: &ProviderConfig,
+        config: C,
+        require_key: bool,
+    ) -> Result<Self> {
+        let api_key = if require_key {
+            cfg.require_api_key(config.provider_name())?
+        } else {
+            cfg.api_key.clone().unwrap_or_default()
+        };
+        let model_id = super::helpers::parse_model_id(&cfg.model, config.prefixes());
+        let base_url = cfg
+            .api_base
+            .clone()
+            .filter(|b| !b.trim().is_empty())
+            .unwrap_or_else(|| config.base_url().to_string())
+            .trim_end_matches('/')
+            .to_string();
+        let mut opts = RequestOptions::from_config(cfg);
+        if let Some(org) = &cfg.organization {
+            opts = opts.with_header("OpenAI-Organization", org.clone());
+        }
+        Ok(Self {
+            client: http_client::get_client(),
+            api_key,
+            model_id,
+            base_url,
+            opts,
+            config,
+        })
     }
 
-    fn models_url(&self) -> String {
-        format!("{}/models", self.config.base_url())
+    /// The model sent upstream.
+    pub fn model_id(&self) -> &str {
+        &self.model_id
     }
 
-    fn embeddings_url(&self) -> String {
-        format!("{}/embeddings", self.config.base_url())
+    /// The base URL requests go to.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn url(&self, path: &str) -> String {
+        join_url(&self.base_url, path)
+    }
+
+    fn post(&self, path: &str, body: &Value) -> reqwest::RequestBuilder {
+        bearer(self.client.post(self.url(path)), &self.api_key).json(body)
     }
 }
 
@@ -111,21 +178,13 @@ impl<C: OpenAICompatibleConfig + 'static> ProviderTrait for GenericOpenAIProvide
         messages: Value,
         params: HashMap<String, Value>,
     ) -> Result<Value> {
-        let model = params
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&self.model_id)
-            .to_string();
-        let request = openai_chat_body(&model, messages, &params, false);
-        let url = self.chat_completions_url();
-
-        let raw: Value = send_and_parse(
-            self.client,
-            &url,
-            &self.api_key,
-            &request,
+        // The deployment decides the upstream model; a `model` in params is
+        // the client-facing model group name and is never sent.
+        let request = openai_chat_body(&self.model_id, messages, &params, false);
+        let raw = send_json(
+            self.post("chat/completions", &request),
+            &self.opts,
             self.config.provider_name(),
-            "chat completion",
         )
         .await?;
 
@@ -149,62 +208,111 @@ impl<C: OpenAICompatibleConfig + 'static> ProviderTrait for GenericOpenAIProvide
         if !self.config.supports_streaming() {
             return Ok(None);
         }
+        let request = openai_chat_body(&self.model_id, messages, &params, true);
+        send_checked(
+            self.post("chat/completions", &request),
+            &self.opts,
+            self.config.provider_name(),
+            true,
+        )
+        .await
+        .map(Some)
+    }
 
-        let model = params
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&self.model_id)
-            .to_string();
-        let request = openai_chat_body(&model, messages, &params, true);
-        let url = self.chat_completions_url();
-
-        send_streaming(
-            self.client,
-            &url,
-            &self.api_key,
-            &request,
+    async fn embedding(&self, input: Value, params: HashMap<String, Value>) -> Result<Value> {
+        if !self.config.supports_embeddings() {
+            return Err(ProviderError::Unsupported(format!(
+                "{} does not support embeddings",
+                self.config.provider_name()
+            ))
+            .into());
+        }
+        let body = self.config.embedding_body(&self.model_id, input, &params);
+        send_json(
+            self.post("embeddings", &body),
+            &self.opts,
             self.config.provider_name(),
         )
         .await
     }
 
-    async fn embedding(&self, input: Value, _params: HashMap<String, Value>) -> Result<Value> {
-        if !self.config.supports_embeddings() {
-            return Err(anyhow::anyhow!(
-                "{} does not support embeddings",
+    async fn rerank(
+        &self,
+        query: String,
+        documents: Vec<Value>,
+        params: HashMap<String, Value>,
+    ) -> Result<Value> {
+        if !self.config.supports_rerank() {
+            return Err(ProviderError::Unsupported(format!(
+                "{} does not support rerank",
                 self.config.provider_name()
-            ));
+            ))
+            .into());
         }
-
-        let body = json!({
-            "model": self.model_id,
-            "input": input,
-        });
-
-        let url = self.embeddings_url();
-
-        send_and_parse(
-            self.client,
-            &url,
-            &self.api_key,
-            &body,
+        let body = rerank_body(
+            &self.model_id,
+            &query,
+            &documents,
+            &params,
+            self.config.rerank_top_field(),
+        );
+        let resp = send_json(
+            self.post("rerank", &body),
+            &self.opts,
             self.config.provider_name(),
-            "embedding",
+        )
+        .await?;
+        Ok(normalize_rerank_response(
+            &resp,
+            &documents,
+            &params,
+            &self.model_id,
+        ))
+    }
+
+    async fn image_generation(&self, params: HashMap<String, Value>) -> Result<Value> {
+        let body = openai_model_body(&self.model_id, &params);
+        send_json(
+            self.post("images/generations", &body),
+            &self.opts,
+            self.config.provider_name(),
+        )
+        .await
+    }
+
+    async fn audio_speech(&self, params: HashMap<String, Value>) -> Result<RawResponse> {
+        let body = openai_model_body(&self.model_id, &params);
+        send_raw(
+            self.post("audio/speech", &body),
+            &self.opts,
+            self.config.provider_name(),
+        )
+        .await
+    }
+
+    async fn audio_transcription(
+        &self,
+        translate: bool,
+        file: AudioFile,
+        fields: Vec<(String, String)>,
+    ) -> Result<RawResponse> {
+        let op = if translate {
+            "audio/translations"
+        } else {
+            "audio/transcriptions"
+        };
+        let form = openai_audio_form(&self.model_id, file, fields)?;
+        send_raw(
+            bearer(self.client.post(self.url(op)), &self.api_key).multipart(form),
+            &self.opts,
+            self.config.provider_name(),
         )
         .await
     }
 
     async fn list_models(&self) -> Result<Value> {
-        let url = self.models_url();
-
-        get_and_parse(
-            self.client,
-            &url,
-            &self.api_key,
-            self.config.provider_name(),
-            "list models",
-        )
-        .await
+        let builder = bearer(self.client.get(self.url("models")), &self.api_key);
+        send_json(builder, &self.opts, self.config.provider_name()).await
     }
 
     fn get_model_info(&self) -> Value {
@@ -484,13 +592,135 @@ impl OpenAICompatibleConfig for VllmConfig {
         "http://localhost:8000/v1"
     }
     fn prefixes(&self) -> &[&str] {
-        &["vllm/"]
+        &["hosted_vllm/", "vllm/"]
     }
     fn supports_embeddings(&self) -> bool {
         true
     }
     fn get_max_tokens(&self, _model_id: &str) -> u32 {
         128000
+    }
+}
+
+/// Together AI: open models, OpenAI-compatible API
+pub struct TogetherConfig;
+impl OpenAICompatibleConfig for TogetherConfig {
+    fn provider_name(&self) -> &str {
+        "together_ai"
+    }
+    fn base_url(&self) -> &str {
+        "https://api.together.xyz/v1"
+    }
+    fn prefixes(&self) -> &[&str] {
+        &["together_ai/", "together/"]
+    }
+    fn supports_embeddings(&self) -> bool {
+        true
+    }
+    fn supports_rerank(&self) -> bool {
+        true
+    }
+    fn get_max_tokens(&self, _model_id: &str) -> u32 {
+        128000
+    }
+}
+
+/// Jina AI: OpenAI-style `/v1/embeddings` and Cohere-style `/v1/rerank`
+/// (<https://api.jina.ai/redoc>).
+pub struct JinaConfig;
+impl OpenAICompatibleConfig for JinaConfig {
+    fn provider_name(&self) -> &str {
+        "jina"
+    }
+    fn base_url(&self) -> &str {
+        "https://api.jina.ai/v1"
+    }
+    fn prefixes(&self) -> &[&str] {
+        &["jina_ai/", "jina/"]
+    }
+    fn supports_streaming(&self) -> bool {
+        false
+    }
+    fn supports_embeddings(&self) -> bool {
+        true
+    }
+    fn supports_rerank(&self) -> bool {
+        true
+    }
+}
+
+/// Voyage AI: `/v1/embeddings` (`input_type`, `output_dimension`) and
+/// `/v1/rerank` (`top_k`) (<https://docs.voyageai.com/reference>).
+pub struct VoyageConfig;
+impl OpenAICompatibleConfig for VoyageConfig {
+    fn provider_name(&self) -> &str {
+        "voyage"
+    }
+    fn base_url(&self) -> &str {
+        "https://api.voyageai.com/v1"
+    }
+    fn prefixes(&self) -> &[&str] {
+        &["voyage/"]
+    }
+    fn supports_streaming(&self) -> bool {
+        false
+    }
+    fn supports_embeddings(&self) -> bool {
+        true
+    }
+    fn supports_rerank(&self) -> bool {
+        true
+    }
+    fn rerank_top_field(&self) -> &str {
+        "top_k"
+    }
+    fn embedding_body(&self, model: &str, input: Value, params: &HashMap<String, Value>) -> Value {
+        let mut body = openai_embedding_body(model, input, params);
+        if let Some(obj) = body.as_object_mut() {
+            if let Some(d) = obj.remove("dimensions") {
+                obj.insert("output_dimension".into(), d);
+            }
+            // Voyage accepts only `base64` (or no) encoding_format.
+            if obj.get("encoding_format").and_then(Value::as_str) == Some("float") {
+                obj.remove("encoding_format");
+            }
+        }
+        body
+    }
+}
+
+/// Google AI Studio (Gemini API) through its documented OpenAI-compatible
+/// endpoint (<https://ai.google.dev/gemini-api/docs/openai>): chat,
+/// streaming, tools and embeddings with `Authorization: Bearer <GEMINI_API_KEY>`.
+pub struct GeminiConfig;
+impl OpenAICompatibleConfig for GeminiConfig {
+    fn provider_name(&self) -> &str {
+        "google_ai_studio"
+    }
+    fn base_url(&self) -> &str {
+        "https://generativelanguage.googleapis.com/v1beta/openai"
+    }
+    fn prefixes(&self) -> &[&str] {
+        &["gemini/", "google_ai_studio/"]
+    }
+    fn supports_embeddings(&self) -> bool {
+        true
+    }
+    fn get_max_tokens(&self, _model_id: &str) -> u32 {
+        1_048_576
+    }
+}
+
+/// A Gemini `api_base` written LiteLLM's way (`https://generativelanguage.googleapis.com`)
+/// or as the OpenAI-compatible base; returns the OpenAI-compatible base.
+pub fn gemini_openai_base(api_base: &str) -> String {
+    let base = api_base.trim_end_matches('/');
+    if base.ends_with("/openai") {
+        base.to_string()
+    } else if base.ends_with("/v1beta") {
+        format!("{base}/openai")
+    } else {
+        format!("{base}/v1beta/openai")
     }
 }
 
@@ -507,6 +737,10 @@ pub type PerplexityProvider = GenericOpenAIProvider<PerplexityConfig>;
 pub type MistralProvider = GenericOpenAIProvider<MistralConfig>;
 pub type OpenRouterProvider = GenericOpenAIProvider<OpenRouterConfig>;
 pub type VllmProvider = GenericOpenAIProvider<VllmConfig>;
+pub type TogetherAIProvider = GenericOpenAIProvider<TogetherConfig>;
+pub type JinaProvider = GenericOpenAIProvider<JinaConfig>;
+pub type VoyageAIProvider = GenericOpenAIProvider<VoyageConfig>;
+pub type GeminiProvider = GenericOpenAIProvider<GeminiConfig>;
 
 // ============================================================================
 // Convenience constructors for each provider type alias
@@ -596,6 +830,20 @@ impl VllmProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_bases() {
+        for b in [
+            "https://generativelanguage.googleapis.com",
+            "https://generativelanguage.googleapis.com/v1beta",
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+        ] {
+            assert_eq!(
+                gemini_openai_base(b),
+                "https://generativelanguage.googleapis.com/v1beta/openai"
+            );
+        }
+    }
 
     #[test]
     fn test_groq_config() {

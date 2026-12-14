@@ -6,6 +6,7 @@
 pub mod auth;
 pub mod database;
 pub mod features;
+pub mod litellm_compat;
 pub mod model;
 pub mod security;
 pub mod server;
@@ -14,11 +15,12 @@ pub mod server;
 pub use auth::{AuthConfig, OidcConfig, SamlConfig, SsoConfig};
 pub use database::{DatabaseConfig, PoolConfig};
 pub use features::{
-    CacheParams, CachingConfig, CallbacksConfig, DatadogConfig, GeneralSettings, GuardrailConfig,
-    GuardrailParams, LangSmithConfig, LangfuseConfig, LiteLLMSettings, MetricsConfig,
-    OTelCallbackConfig, OpenTelemetryConfig, PassThroughEndpoint, PluginsConfig, PrometheusConfig,
-    RateLimitConfig, RedisConfig, SecretProviderConfig, SecretRefreshConfig, SecretsConfig,
-    SemanticCachingConfig, SentryConfig, UserRateLimit, WebhookCallbackConfig, WebhookConfig,
+    CacheParams, CachingConfig, CallbacksConfig, DatadogConfig, ForwardHeaders, GeneralSettings,
+    GuardrailConfig, GuardrailModeSpec, GuardrailParams, LangSmithConfig, LangfuseConfig,
+    LiteLLMSettings, MetricsConfig, OTelCallbackConfig, OpenTelemetryConfig, PassThroughEndpoint,
+    PluginsConfig, PrometheusConfig, RateLimitConfig, RedisConfig, SecretProviderConfig,
+    SecretRefreshConfig, SecretsConfig, SemanticCachingConfig, SentryConfig, UserRateLimit,
+    WebhookCallbackConfig, WebhookConfig,
 };
 pub use model::{
     AllowedFailsPolicy, EmbeddingConfigYaml, HybridEmbeddingConfigYaml, LiteLLMParams, ModelConfig,
@@ -66,6 +68,11 @@ pub struct ProxyConfig {
 
     /// Secrets management configuration
     pub secrets: Option<SecretsConfig>,
+
+    /// LiteLLM `environment_variables:`; exported into the process environment when the
+    /// config is loaded (before `os.environ/` references are resolved).
+    #[serde(default)]
+    pub environment_variables: Option<HashMap<String, serde_json::Value>>,
 
     // ==========================================================================
     // UltraLLM-Specific Sections (extended functionality)
@@ -116,21 +123,26 @@ pub struct ProxyConfig {
 }
 
 impl ProxyConfig {
-    /// Load configuration from YAML file with environment variable substitution
+    /// Load a config file (LiteLLM format or ultrallm's extended format). See
+    /// [`litellm_compat`] for `include:`, `environment_variables:`, `os.environ/` and the
+    /// LiteLLM shapes that are accepted.
     pub async fn from_file(path: &str) -> Result<Self> {
-        let content = tokio::fs::read_to_string(path).await?;
-        let expanded_content = Self::expand_env_vars(&content)?;
-        let mut config: ProxyConfig = serde_saphyr::from_str(&expanded_content)?;
-        // Resolve fills defaults and applies overrides
-        config.resolve()?;
-        config.validate()?;
-        Ok(config)
+        let content = tokio::fs::read_to_string(path)
+            .await
+            .map_err(|e| anyhow::anyhow!("cannot read config file {path}: {e}"))?;
+        let base_dir = std::path::Path::new(path).parent();
+        Self::from_tree(litellm_compat::load_tree(&content, base_dir)?)
     }
 
-    /// Load configuration from YAML string with environment variable substitution
+    /// Load configuration from a YAML string (relative `include:` paths resolve against the
+    /// current directory).
     pub fn from_yaml(yaml: &str) -> Result<Self> {
-        let expanded_content = Self::expand_env_vars(yaml)?;
-        let mut config: ProxyConfig = serde_saphyr::from_str(&expanded_content)?;
+        Self::from_tree(litellm_compat::load_tree(yaml, None)?)
+    }
+
+    fn from_tree(tree: serde_json::Value) -> Result<Self> {
+        let mut config: ProxyConfig =
+            serde_json::from_value(tree).map_err(|e| anyhow::anyhow!("invalid config: {e}"))?;
         // Resolve fills defaults and applies overrides
         config.resolve()?;
         config.validate()?;
@@ -226,6 +238,11 @@ impl ProxyConfig {
                     }),
                     default_ttl: Some(300),
                     semantic_caching: Some(false),
+                    embedding_model: None,
+                    similarity_threshold: None,
+                    namespace: None,
+                    max_entries: None,
+                    disk_cache_dir: None,
                 });
             } else if let Some(ref mut caching) = config.caching {
                 caching.cache_type = "redis".to_string();
@@ -248,86 +265,6 @@ impl ProxyConfig {
 
         config.validate()?;
         Ok(config)
-    }
-
-    /// Expand environment variables in supported formats:
-    /// - LiteLLM format: os.environ/VAR_NAME
-    /// - Shell format: ${VAR_NAME}
-    /// - Shell format with default: ${VAR_NAME:-default}
-    fn expand_env_vars(content: &str) -> Result<String> {
-        fn replace_captures<F>(content: &str, re: &regex::Regex, mut f: F) -> Result<String>
-        where
-            F: FnMut(&regex::Captures) -> Result<String>,
-        {
-            let mut out = String::with_capacity(content.len());
-            let mut last = 0;
-            for caps in re.captures_iter(content) {
-                let mat = caps.get(0).ok_or_else(|| {
-                    anyhow::anyhow!("Invalid capture group while expanding env vars")
-                })?;
-                out.push_str(&content[last..mat.start()]);
-                out.push_str(&f(&caps)?);
-                last = mat.end();
-            }
-            out.push_str(&content[last..]);
-            Ok(out)
-        }
-
-        // Compile once for all lines.
-        let litellm_re = regex::Regex::new(r"os\.environ/([A-Za-z_][A-Za-z0-9_]*)")?;
-        let shell_re = regex::Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")?;
-
-        // Apply substitution line-by-line so fully-commented YAML lines are
-        // left untouched (common in sample configs).
-        let mut expanded_lines = Vec::new();
-        for line in content.lines() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with('#') {
-                expanded_lines.push(line.to_string());
-                continue;
-            }
-
-            let expanded_litellm = replace_captures(line, &litellm_re, |caps| {
-                let var_name = caps
-                    .get(1)
-                    .ok_or_else(|| anyhow::anyhow!("Missing environment variable name"))?
-                    .as_str();
-                std::env::var(var_name).map_err(|_| {
-                    anyhow::anyhow!(
-                        "Environment variable {} not found (referenced as os.environ/{})",
-                        var_name,
-                        var_name
-                    )
-                })
-            })?;
-
-            let expanded_shell = replace_captures(&expanded_litellm, &shell_re, |caps| {
-                let var_name = caps
-                    .get(1)
-                    .ok_or_else(|| anyhow::anyhow!("Missing environment variable name"))?
-                    .as_str();
-                let default = caps.get(2).map(|m| m.as_str());
-
-                match std::env::var(var_name) {
-                    Ok(value) => Ok(value),
-                    Err(_) => {
-                        if let Some(default_value) = default {
-                            Ok(default_value.to_string())
-                        } else {
-                            Err(anyhow::anyhow!(
-                                "Environment variable {} not found (referenced as ${{{}}})",
-                                var_name,
-                                var_name
-                            ))
-                        }
-                    }
-                }
-            })?;
-
-            expanded_lines.push(expanded_shell);
-        }
-
-        Ok(expanded_lines.join("\n"))
     }
 
     /// Apply environment variable overrides to configuration
@@ -447,29 +384,17 @@ impl ProxyConfig {
             }
         }
 
-        // Redis override
+        // REDIS_URL supplies the connection for a `caching: {cache_type: redis}` section
+        // that names no URL (as LiteLLM uses REDIS_URL / REDIS_HOST for its Redis cache).
+        // It does not turn caching on or change the cache type.
         if let Ok(redis_url) = std::env::var("REDIS_URL") {
-            if self.caching.is_none() {
-                self.caching = Some(CachingConfig {
-                    cache_type: "redis".to_string(),
-                    redis: Some(RedisConfig {
-                        url: redis_url,
-                        db: None,
-                        pool_size: None,
-                    }),
-                    default_ttl: Some(300),
-                    semantic_caching: Some(false),
-                });
-            } else if let Some(ref mut caching) = self.caching {
-                caching.cache_type = "redis".to_string();
-                if caching.redis.is_none() {
+            if let Some(caching) = self.caching.as_mut() {
+                if caching.cache_type.eq_ignore_ascii_case("redis") && caching.redis.is_none() {
                     caching.redis = Some(RedisConfig {
                         url: redis_url,
                         db: None,
                         pool_size: None,
                     });
-                } else if let Some(ref mut redis) = caching.redis {
-                    redis.url = redis_url;
                 }
             }
         }
@@ -616,6 +541,7 @@ impl ProxyConfig {
                     additional_params: HashMap::new(),
                 },
                 model_info: Some(ModelInfo {
+                    id: None,
                     max_tokens: Some(4096),
                     input_cost_per_token: Some(0.0015),
                     output_cost_per_token: Some(0.002),
@@ -635,13 +561,12 @@ impl ProxyConfig {
                 num_retries: Some(2),
                 success_callback: None,
                 failure_callback: None,
-                default_fallbacks: None,
-                context_window_fallbacks: None,
                 cache: Some(false),
                 cache_params: None,
                 force_ipv4: None,
                 turn_off_message_logging: None,
                 redact_user_api_key_info: None,
+                callbacks: None,
             }),
             general_settings: Some(GeneralSettings {
                 // SECURITY: No default master key - must be set via MASTER_KEY env var or config
@@ -673,17 +598,17 @@ impl ProxyConfig {
             router_settings: Some(RouterSettings {
                 routing_strategy: Some("simple-shuffle".to_string()),
                 fallbacks: None,
-                retry_policy: Some(RetryPolicy {
-                    max_retries: 3,
-                    backoff_factor: Some(2.0),
-                    max_backoff: Some(60),
-                }),
+                default_fallbacks: None,
+                retry_policy: None,
                 timeout: Some(120),
                 num_retries: Some(2),
                 model_group_alias: None,
+                hidden_model_group_aliases: None,
                 cooldown_time: Some(30),
                 allowed_fails: Some(3),
                 allowed_fails_policy: None,
+                max_fallbacks: None,
+                disable_cooldowns: None,
                 health_check_interval: Some(60),
                 redis_host: None,
                 redis_port: None,
@@ -700,6 +625,7 @@ impl ProxyConfig {
             callbacks: None,
             bucket_logging: None,
             secrets: None,
+            environment_variables: None,
 
             // UltraLLM-specific sections (using new ultrallm_ prefixed names)
             ultrallm_database: Some(DatabaseConfig {
@@ -753,6 +679,11 @@ impl ProxyConfig {
                 redis: None,
                 default_ttl: Some(300),
                 semantic_caching: Some(false),
+                embedding_model: None,
+                similarity_threshold: None,
+                namespace: None,
+                max_entries: None,
+                disk_cache_dir: None,
             }),
             webhooks: None,
             rate_limiting: Some(RateLimitConfig {
@@ -787,6 +718,23 @@ impl ProxyConfig {
         // External observability callbacks (langfuse/datadog/sentry/langsmith) all egress.
         if self.callbacks.is_some() {
             violations.push("callbacks (external observability endpoints)");
+        }
+        // litellm_settings callback lists that export over the network.
+        if let Some(settings) = &self.litellm_settings {
+            let egress = [
+                &settings.success_callback,
+                &settings.failure_callback,
+                &settings.callbacks,
+            ]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|name| !name.trim().eq_ignore_ascii_case("prometheus"));
+            if egress {
+                violations.push(
+                    "litellm_settings success_callback/failure_callback/callbacks (external observability endpoints)",
+                );
+            }
         }
         // Bucket logging ships request/response bodies to S3/GCS/Azure.
         if self.bucket_logging.is_some() {

@@ -95,8 +95,8 @@ router_settings:
   # Use semantic routing strategy
   routing_strategy: "semantic"
 
-  # Fallback models if primary fails
-  fallbacks:
+  # Fallback models for any model that fails (LiteLLM's default_fallbacks)
+  default_fallbacks:
     - gpt-4o
     - claude-3.5-sonnet
 

@@ -17,8 +17,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install system deps (xmlsec1 for sso-saml/samael)
-        run: sudo apt-get update && sudo apt-get install -y libxmlsec1-dev pkg-config clang libclang-dev
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y pkg-config clang libclang-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -62,11 +62,28 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
+      # Redis with the search module, for the redis-semantic cache tests.
+      redis-stack:
+        image: redis/redis-stack-server:7.4.0-v1
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      # Qdrant (REST on 6333), for the qdrant-semantic cache tests.
+      qdrant:
+        image: qdrant/qdrant:v1.12.6
+        ports:
+          - 6333:6333
+
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install system deps (xmlsec1 for sso-saml/samael)
-        run: sudo apt-get update && sudo apt-get install -y libxmlsec1-dev pkg-config clang libclang-dev
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y pkg-config clang libclang-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -74,11 +91,21 @@ jobs:
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@v2
 
+      - name: Install simllm (synthetic upstream for provider conformance)
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/goodput-dev/simllm/${SIMLLM_VERSION}/install.sh | sh
+          echo "SIMLLM_BIN=$HOME/.local/bin/simllm" >> "$GITHUB_ENV"
+        env:
+          SIMLLM_VERSION: v0.2.1
+
       - name: Run tests
         run: cargo test --all-features --workspace
         env:
           DATABASE_URL: postgres://ultrallm:ultrallm_test@localhost:5432/ultrallm_test
           REDIS_URL: redis://localhost:6379
+          ULTRALLM_TEST_REDIS_URL: redis://localhost:6379
+          ULTRALLM_TEST_REDIS_STACK_URL: redis://localhost:6380
+          ULTRALLM_TEST_QDRANT_URL: http://localhost:6333
 
   security:
     name: Security Audit
@@ -86,8 +113,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install system deps (xmlsec1 for sso-saml/samael)
-        run: sudo apt-get update && sudo apt-get install -y libxmlsec1-dev pkg-config clang libclang-dev
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y pkg-config clang libclang-dev
 
       # cargo-deny is the single supply-chain gate: RUSTSEC advisories + license
       # allow-list + banned crates + source provenance (config + justified ignores in
@@ -103,8 +130,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install system deps (xmlsec1 for sso-saml/samael)
-        run: sudo apt-get update && sudo apt-get install -y libxmlsec1-dev pkg-config clang libclang-dev
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y pkg-config clang libclang-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -145,8 +172,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install system deps (xmlsec1 for sso-saml/samael)
-        run: sudo apt-get update && sudo apt-get install -y libxmlsec1-dev pkg-config clang libclang-dev
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y pkg-config clang libclang-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

@@ -1,479 +1,349 @@
-# Telemetry System
+# Telemetry
 
-UltraLLM provides a flexible, pluggable telemetry system with support for multiple backends. The system allows you to collect metrics, traces, and logs using your preferred observability stack.
+UltraLLM has two kinds of observability output:
 
-## Overview
+- **Metrics**: a Prometheus endpoint (`GET /metrics`) with HTTP metrics and LiteLLM-named
+  LLM metrics (requests, tokens, spend, latency, deployment calls).
+- **Callbacks**: one event per finished LLM request, sent to OpenTelemetry (OTLP/HTTP),
+  LMStore, Langfuse, Datadog or Sentry.
 
-The telemetry system is built around the `TelemetryBackend` trait, enabling:
+Request logs and spend data are also stored in the database, and admins can read them at
+`GET /admin/logs` and `GET /admin/metrics`.
 
-- **Multiple Backends**: Prometheus, OpenTelemetry, or both simultaneously
-- **Unified API**: Same interface regardless of backend
-- **Easy Switching**: Change backends without code modifications
-- **Zero-Cost Option**: Disable telemetry entirely for minimal overhead
+## Metrics backends
 
-## Supported Backends
-
-### 1. Prometheus (Default)
-
-Industry-standard metrics collection with pull-based scraping.
-
-**Use Case**: Kubernetes deployments, Grafana dashboards
-
-**Configuration**:
 ```yaml
 metrics:
-  backend: "prometheus"
-  prometheus:
-    enabled: true
-    endpoint: "/metrics"
-    namespace: "ultrallm"
+  backend: "prometheus"   # prometheus (default) | opentelemetry | otel | both | multi | none | disabled
 ```
 
-**Scrape Configuration** (Prometheus):
+| Backend | Behaviour |
+|---------|-----------|
+| `prometheus` | In-process registry, served at `GET /metrics` |
+| `opentelemetry` / `otel` | Records through the global OpenTelemetry meter. **No exporter is configured**, so nothing leaves the process and `/metrics` returns 404 |
+| `both` / `multi` | Prometheus plus the OpenTelemetry meter (which also isn't exported) |
+| `none` / `disabled` | No-op; `/metrics` returns 404 |
+
+An OTLP metrics exporter is on the roadmap (OTLP *traces* are supported; see "Callbacks"
+below) ([ROADMAP.md](../ROADMAP.md)). The
+`metrics.opentelemetry` and `metrics.backends` keys, and the `prometheus.enabled`,
+`prometheus.endpoint` and `prometheus.namespace` keys, are parsed but have no effect. The
+endpoint is always `/metrics`, and metric names carry no prefix.
+
+## Exported metrics
+
+### HTTP metrics
+
+Recorded by middleware for every request:
+
+| Metric | Type | Labels |
+|--------|------|--------|
+| `http_requests_total` | counter | `method`, `path`, `status` |
+| `http_request_duration_ms` | histogram (ms buckets 1 to 10000) | `method`, `path`, `status` |
+| `http_errors_total` | counter (status >= 400) | `method`, `path`, `status` |
+
+`path` is the raw request path, so routes that contain IDs (such as `/v1/files/{id}`)
+produce one series per ID.
+
+### LLM metrics (LiteLLM names)
+
+Recorded for every finished request on `/v1/chat/completions` (streaming and
+non-streaming), `/v1/completions`, `/v1/embeddings` and `/v1/rerank`, whenever the
+Prometheus backend is active (the default). They need no callback entry; listing
+`prometheus` in `litellm_settings` is accepted for LiteLLM configs and changes nothing.
+Names match LiteLLM's, so LiteLLM dashboards and alerts can be reused, but the label sets
+are smaller (see below).
+
+| Metric | Type | Labels |
+|--------|------|--------|
+| `litellm_proxy_total_requests_metric` | counter | `requested_model`, `team`, `api_key_alias`, `status_code` |
+| `litellm_proxy_failed_requests_metric` | counter | `requested_model`, `team`, `api_key_alias`, `exception_status`, `exception_class` |
+| `litellm_input_tokens_metric` | counter | `model`, `requested_model`, `team`, `api_key_alias` |
+| `litellm_output_tokens_metric` | counter | same |
+| `litellm_total_tokens_metric` | counter | same |
+| `litellm_spend_metric` | counter (USD) | same |
+| `litellm_request_total_latency_metric` | histogram (seconds) | same |
+| `litellm_llm_api_time_to_first_token_metric` | histogram (seconds), streaming only | `model`, `requested_model` |
+| `litellm_deployment_total_requests` | counter | `requested_model`, `api_provider` |
+| `litellm_deployment_success_responses` | counter | `requested_model`, `api_provider` |
+| `litellm_deployment_failure_responses` | counter | `requested_model`, `api_provider` |
+
+Labels:
+
+- `requested_model` is the `model_name` the client asked for; `model` is the model the
+  provider reported in its response (falls back to `requested_model`).
+- `team` is the team id of the API key (empty for the master key and user tokens).
+- `api_key_alias` is the API key's name (empty for the master key). Keys are looked up
+  once and cached until restart, so a renamed key keeps its old alias until then.
+- `status_code` / `exception_status` is the status returned to the client;
+  `exception_class` is derived from it (`RateLimitError`, `InternalServerError`, ...).
+- No per-request or per-user labels are used, so cardinality is bounded by models x
+  teams x keys.
+
+Differences from LiteLLM:
+
+- The deployment metrics count every call, including retries and fallbacks, but identify
+  a deployment only by `api_provider` (the router does not expose which deployment a
+  failed attempt used). LiteLLM's `litellm_model_name`, `model_id` and `api_base` labels
+  are not present. Streaming calls are not counted in the deployment metrics.
+- `litellm_spend_metric` uses ultrallm's cost calculation (list prices from the pricing
+  table); requests without token usage add no spend.
+- Not implemented: `litellm_llm_api_latency_metric`, `litellm_overhead_latency_metric`,
+  budget, rate-limit and cache metrics, `litellm_deployment_state`, cooldown and
+  fallback metrics, `litellm_remaining_*`, and LiteLLM's `end_user`, `user`,
+  `hashed_api_key` and `team_alias` labels.
+- Requests rejected before reaching a provider (authentication, budget, guardrails) are
+  not counted in the LLM metrics; they still appear in the HTTP metrics.
+
+`MetricsService` also has helpers for cache, rate-limit, budget and provider-health
+metrics (`cache_requests_total`, `provider_healthy` and others), but the request path
+doesn't call them, so those series never appear.
+
 ```yaml
+# Prometheus scrape config
 scrape_configs:
-  - job_name: 'ultrallm'
+  - job_name: ultrallm
+    metrics_path: /metrics
     static_configs:
-      - targets: ['ultrallm:4000']
-    metrics_path: '/metrics'
+      - targets: ["ultrallm:4000"]
 ```
 
-### 2. OpenTelemetry
+`/metrics` does not require authentication. If it shouldn't be public, add it to
+`general_settings.admin_only_routes` (scrapes then need the master key or an admin
+credential), or restrict it at your reverse proxy. Unauthenticated requests share a limit
+of 10 requests per minute per client IP.
 
-Vendor-neutral observability framework supporting metrics, traces, and logs.
+## Custom backends
 
-**Use Case**: Cloud-native environments, distributed tracing
+Implement `ultrallm::proxy::metrics::backend::TelemetryBackend`. The required methods are
+`increment_counter`, `set_gauge`, `observe_histogram`, `name` and `is_available`;
+`record_request`, `record_llm_request` and `flush` have default implementations. The
+server picks its backend from `metrics.backend`, so a custom backend only applies when
+you embed `MetricsService` yourself.
 
-**Configuration**:
-```yaml
-metrics:
-  backend: "opentelemetry"
-  opentelemetry:
-    endpoint: "http://otel-collector:4317"
-    service_name: "ultrallm"
-    export_interval: 10  # seconds
-```
+## Callbacks from `litellm_settings` (LiteLLM-compatible)
 
-**Supported Exporters**:
-- OTLP (gRPC and HTTP)
-- Jaeger
-- Zipkin
-- Any OTEL-compatible backend
-
-### 3. Multi-Backend
-
-Run multiple backends simultaneously for migration or redundancy.
-
-**Use Case**: Migration periods, multi-cloud deployments
-
-**Configuration**:
-```yaml
-metrics:
-  backend: "multi"
-  backends:
-    - type: "prometheus"
-      prometheus:
-        enabled: true
-        endpoint: "/metrics"
-    - type: "opentelemetry"
-      opentelemetry:
-        endpoint: "http://otel-collector:4317"
-```
-
-### 4. No-Op (Disabled)
-
-Completely disable metrics collection for minimal overhead.
-
-**Use Case**: Development, testing, resource-constrained environments
-
-**Configuration**:
-```yaml
-metrics:
-  backend: "none"
-```
-
-## Available Metrics
-
-### Request Metrics
-
-| Metric | Type | Labels | Description |
-|--------|------|--------|-------------|
-| `llm_requests_total` | Counter | model, provider, status | Total LLM requests |
-| `llm_request_duration_seconds` | Histogram | model, provider | Request latency |
-| `llm_tokens_total` | Counter | model, provider, type | Token usage (input/output) |
-| `llm_cost_total` | Counter | model, provider, user | Cost in USD |
-
-### Cache Metrics
-
-| Metric | Type | Labels | Description |
-|--------|------|--------|-------------|
-| `cache_hits_total` | Counter | cache_type | Cache hit count |
-| `cache_misses_total` | Counter | cache_type | Cache miss count |
-| `cache_size` | Gauge | cache_type | Current cache entries |
-
-### Rate Limiting Metrics
-
-| Metric | Type | Labels | Description |
-|--------|------|--------|-------------|
-| `rate_limit_hits_total` | Counter | limit_type, user | Rate limit triggers |
-| `rate_limit_remaining` | Gauge | limit_type, user | Remaining quota |
-
-### Budget Metrics
-
-| Metric | Type | Labels | Description |
-|--------|------|--------|-------------|
-| `budget_usage` | Gauge | entity_type, entity_id | Current budget usage |
-| `budget_exceeded_total` | Counter | entity_type | Budget exceeded events |
-
-### Provider Health Metrics
-
-| Metric | Type | Labels | Description |
-|--------|------|--------|-------------|
-| `provider_health` | Gauge | provider, deployment | Health status (0/1) |
-| `provider_success_rate` | Gauge | provider, deployment | Success rate (0-1) |
-| `circuit_breaker_state` | Gauge | deployment | Circuit state (0=closed, 1=open) |
-
-## Usage Examples
-
-### Basic Metrics Recording
-
-```rust
-use ultrallm::proxy::metrics::MetricsService;
-
-// Record an LLM request
-metrics_service.record_request(
-    "gpt-4",
-    "openai",
-    100,   // input tokens
-    50,    // output tokens
-    0.005, // cost
-    1250,  // latency ms
-    true,  // success
-).await;
-
-// Record cache event
-metrics_service.record_cache_event("hit", "memory").await;
-
-// Record rate limit
-metrics_service.record_rate_limit("user", "user-123", false).await;
-```
-
-### Accessing Prometheus Metrics
-
-```bash
-# Scrape metrics endpoint
-curl http://localhost:4000/metrics
-
-# Example output:
-# HELP llm_requests_total Total LLM requests
-# TYPE llm_requests_total counter
-llm_requests_total{model="gpt-4",provider="openai",status="success"} 1234
-llm_requests_total{model="gpt-4",provider="openai",status="error"} 12
-
-# HELP llm_request_duration_seconds Request latency
-# TYPE llm_request_duration_seconds histogram
-llm_request_duration_seconds_bucket{model="gpt-4",provider="openai",le="0.5"} 100
-llm_request_duration_seconds_bucket{model="gpt-4",provider="openai",le="1.0"} 500
-```
-
-### Grafana Dashboard Queries
-
-```promql
-# Request rate by model
-sum(rate(llm_requests_total[5m])) by (model)
-
-# Average latency by provider
-avg(rate(llm_request_duration_seconds_sum[5m]) / rate(llm_request_duration_seconds_count[5m])) by (provider)
-
-# Cost per hour
-sum(increase(llm_cost_total[1h])) by (model)
-
-# Cache hit ratio
-sum(rate(cache_hits_total[5m])) / (sum(rate(cache_hits_total[5m])) + sum(rate(cache_misses_total[5m])))
-
-# Provider success rate
-avg(provider_success_rate) by (provider)
-```
-
-## Implementing Custom Backends
-
-You can implement custom telemetry backends by implementing the `TelemetryBackend` trait:
-
-```rust
-use ultrallm::proxy::metrics::backend::{TelemetryBackend, Labels};
-use async_trait::async_trait;
-
-pub struct CustomBackend {
-    // Your backend state
-}
-
-#[async_trait]
-impl TelemetryBackend for CustomBackend {
-    async fn increment_counter(&self, name: &str, value: u64, labels: &Labels) {
-        // Send to your metrics system
-    }
-
-    async fn set_gauge(&self, name: &str, value: f64, labels: &Labels) {
-        // Update gauge value
-    }
-
-    async fn observe_histogram(&self, name: &str, value: f64, labels: &Labels) {
-        // Record histogram observation
-    }
-
-    async fn record_request(
-        &self,
-        model: &str,
-        provider: &str,
-        input_tokens: u32,
-        output_tokens: u32,
-        cost: f64,
-        duration_ms: u64,
-        success: bool,
-    ) {
-        // Record complete request metrics
-    }
-
-    async fn record_llm_request(
-        &self,
-        model: &str,
-        provider: &str,
-        tokens: u32,
-        cost: f64,
-        latency_ms: u64,
-        success: bool,
-    ) {
-        // Simplified request recording
-    }
-
-    fn name(&self) -> &str {
-        "custom"
-    }
-
-    async fn is_available(&self) -> bool {
-        true
-    }
-
-    async fn flush(&self) -> anyhow::Result<()> {
-        // Flush any buffered metrics
-        Ok(())
-    }
-}
-```
-
-## Database-Backed Metrics
-
-In addition to real-time telemetry, UltraLLM stores metrics in the database for historical analysis:
-
-```rust
-// Get aggregated metrics for time range
-let metrics = metrics_service.get_aggregated_metrics(
-    start_time,
-    end_time,
-    Some(user_id),
-).await?;
-
-println!("Total requests: {}", metrics.total_requests);
-println!("Total cost: ${}", metrics.total_cost);
-println!("Average latency: {}ms", metrics.average_latency);
-
-// Get metrics by model
-let model_metrics = metrics_service.get_model_metrics(
-    start_time,
-    end_time,
-    None, // all users
-).await?;
-
-for m in model_metrics {
-    println!("{}: {} requests, ${} cost", m.model, m.requests, m.cost);
-}
-
-// Get metrics by provider
-let provider_metrics = metrics_service.get_provider_metrics(
-    start_time,
-    end_time,
-    None,
-).await?;
-```
-
-## Callback Integrations
-
-In addition to metrics backends, UltraLLM supports callback integrations for observability platforms.
-
-### Langfuse
-
-LLM-specific tracing and analytics platform:
-
-```yaml
-callbacks:
-  langfuse:
-    enabled: true
-    public_key: "${LANGFUSE_PUBLIC_KEY}"
-    secret_key: "${LANGFUSE_SECRET_KEY}"
-    host: "https://cloud.langfuse.com"  # or self-hosted
-    batch_size: 100
-    flush_interval_ms: 5000
-```
-
-### Datadog APM
-
-Send traces and metrics to Datadog:
-
-```yaml
-callbacks:
-  datadog:
-    enabled: true
-    api_key: "${DD_API_KEY}"
-    site: "datadoghq.com"       # datadoghq.com, datadoghq.eu, etc.
-    service_name: "ultrallm"
-    env: "production"
-    batch_size: 100
-```
-
-**Features**:
-- Distributed tracing with trace/span IDs
-- LLM-specific metrics (tokens, latency, cost)
-- Error tracking with full context
-- Automatic batching for performance
-
-### Sentry
-
-Error tracking and performance monitoring:
-
-```yaml
-callbacks:
-  sentry:
-    enabled: true
-    dsn: "${SENTRY_DSN}"
-    environment: "production"
-    release: "1.0.0"
-    sample_rate: 1.0            # 0.0 to 1.0
-```
-
-**Features**:
-- Automatic error capture for LLM failures
-- Transaction tracing with trace context
-- Configurable sampling rate
-- Environment and release tracking
-
-### Privacy Settings
-
-Control what data is sent to callbacks:
+LiteLLM's callback lists are read and drive ultrallm's callbacks:
 
 ```yaml
 litellm_settings:
-  turn_off_message_logging: true      # Redact message content
-  redact_user_api_key_info: true      # Redact user/API key info
+  success_callback: ["otel", "langfuse"]   # successful requests only
+  failure_callback: ["lmstore"]            # failed requests only
+  callbacks: ["prometheus"]                # both
 ```
 
-## Configuration Reference
+A request counts as failed when the client did not get a success response (an upstream
+error after all retries and fallbacks, or an error chunk in a stream). Failure callbacks
+never see successful requests, and success callbacks never see failures.
 
-### Full Configuration Example
+| Name | What it does | Configured by |
+|------|--------------|---------------|
+| `otel` | One OpenTelemetry span per request over OTLP/HTTP (see below) | `OTEL_EXPORTER_OTLP_*` env vars or the `callbacks.opentelemetry` section |
+| `lmstore` | The same spans, sent to [LMStore](https://github.com/goodput-dev/lmstore) (the Goodput suite's LLM trace store) | `LMSTORE_ENDPOINT`, `LMSTORE_API_KEY` |
+| `langfuse` | A Langfuse trace plus a generation per request, via the ingestion API | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST` |
+| `prometheus` | Accepted; the LLM metrics above are always on with the Prometheus backend | `metrics.backend` |
+
+Any other name (`datadog`, `sentry` and `langsmith` included) is not driven by these
+lists. The server logs **one** startup warning naming every unsupported entry; Datadog
+and Sentry are configured in ultrallm's own `callbacks:` section instead (below).
+Callback names are case-insensitive.
+
+Covered endpoints: `/v1/chat/completions` (streaming and non-streaming),
+`/v1/completions`, `/v1/embeddings` and `/v1/rerank`. Images, audio, moderations, files,
+batches and pass-through routes do not emit events yet. Requests rejected before reaching
+a provider (authentication, budget, guardrails) are not sent to callbacks.
+
+Exports are asynchronous and never delay or fail a request. If a destination is down,
+the batch is dropped with a warning in the log (there is no retry or disk buffer).
+
+### `otel`: OpenTelemetry traces
+
+Each request becomes one span of kind `CLIENT`, named `{operation} {model}` (for example
+`chat gpt-4o-mini`), following the
+[OpenTelemetry GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-spans/):
+
+| Attribute | Value |
+|-----------|-------|
+| `gen_ai.operation.name` | `chat`, `text_completion`, `embeddings`, or `rerank` (no semconv value exists for rerank) |
+| `gen_ai.request.model` | the requested `model_name` |
+| `gen_ai.response.model`, `gen_ai.response.id`, `gen_ai.response.finish_reasons` | from the provider response |
+| `gen_ai.provider.name` and `gen_ai.system` | the provider, mapped to the semconv value (`openai`, `anthropic`, `aws.bedrock`, `azure.ai.openai`, `gcp.vertex_ai`, `gcp.gemini`, ...); `gen_ai.system` is the deprecated name, sent for older backends |
+| `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens` | token usage, when the provider reports it (streams: when the upstream sends a usage chunk) |
+| `gen_ai.request.temperature`, `gen_ai.request.top_p`, `gen_ai.request.max_tokens` | when set on the request |
+| `error.type` | on failures: `RateLimitError`, `InternalServerError`, ... (from the status code); the span status is `ERROR` |
+| `agent.cost.usd`, `agent.cost.basis` | ultrallm's cost for the request and `estimate` (list price), per the Goodput suite's telemetry schema |
+| `agent.latency.ms`, `agent.ttft.ms` | total latency; time to first chunk for streams |
+| `http.response.status_code`, `user.id`, `ultrallm.request.id`, `ultrallm.deployment.id`, `ultrallm.team.id`, `ultrallm.api_key.alias`, `ultrallm.cache_hit`, `gen_ai.request.stream` | gateway context |
+
+Spans carry no prompt or completion content. The trace id is the request-log id, so a
+span can be joined with its `/admin/logs` row. Spans are not linked to an incoming
+`traceparent` header (no context propagation yet).
+
+Configuration, highest precedence first:
+
+1. The `callbacks.opentelemetry` section (`endpoint`, `exporter`, `headers`,
+   `service_name`). Setting `enabled: true` there also turns `otel` on for both success
+   and failure, without any `litellm_settings` entry.
+2. The standard variables: `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (used as-is),
+   `OTEL_EXPORTER_OTLP_ENDPOINT` (a base URL; `/v1/traces` is appended),
+   `OTEL_EXPORTER_OTLP_PROTOCOL` / `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`,
+   `OTEL_EXPORTER_OTLP_HEADERS` / `OTEL_EXPORTER_OTLP_TRACES_HEADERS` (`k1=v1,k2=v2`,
+   percent-decoded), `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`,
+   `OTEL_EXPORTER_OTLP_TIMEOUT`, and the batch settings `OTEL_BSP_SCHEDULE_DELAY`
+   (default 5000 ms), `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` (512) and `OTEL_BSP_MAX_QUEUE_SIZE`
+   (2048; spans beyond it are dropped).
+3. LiteLLM's names: `OTEL_EXPORTER`, `OTEL_ENDPOINT`, `OTEL_HEADERS`.
+4. Defaults: `http://localhost:4318/v1/traces`, `http/protobuf`, service name `ultrallm`.
+
+Protocols: `http/protobuf` (default; also `otlp_http`), `http/json`, and `console`
+(writes each batch to the log as OTLP JSON). **OTLP/gRPC (`grpc`, `otlp_grpc`) is not
+supported**: the server warns and uses `http/protobuf`, so point the endpoint at the
+collector's OTLP/HTTP port (4318).
 
 ```yaml
-metrics:
-  # Backend selection: prometheus, opentelemetry, multi, none
-  backend: "prometheus"
+litellm_settings:
+  success_callback: ["otel"]
+  failure_callback: ["otel"]
+```
 
-  # Prometheus configuration
-  prometheus:
-    enabled: true
-    endpoint: "/metrics"
-    namespace: "ultrallm"
+```bash
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
+export OTEL_EXPORTER_OTLP_HEADERS="x-honeycomb-team=YOUR_KEY"
+```
 
-  # OpenTelemetry configuration
-  opentelemetry:
-    endpoint: "http://otel-collector:4317"
-    service_name: "ultrallm"
-    export_interval: 10
-    headers:
-      Authorization: "Bearer ${OTEL_TOKEN}"
+### `lmstore`: LMStore preset
 
-  # Multi-backend configuration
-  backends:
-    - type: "prometheus"
-      prometheus:
-        enabled: true
-    - type: "opentelemetry"
-      opentelemetry:
-        endpoint: "http://otel-collector:4317"
+`lmstore` is an OTLP/HTTP (protobuf) exporter preset with the same spans as `otel`:
 
-# Callback integrations
+- `LMSTORE_ENDPOINT`: LMStore's OTLP/HTTP base URL (default `http://localhost:4318`,
+  with a startup warning); `/v1/traces` is appended.
+- `LMSTORE_API_KEY`: sent as `Authorization: Bearer <key>` (an LMStore ingest key).
+
+It uses only OTLP; there is no other LMStore API. `otel` and `lmstore` can run at the
+same time with different endpoints.
+
+LMStore's `gen-ai-semconv` profile maps these spans with no extra setup: each
+successful model call is stored with `agent.event.kind = "llm_call"`, the model,
+token counts and `agent.cost.usd`. Failed requests arrive as error spans. To try it
+locally (LMStore 0.2.0 or later):
+
+```bash
+lmstore server --ingest-key default=lms_ingest_dev ...   # OTLP/HTTP on :4318
+export LMSTORE_ENDPOINT=http://localhost:4318
+export LMSTORE_API_KEY=lms_ingest_dev
+export OTEL_SERVICE_NAME=ultrallm
+ultrallm server --config config.yaml   # success_callback/failure_callback: ["lmstore"]
+```
+
+Then, in LMStore:
+
+```lmql
+from spans()
+| where span.attributes.agent.event.kind = "llm_call"
+| summarize calls = count(),
+    input = sum(span.attributes.gen_ai.usage.input_tokens),
+    output = sum(span.attributes.gen_ai.usage.output_tokens),
+    cost = sum(span.attributes.agent.cost.usd)
+  by span.resource.service_name, span.attributes.gen_ai.request.model
+```
+
+`gen_ai.request.model` is the `model_name` the client asked for; cost is computed for
+the deployment that served the request (its `litellm_params.model` and cost overrides).
+
+### `langfuse`
+
+Reads LiteLLM's variables: `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST`
+(or `LANGFUSE_BASE_URL`; default `https://cloud.langfuse.com`) and
+`LANGFUSE_FLUSH_INTERVAL` (seconds, default 5). Keys, host, batch size and flush
+interval in a `callbacks.langfuse` section take precedence. Without both keys the
+callback is not started and a warning is logged.
+
+For each request it sends a `trace-create` and a `generation-create` event to
+`POST {host}/api/public/ingestion` (HTTP basic auth with the key pair), with input and
+output messages, model, model parameters, start, end and first-token times, token usage,
+`costDetails.total`, `level` (`ERROR` on failure) and metadata (provider, deployment,
+team, key alias).
+
+If `callbacks.langfuse.enabled: true` is also set, that section's Langfuse integration
+(below) already runs, and the `litellm_settings` entry adds nothing.
+
+## Callback integrations (`callbacks:` section)
+
+ultrallm's own section. Langfuse, Datadog and Sentry are wired into the server; the
+`callbacks.opentelemetry` section configures the `otel` callback above. The
+`callbacks.langsmith` and `callbacks.webhooks` keys are parsed but not started.
+
+```yaml
 callbacks:
   langfuse:
     enabled: true
     public_key: "${LANGFUSE_PUBLIC_KEY}"
     secret_key: "${LANGFUSE_SECRET_KEY}"
+    host: "https://cloud.langfuse.com"   # optional; also for self-hosted
+    batch_size: 100                      # default 100
+    flush_interval_ms: 5000              # default 5000
 
   datadog:
     enabled: true
     api_key: "${DD_API_KEY}"
-    service_name: "ultrallm"
+    site: "datadoghq.com"                # optional
+    service_name: "ultrallm"             # optional
+    env: "production"                    # optional
+    batch_size: 100                      # optional
 
   sentry:
     enabled: true
     dsn: "${SENTRY_DSN}"
+    environment: "production"            # optional
+    release: "1.0.0"                     # optional
+    sample_rate: 1.0                     # optional
+
+  opentelemetry:
+    enabled: true                        # turns on the `otel` callback for all requests
+    endpoint: "http://otel-collector:4318"
+    exporter: "http/protobuf"            # http/protobuf | http/json | console
+    service_name: "ultrallm"
+    headers:
+      x-api-key: "${OTEL_API_KEY}"
 ```
 
-### Environment Variables
+The Langfuse, Datadog and Sentry integrations in this section are an older code path:
+they run on `/v1/chat/completions` only (for streaming requests only the start event is
+sent), not on `/v1/completions`, `/v1/embeddings` or `/v1/rerank`, and a failed upstream
+call does not reach them. Prefer the `litellm_settings` callbacks above for Langfuse. An integration that has
+`enabled: true` but is missing its keys or DSN is skipped with a warning in the log.
 
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `METRICS_BACKEND` | Backend type | `prometheus` |
-| `PROMETHEUS_ENDPOINT` | Metrics endpoint path | `/metrics` |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP endpoint | - |
-| `OTEL_SERVICE_NAME` | Service name for traces | `ultrallm` |
+`--offline` refuses to start if any `callbacks` section is present, or if a
+`litellm_settings` callback list names anything other than `prometheus`.
 
-## Best Practices
+For outbound HTTP notifications (budget exceeded, key created, and so on), use the admin
+webhooks API (`/admin/webhooks`), not callbacks.
 
-1. **Choose the Right Backend**:
-   - Use Prometheus for Kubernetes/Grafana stacks
-   - Use OpenTelemetry for cloud-native/distributed tracing
-   - Use multi-backend during migrations
+## Privacy settings
 
-2. **Label Cardinality**:
-   - Avoid high-cardinality labels (e.g., request IDs)
-   - Use bounded labels (model names, provider names)
+```yaml
+litellm_settings:
+  turn_off_message_logging: true   # replaces message/response content in DB request logs
+  redact_user_api_key_info: true   # drops user_id / api_key_id from callback payloads
+```
 
-3. **Retention**:
-   - Configure appropriate retention in your metrics backend
-   - Use database metrics for long-term historical data
-
-4. **Alerting**:
-   - Set up alerts on error rates and latency percentiles
-   - Monitor budget thresholds and rate limits
-
-5. **Performance**:
-   - Use async metrics recording
-   - Batch writes when possible
-   - Consider sampling for high-volume deployments
+`turn_off_message_logging` covers database request logs and the `litellm_settings`
+callbacks (`langfuse` receives no input or output; `otel` and `lmstore` spans never carry
+content). The older `callbacks:` section integrations still include message content.
+`redact_user_api_key_info` also drops the user id, team id and key alias from
+`otel`, `lmstore` and `langfuse` events; Prometheus labels are not affected.
 
 ## Troubleshooting
 
-### Metrics Not Appearing
+- **`/metrics` returns 404.** `metrics.backend` is set to something other than
+  `prometheus`, `both` or `multi`.
+- **No `litellm_*` metrics.** They appear after the first LLM request on a covered
+  endpoint; check that `metrics.backend` is `prometheus`, `both` or `multi`.
+- **No spans arrive.** Check the startup log for "otel callback: exporting" (it shows the
+  endpoint and protocol) and for warnings such as an unsupported gRPC protocol. Export
+  failures are logged as "OTLP export failed" or "OTLP export rejected".
+- **A callback never sends.** Check the startup log for the "litellm_settings callbacks
+  not supported" warning, the missing-key warnings, or "Langfuse/Datadog/Sentry callback
+  initialized" for the `callbacks:` section.
 
-1. Check if metrics endpoint is accessible:
-   ```bash
-   curl http://localhost:4000/metrics
-   ```
-
-2. Verify backend configuration in logs:
-   ```
-   INFO Telemetry backend initialized: prometheus
-   ```
-
-3. For OpenTelemetry, check collector connectivity:
-   ```bash
-   curl http://otel-collector:4317/health
-   ```
-
-### High Memory Usage
-
-- Reduce histogram bucket count
-- Lower metric cardinality
-- Enable metric aggregation
-
-### Missing Labels
-
-- Verify labels are set before recording
-- Check for empty string labels (filtered out)
+Known bugs in this area are tracked in [#17](https://github.com/goodput-dev/ultrallm/issues/17).

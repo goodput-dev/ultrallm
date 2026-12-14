@@ -14,9 +14,9 @@ use utoipa_redoc::{Redoc, Servable};
 use utoipa_swagger_ui::SwaggerUi;
 
 use super::super::middleware::{
-    admin_guard_middleware, auth_middleware, correlation_id_middleware, metrics_guard_middleware,
-    metrics_middleware, rate_limit_middleware, route_permission_middleware,
-    security_headers_middleware,
+    admin_guard_middleware, auth_middleware, authenticated_guard_middleware,
+    correlation_id_middleware, metrics_guard_middleware, metrics_middleware, rate_limit_middleware,
+    route_permission_middleware, security_headers_middleware,
 };
 use super::super::routes;
 use super::{AppState, CoreServices, ExtensionServices, ProxyServer, RoutingServices};
@@ -94,6 +94,10 @@ impl ProxyServer {
             guardrail_manager: self.guardrail_manager.clone(),
             callback_manager: self.callback_manager.clone(),
             cache_manager: self.cache_manager.clone(),
+            observability: self.observability.clone(),
+            governance: std::sync::Arc::new(crate::proxy::governance::GovernanceService::new(
+                self.database.clone(),
+            )),
         };
 
         // Get max request size from config (default: 100 MB)
@@ -186,6 +190,10 @@ impl ProxyServer {
             .layer(middleware::from_fn_with_state(
                 state.clone(),
                 rate_limit_middleware,
+            ))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                crate::proxy::governance::governance_middleware,
             ));
 
         // Create base router
@@ -220,7 +228,15 @@ impl ProxyServer {
             .route("/v1/completions", post(routes::llm::completions))
             .route("/v1/embeddings", post(routes::llm::embeddings))
             .route("/v1/rerank", post(routes::llm::rerank))
+            // LiteLLM serves rerank at /rerank, /v1/rerank and /v2/rerank.
+            .route("/rerank", post(routes::llm::rerank))
+            .route("/v2/rerank", post(routes::llm::rerank))
             .route("/v1/models", get(routes::llm::list_models))
+            // OpenAI Responses API and Anthropic Messages API, translated to and from
+            // chat completions for any deployment (see routes/llm/inbound.rs)
+            .route("/v1/responses", post(routes::llm::inbound::responses))
+            .route("/responses", post(routes::llm::inbound::responses))
+            .route("/v1/messages", post(routes::llm::inbound::messages))
             .route("/v1/moderations", post(routes::llm::moderations))
             // Image generation endpoints (OpenAI compatible)
             .route(
@@ -339,17 +355,98 @@ impl ProxyServer {
         // LiteLLM-Compatible Endpoint Aliases
         // These routes map LiteLLM paths to UltraLLM handlers
         // =========================================
+        // Key, user and cache management are admin operations, exactly like their
+        // /admin/* counterparts, so they sit behind the same admin guard.
+        let litellm_compat_admin_router = Router::new()
+            // LiteLLM management API (bodies as in LiteLLM; see routes/litellm_management.rs)
+            .route(
+                "/key/generate",
+                post(routes::litellm_management::key_generate),
+            )
+            .route("/key/update", post(routes::litellm_management::key_update))
+            .route("/key/delete", post(routes::litellm_management::key_delete))
+            .route("/key/info", get(routes::litellm_management::key_info))
+            .route("/key/list", get(routes::litellm_management::key_list))
+            .route("/key/block", post(routes::litellm_management::key_block))
+            .route(
+                "/key/unblock",
+                post(routes::litellm_management::key_unblock),
+            )
+            .route("/user/new", post(routes::litellm_management::user_new))
+            .route(
+                "/user/update",
+                post(routes::litellm_management::user_update),
+            )
+            .route(
+                "/user/delete",
+                post(routes::litellm_management::user_delete),
+            )
+            .route("/user/info", get(routes::litellm_management::user_info))
+            .route("/user/list", get(routes::litellm_management::user_list))
+            .route("/team/new", post(routes::litellm_management::team_new))
+            .route(
+                "/team/update",
+                post(routes::litellm_management::team_update),
+            )
+            .route(
+                "/team/delete",
+                post(routes::litellm_management::team_delete),
+            )
+            .route("/team/info", get(routes::litellm_management::team_info))
+            .route("/team/list", get(routes::litellm_management::team_list))
+            .route(
+                "/team/member_add",
+                post(routes::litellm_management::team_member_add),
+            )
+            .route(
+                "/team/member_delete",
+                post(routes::litellm_management::team_member_delete),
+            )
+            .route("/team/block", post(routes::litellm_management::team_block))
+            .route(
+                "/team/unblock",
+                post(routes::litellm_management::team_unblock),
+            )
+            .route(
+                "/organization/new",
+                post(routes::litellm_management::organization_new),
+            )
+            .route(
+                "/organization/update",
+                post(routes::litellm_management::organization_update),
+            )
+            .route(
+                "/organization/delete",
+                post(routes::litellm_management::organization_delete),
+            )
+            .route(
+                "/organization/info",
+                get(routes::litellm_management::organization_info),
+            )
+            .route(
+                "/organization/list",
+                get(routes::litellm_management::organization_list),
+            )
+            .route("/spend/keys", get(routes::litellm_management::spend_keys))
+            .route("/spend/users", get(routes::litellm_management::spend_users))
+            .route(
+                "/global/spend",
+                get(routes::litellm_management::global_spend),
+            )
+            .route(
+                "/global/spend/keys",
+                get(routes::litellm_management::global_spend_keys),
+            )
+            .route(
+                "/global/spend/teams",
+                get(routes::litellm_management::global_spend_teams),
+            )
+            // Cache management (LiteLLM: /cache/delete)
+            .route("/cache/delete", post(routes::cache::cache_delete))
+            .route_layer(middleware::from_fn(admin_guard_middleware))
+            .with_state(state.clone());
+
         let litellm_compat_router = Router::new()
-            // Key management (LiteLLM: /key/*)
-            .route("/key/generate", post(routes::admin::create_api_key))
-            .route("/key/info", get(routes::admin::list_api_keys))
-            .route("/key/update", post(routes::admin::update_api_key))
-            .route("/key/delete", post(routes::admin::delete_api_key))
-            // User management (LiteLLM: /user/*)
-            .route("/user/new", post(routes::auth::register))
-            .route("/user/info", get(routes::admin::list_users))
-            .route("/user/update", post(routes::admin::update_user))
-            .route("/user/delete", post(routes::admin::delete_user))
             // Health endpoints (LiteLLM: /health/*)
             .route("/health/readiness", get(routes::health::readiness_check))
             .route("/health/liveliness", get(routes::health::liveliness_check))
@@ -358,9 +455,25 @@ impl ProxyServer {
                 "/health/deployments",
                 get(routes::health::deployments_health),
             )
-            // Cache management (LiteLLM: /cache/*)
+            // Cache health (LiteLLM: /cache/ping)
             .route("/cache/ping", get(routes::cache::cache_ping))
-            .route("/cache/delete", post(routes::cache::cache_delete))
+            .with_state(state.clone());
+
+        // LiteLLM guardrail listing (any valid credential; no secrets returned).
+        let guardrails_router = Router::new()
+            .route("/guardrails/list", get(routes::guardrails::list_guardrails))
+            .route_layer(middleware::from_fn(authenticated_guard_middleware))
+            .with_state(state.clone());
+
+        // LiteLLM model info (any valid credential may read it; no secrets returned).
+        let model_info_router = Router::new()
+            .route("/model/info", get(routes::model_info::model_info))
+            .route("/v1/model/info", get(routes::model_info::model_info))
+            .route(
+                "/model_group/info",
+                get(routes::model_info::model_group_info),
+            )
+            .route_layer(middleware::from_fn(authenticated_guard_middleware))
             .with_state(state.clone());
 
         let spend_router = Router::new()
@@ -374,23 +487,46 @@ impl ProxyServer {
             .route_layer(middleware::from_fn(metrics_guard_middleware))
             .with_state(state.clone());
 
-        // Feedback API routes
+        // Feedback API routes. Writing feedback and managing your own episodes needs
+        // valid credentials; reading feedback across all users is an admin operation.
         let feedback_router = Router::new()
-            .route(
-                "/v1/feedback",
-                post(routes::feedback::submit_feedback).get(routes::feedback::list_feedback),
-            )
-            .route("/v1/feedback/{id}", get(routes::feedback::get_feedback))
-            .route(
-                "/v1/feedback/metrics/{metric_name}",
-                get(routes::feedback::get_metric_stats),
-            )
+            .route("/v1/feedback", post(routes::feedback::submit_feedback))
             .route("/v1/episodes", post(routes::feedback::create_episode))
             .route(
                 "/v1/episodes/{id}/inferences",
                 post(routes::feedback::add_to_episode),
             )
             .route("/v1/episodes/{id}/end", post(routes::feedback::end_episode))
+            .route_layer(middleware::from_fn(authenticated_guard_middleware))
+            .with_state(state.clone());
+
+        // The Responses API is stateless: stored-response routes need valid credentials
+        // and always answer 404 (nothing is stored).
+        let responses_state_router = Router::new()
+            .route(
+                "/v1/responses/{response_id}",
+                get(routes::llm::inbound::stored_response)
+                    .delete(routes::llm::inbound::stored_response),
+            )
+            .route(
+                "/v1/responses/{response_id}/input_items",
+                get(routes::llm::inbound::stored_response),
+            )
+            .route(
+                "/v1/responses/{response_id}/cancel",
+                post(routes::llm::inbound::stored_response),
+            )
+            .route_layer(middleware::from_fn(authenticated_guard_middleware))
+            .with_state(state.clone());
+
+        let feedback_admin_router = Router::new()
+            .route("/v1/feedback", get(routes::feedback::list_feedback))
+            .route("/v1/feedback/{id}", get(routes::feedback::get_feedback))
+            .route(
+                "/v1/feedback/metrics/{metric_name}",
+                get(routes::feedback::get_metric_stats),
+            )
+            .route_layer(middleware::from_fn(admin_guard_middleware))
             .with_state(state.clone());
 
         // Organization and Team management routes
@@ -443,14 +579,26 @@ impl ProxyServer {
         app = app
             .merge(admin_router)
             .merge(spend_router)
+            .merge(guardrails_router)
+            .merge(model_info_router)
             .merge(feedback_router)
+            .merge(responses_state_router)
+            .merge(feedback_admin_router)
             .merge(org_team_router)
+            .merge(litellm_compat_admin_router)
             .merge(litellm_compat_router);
 
-        // Add pass-through routes if configured
-        if let Some(passthrough_router) = routes::passthrough::create_passthrough_routes(&state) {
-            app = app.merge(passthrough_router);
-        }
+        // Provider pass-through routes (/openai/*, /anthropic/*, /gemini/*, ...). Custom
+        // `general_settings.pass_through_endpoints` are served from the fallback at their
+        // configured paths, so they can't collide with (or panic on) built-in routes.
+        routes::passthrough::log_custom_endpoints(&self.config);
+        app = app
+            .merge(routes::passthrough::provider_passthrough_routes(&state))
+            .merge(
+                Router::new()
+                    .fallback(routes::passthrough::fallback)
+                    .with_state(state.clone()),
+            );
 
         // Apply shared middleware stack once for all API routes.
         app = app.layer(middleware_stack);

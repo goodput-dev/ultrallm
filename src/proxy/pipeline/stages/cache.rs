@@ -4,11 +4,15 @@ use anyhow::Result;
 use async_trait::async_trait;
 use chrono::Utc;
 
-use crate::proxy::cache::{CachedResponse, TokenUsage as CacheTokenUsage};
+use crate::proxy::cache::{CachedResponse, ChatCacheRequest, TokenUsage as CacheTokenUsage};
 use crate::proxy::pipeline::{PipelineStage, RequestContext, StageResult};
 use crate::proxy::server::AppState;
 
-/// Cache read stage - checks for cached responses
+/// Cache read stage - checks for cached responses.
+///
+/// A hit fills `ctx.response`, sets `ctx.cache_hit` and a cost of 0; the provider,
+/// cost and budget-update stages skip cache hits, while callbacks, request logging and
+/// webhooks still run.
 pub struct CacheReadStage;
 
 #[async_trait]
@@ -18,17 +22,8 @@ impl PipelineStage for CacheReadStage {
     }
 
     async fn process(&self, ctx: &mut RequestContext, state: &AppState) -> Result<StageResult> {
-        // Skip cache for streaming requests
+        // Streaming requests are cached by the streaming handler.
         if ctx.is_streaming {
-            return Ok(StageResult::Continue);
-        }
-
-        // Skip cache read if no-cache directive is set
-        if ctx.cache_control_no_cache {
-            tracing::debug!(
-                "Cache read skipped for request_id={} due to Cache-Control: no-cache",
-                ctx.request_id
-            );
             return Ok(StageResult::Continue);
         }
 
@@ -36,35 +31,42 @@ impl PipelineStage for CacheReadStage {
             return Ok(StageResult::Continue);
         };
 
-        // Generate cache key
-        let cache_key = cache_manager.key_generator().generate_chat_key(
-            &ctx.model_name,
-            &ctx.messages,
-            &ctx.params,
-        );
+        let lookup = cache_manager
+            .lookup_chat(ChatCacheRequest {
+                model: &ctx.model_name,
+                messages: &ctx.messages,
+                params: &ctx.params,
+                user: ctx.user_context.as_ref(),
+                control: &ctx.cache_control,
+            })
+            .await;
+        let Some(lookup) = lookup else {
+            return Ok(StageResult::Continue);
+        };
 
-        ctx.cache_key = Some(cache_key.clone());
-
-        // Check cache
-        if let Ok(Some(cached)) = cache_manager.get(&cache_key).await {
+        if let Some(hit) = &lookup.hit {
             tracing::info!(
-                "Cache hit for request_id={}, model={}",
+                "Cache hit for request_id={}, model={}{}",
                 ctx.request_id,
-                ctx.model_name
+                ctx.model_name,
+                hit.similarity
+                    .map(|s| format!(", similarity={s:.3}"))
+                    .unwrap_or_default()
             );
-
-            ctx.response = Some(cached.response.clone());
-            ctx.provider_name = Some(cached.provider.clone());
-            ctx.cost = cached.cost;
+            ctx.cache_key = Some(hit.key.clone());
+            ctx.response = Some(hit.response.response.clone());
+            ctx.provider_name = Some(hit.response.provider.clone());
+            // Nothing was spent upstream for this request.
+            ctx.cost = Some(0.0);
             ctx.cache_hit = true;
-
-            if let Some(ref tokens) = cached.tokens {
+            if let Some(ref tokens) = hit.response.tokens {
                 ctx.actual_input_tokens = Some(tokens.input_tokens as i32);
                 ctx.actual_output_tokens = Some(tokens.output_tokens as i32);
             }
-
-            return Ok(StageResult::ShortCircuit);
+        } else {
+            ctx.cache_key = Some(lookup.key.clone());
         }
+        ctx.cache_lookup = Some(lookup);
 
         Ok(StageResult::Continue)
     }
@@ -85,45 +87,20 @@ impl PipelineStage for CacheWriteStage {
             return Ok(StageResult::Continue);
         }
 
-        // Skip cache write if no-store directive is set
-        if ctx.cache_control_no_store {
+        let (Some(cache_manager), Some(lookup)) = (&state.cache_manager, &ctx.cache_lookup) else {
+            return Ok(StageResult::Continue);
+        };
+        if !lookup.store_allowed {
             tracing::debug!(
-                "Cache write skipped for request_id={} due to Cache-Control: no-store",
+                "Cache write skipped for request_id={} (no-store or no embedding)",
                 ctx.request_id
             );
             return Ok(StageResult::Continue);
         }
 
-        let Some(cache_manager) = &state.cache_manager else {
-            return Ok(StageResult::Continue);
-        };
-
-        // Get or generate cache key (might not be set if no-cache was used)
-        let cache_key = match &ctx.cache_key {
-            Some(key) => key.clone(),
-            None => {
-                // Generate cache key if not already set (e.g., if no-cache was used)
-                cache_manager.key_generator().generate_chat_key(
-                    &ctx.model_name,
-                    &ctx.messages,
-                    &ctx.params,
-                )
-            }
-        };
-
         let Some(response) = &ctx.response else {
             return Ok(StageResult::Continue);
         };
-
-        // Use custom TTL from request headers, or fall back to config default
-        let ttl = ctx.cache_control_ttl.unwrap_or_else(|| {
-            state
-                .config
-                .caching
-                .as_ref()
-                .and_then(|c| c.default_ttl)
-                .unwrap_or(300)
-        });
 
         let cached_response = CachedResponse {
             response: response.clone(),
@@ -144,11 +121,7 @@ impl PipelineStage for CacheWriteStage {
             },
         };
 
-        if let Err(err) = cache_manager.set(&cache_key, cached_response, ttl).await {
-            tracing::warn!("Failed to cache response: {}", err);
-        } else {
-            tracing::debug!("Cached response for key: {} with TTL: {}s", &cache_key, ttl);
-        }
+        cache_manager.store_chat(lookup, cached_response).await;
 
         Ok(StageResult::Continue)
     }

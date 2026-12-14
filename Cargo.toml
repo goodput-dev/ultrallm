@@ -19,13 +19,16 @@ tracing = "0.1"
 
 [package]
 name = "ultrallm"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2021"
 description = "The LLM gateway your security and compliance teams sign off on — a single, signed, dependency-light Rust proxy with tamper-evident audit lineage, supply-chain provenance, and FIPS."
 license = "MIT"
 repository = "https://github.com/goodput-dev/ultrallm"
 homepage = "https://github.com/goodput-dev/ultrallm"
 readme = "README.md"
+# Only what the crate needs to build: sources, SQL migrations, the pricing tables (including
+# the LiteLLM model cost map and its attribution in data/README.md), licences.
+include = ["/src/**/*", "/migrations/**/*.sql", "/data/pricing.json", "/data/model_prices_and_context_window.json", "/data/README.md", "/README.md", "/LICENSE", "/LICENSE-BSL", "/LICENSING.md", "/CHANGELOG.md"]
 keywords = ["llm", "gateway", "proxy", "provenance", "audit"]
 categories = ["web-programming::http-server", "api-bindings"]
 
@@ -42,6 +45,11 @@ server = [
     "dep:sqlx", "dep:utoipa", "dep:utoipa-swagger-ui", "dep:utoipa-redoc", "dep:axum-server",
     "dep:clap", "dep:prometheus", "dep:opentelemetry", "dep:tracing-opentelemetry",
     "dep:jsonwebtoken", "dep:bcrypt", "dep:mimalloc", "axum/multipart", "dep:zip",
+    # SAML response verification (src/proxy/auth/sso/saml.rs) is always compiled.
+    "dep:x509-parser", "dep:sha1",
+    # The server's /v1/messages and /v1/responses reuse the embedded gateway's pure format
+    # translators (src/embedded/formats); `embedded` adds no dependencies.
+    "embedded",
 ]
 
 # A gateway to embed in another program (a desktop app, an agent, a multi-tenant
@@ -53,13 +61,15 @@ embedded = []
 
 # Heavy optional dependencies — gate these to reduce binary size and compile time
 cache-redis = ["server", "dep:redis"]
-cache-qdrant = ["server", "dep:qdrant-client"]
+cache-qdrant = ["server"]
 local-embeddings = ["server", "dep:ort", "dep:tokenizers", "dep:hf-hub", "dep:ndarray"]
 # OIDC is implemented directly over reqwest (see src/proxy/auth/sso/oidc.rs); the
 # `openidconnect` crate was unused and pulled in a vulnerable legacy reqwest/rustls/rsa
 # stack, so it has been removed. The feature is retained as a no-op for compatibility.
 sso-oidc = ["server"]
-sso-saml = ["server", "dep:samael", "dep:x509-parser", "dep:sha1"]
+# SAML response verification is hand-written (src/proxy/auth/sso/saml.rs) and part of every
+# `server` build. The feature is kept as a no-op so existing `--features` lists still work.
+sso-saml = ["server"]
 plugins = ["server", "dep:rhai"]
 
 # --- Open-core (BSL-1.1 licensed) ---
@@ -73,6 +83,10 @@ enterprise = ["server", "dep:ed25519-dalek"]
 # and Go). See docs/FIPS.md for the validated-module boundary. Build with:
 #   cargo build --release --features "full,enterprise,fips"
 fips = ["enterprise", "dep:aws-lc-rs", "dep:rustls"]
+
+# Build OpenSSL from source and link it statically (used by the static musl release
+# builds, where no system OpenSSL is available).
+vendored-openssl = ["dep:openssl", "openssl/vendored"]
 
 [dependencies]
 # Memory allocator
@@ -104,6 +118,8 @@ toml = "0.8"
 
 # HTTP client for provider integrations
 reqwest = { version = "0.12", features = ["json", "stream", "multipart"] }
+# Only to switch on OpenSSL's `vendored` build via the `vendored-openssl` feature.
+openssl = { version = "0.10", optional = true }
 
 # CLI argument parsing
 clap = { version = "4.0", features = ["derive", "env"], optional = true }
@@ -120,13 +136,10 @@ futures-util.workspace = true
 # 0.14 + ed25519-dalek 3 stack (closes RUSTSEC-2026-0387 crypto-bigint and RUSTSEC-2026-0620
 # curve25519-dalek). Requires an explicit crypto provider; rust_crypto for now (switching to aws_lc_rs under `fips` is the documented
 # FIPS follow-up in docs/FIPS.md).
-jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"], optional = true }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto", "use_pem"], optional = true }
 bcrypt = { version = "0.15", optional = true }
 sha2 = "0.10"
 sha1 = { version = "0.10", optional = true }  # For SAML IdPs that still use SHA1
-# samael needs the xmlsec1 system lib (libxmlsec1-dev) at build time — provisioned in
-# CI (.github/workflows/ci.yml) and both Dockerfiles. Local sso-saml builds require it too.
-samael = { version = "0.0.22", optional = true }
 subtle = "2.5"  # Constant-time comparison for security
 ed25519-dalek = { version = "3", optional = true }  # Audit-lineage receipts + offline license (enterprise)
 # FIPS-validated crypto module (enabled only by the `fips` feature). aws-lc-rs is already
@@ -143,7 +156,6 @@ tracing-opentelemetry = { version = "0.33", optional = true }
 
 # Caching (optional heavy deps)
 redis = { version = "1.2", features = ["aio", "connection-manager", "tokio-comp"], optional = true }
-qdrant-client = { version = "1.12", optional = true }
 
 # Logging
 tracing.workspace = true
@@ -186,6 +198,9 @@ required-features = ["server"]
 
 [dev-dependencies]
 tempfile = "3.10"
+# Decodes OTLP protobuf in tests/observability_callbacks_test.rs (Apache-2.0).
+prost = "0.14"
+wiremock = "0.6"
 
 [profile.release]
 lto = "thin"

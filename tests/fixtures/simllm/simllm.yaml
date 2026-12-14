@@ -1,0 +1,35 @@
+# simllm (https://github.com/goodput-dev/simllm) config for tests/simllm_conformance_test.rs:
+# one fast, seeded, error-free profile that answers every model the test routes to it.
+server:
+  listen: 127.0.0.1:0
+  seed: 1234
+
+profiles:
+  - name: fast
+    protocol: openai
+    aliases: [gpt-4o-mini, gpt-4o, text-embedding-3-small, tts-1, whisper-1, dall-e-3,
+              claude-sonnet-4-5, rerank-v3.5, command-r-plus, embed-english-v3.0, llama3.2,
+              "amazon.nova-lite-v1:0", "anthropic.claude-3-5-sonnet-20241022-v2:0",
+              "amazon.titan-embed-text-v2:0", gemini-2.5-flash, text-embedding-004]
+    latency:
+      ttft_ms: { dist: normal_pos, mean: 2, jitter_pct: 0 }
+      itl_ms: { dist: normal_pos, mean: 0.2, jitter_pct: 0 }
+    tokens:
+      output_len_tokens: { dist: normal_pos, mean: 20, jitter_pct: 0 }
+    pricing: { input_per_1k: 0.001, output_per_1k: 0.002 }
+
+  - name: always-429
+    protocol: openai
+    latency:
+      ttft_ms: { dist: normal_pos, mean: 1, jitter_pct: 0 }
+      itl_ms: { dist: normal_pos, mean: 0.1, jitter_pct: 0 }
+    tokens:
+      output_len_tokens: { dist: normal_pos, mean: 5, jitter_pct: 0 }
+    errors:
+      http:
+        429: { base_prob: 1.0 }
+
+bots:
+  - name: test
+    weight: 1.0
+    prompt_set: general

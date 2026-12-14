@@ -5,8 +5,8 @@ FROM rust:1.95 as builder
 
 WORKDIR /usr/src/ultrallm
 
-# Build deps: xmlsec1 (libxmlsec1-dev) is required by samael for the sso-saml feature.
-RUN apt-get update && apt-get install -y libxmlsec1-dev pkg-config clang libclang-dev && rm -rf /var/lib/apt/lists/*
+# Build deps for bindgen-based crates.
+RUN apt-get update && apt-get install -y pkg-config clang libclang-dev && rm -rf /var/lib/apt/lists/*
 
 # Copy the source code
 COPY . .
@@ -18,7 +18,7 @@ RUN cargo build --release
 FROM debian:trixie-slim
 
 # Install ca-certificates for HTTPS requests and curl for healthcheck
-RUN apt-get update && apt-get install -y ca-certificates curl libxmlsec1-openssl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y ca-certificates curl && rm -rf /var/lib/apt/lists/*
 
 # Create a non-root user
 RUN useradd -ms /bin/bash ultrallm

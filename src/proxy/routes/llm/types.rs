@@ -29,11 +29,99 @@ pub struct ChatCompletionRequest {
     pub metadata: Option<HashMap<String, Value>>,
     /// Episode ID for feedback tracking (UltraLLM extension)
     pub episode_id: Option<Uuid>,
-    /// User identifier for conditional routing (UltraLLM extension)
+    /// End-user identifier (OpenAI `user`; also used for conditional routing).
     pub user: Option<String>,
+    /// Guardrails to run for this request, by `guardrail_name` (LiteLLM: a list of
+    /// names, or an object keyed by name). Not forwarded upstream.
+    #[serde(default)]
+    pub guardrails: Option<Value>,
+    /// LiteLLM per-request cache controls: `{"no-cache", "no-store", "ttl", "s-maxage",
+    /// "namespace", "use-cache"}`. Never sent upstream.
+    #[serde(default)]
+    pub cache: Option<Value>,
+    /// Every other request parameter (`response_format`, `seed`, `n`,
+    /// `logprobs`, `top_logprobs`, `parallel_tool_calls`,
+    /// `max_completion_tokens`, `reasoning_effort`, `stream_options`,
+    /// `logit_bias`, `modalities`, `audio`, `prediction`, `service_tier`,
+    /// provider-specific keys such as `top_k` or `thinking`, ...). Forwarded
+    /// to the provider as is, minus the proxy-only keys in
+    /// [`PROXY_ONLY_PARAMS`].
+    #[serde(flatten)]
+    #[schema(ignore)]
+    pub extra: HashMap<String, Value>,
+}
+
+/// Request-body keys that steer the proxy (LiteLLM's request-level
+/// controls, credentials, logging metadata) and are never sent upstream.
+pub const PROXY_ONLY_PARAMS: &[&str] = &[
+    "metadata",
+    "episode_id",
+    "tags",
+    "fallbacks",
+    "context_window_fallbacks",
+    "content_policy_fallbacks",
+    "num_retries",
+    "max_retries",
+    "timeout",
+    "stream_timeout",
+    "mock_response",
+    "mock_testing_fallbacks",
+    "caching",
+    "cache",
+    "no-cache",
+    "ttl",
+    "guardrails",
+    "api_key",
+    "api_base",
+    "base_url",
+    "api_version",
+    "organization",
+    "custom_llm_provider",
+    "extra_headers",
+    "litellm_metadata",
+    "litellm_logging_obj",
+    "proxy_server_request",
+    "user_api_key",
+    "model_list",
+    "drop_params",
+    "additional_drop_params",
+];
+
+/// Whether a client request key is forwarded to the provider (not proxy-only,
+/// not `litellm_*`, not null).
+pub fn is_forwardable_param(key: &str, value: &Value) -> bool {
+    !PROXY_ONLY_PARAMS.contains(&key) && !key.starts_with("litellm_") && !value.is_null()
 }
 
 impl ChatCompletionRequest {
+    /// The parameters sent to the provider: the named OpenAI fields that are
+    /// set, plus every key in [`Self::extra`] that is not proxy-only. `model`
+    /// and `messages` are not included (the deployment sets the upstream model).
+    pub fn provider_params(&self) -> HashMap<String, Value> {
+        let mut params: HashMap<String, Value> = self
+            .extra
+            .iter()
+            .filter(|(k, v)| is_forwardable_param(k, v))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut put = |key: &str, value: Option<Value>| {
+            if let Some(v) = value {
+                params.insert(key.to_string(), v);
+            }
+        };
+        put("temperature", self.temperature.map(Value::from));
+        put("max_tokens", self.max_tokens.map(Value::from));
+        put("top_p", self.top_p.map(Value::from));
+        put("frequency_penalty", self.frequency_penalty.map(Value::from));
+        put("presence_penalty", self.presence_penalty.map(Value::from));
+        put("stop", self.stop.clone());
+        put("stream", self.stream.map(Value::from));
+        put("tools", self.tools.clone());
+        put("tool_choice", self.tool_choice.clone());
+        put("user", self.user.clone().map(Value::from));
+        params
+    }
+
     /// Get the model to use, falling back to the default from config
     pub fn get_model(&self, state: &AppState) -> String {
         self.model.clone().unwrap_or_else(|| {
@@ -90,6 +178,14 @@ pub struct EmbeddingRequest {
     pub input: Value,
     pub encoding_format: Option<String>,
     pub dimensions: Option<i32>,
+    /// End-user id, forwarded upstream.
+    #[serde(default)]
+    pub user: Option<String>,
+    /// Other provider parameters (`input_type`, `task_type`, ...), forwarded
+    /// unless proxy-only.
+    #[serde(flatten)]
+    #[schema(ignore)]
+    pub extra: HashMap<String, Value>,
 }
 
 impl EmbeddingRequest {
@@ -146,6 +242,11 @@ pub struct RerankRequest {
     pub return_documents: Option<bool>,
     /// Maximum chunks per document (for long documents)
     pub max_chunks_per_doc: Option<usize>,
+    /// Other provider parameters (`rank_fields`, `max_tokens_per_doc`, ...),
+    /// forwarded unless proxy-only.
+    #[serde(flatten)]
+    #[schema(ignore)]
+    pub extra: HashMap<String, Value>,
 }
 
 impl RerankRequest {
@@ -210,6 +311,12 @@ pub struct CompletionRequest {
     pub suffix: Option<String>,
     /// A unique identifier representing your end-user
     pub user: Option<String>,
+    /// Guardrails to run for this request, by name (LiteLLM). Not forwarded upstream.
+    #[serde(default)]
+    pub guardrails: Option<Value>,
+    /// Request metadata; `metadata.guardrails` also selects guardrails.
+    #[serde(default)]
+    pub metadata: Option<Value>,
 }
 
 impl CompletionRequest {

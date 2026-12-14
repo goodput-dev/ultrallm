@@ -1,422 +1,165 @@
-# Feedback Collection API
+# Feedback API
 
-UltraLLM provides a comprehensive feedback collection system for capturing user signals on LLM inference quality. This enables data-driven optimization and Dynamic In-Context Learning (DICL).
+Use this API to store feedback (thumbs up/down, scores, comments) against an inference or
+an episode, then query it and get aggregate statistics. Feedback is saved in the proxy's
+database, in the `feedback` and `episodes` tables.
 
-## Overview
+> **Known issue:** in the database, `feedback.inference_id` is a foreign key to the
+> `inferences` table, but the server never writes to that table. As a result, feedback that
+> sets `inference_id` fails with `400 feedback_failed` (a foreign-key violation; this always
+> happens on Postgres). Until that's fixed, attach feedback to an **episode** (create one
+> with `POST /v1/episodes`), or send it with no ID and put your own request identifier in
+> `metadata`.
 
-The feedback system supports:
-- **Inference feedback** - Rate individual LLM responses
-- **Episode feedback** - Rate multi-step workflows holistically
-- **Metric feedback** - Track custom numeric and boolean metrics
-- **Demonstrations** - Provide ground truth corrections
+## Access
 
-## Quick Start
+- `POST /v1/feedback` and the `/v1/episodes` routes need valid credentials (an API key, a
+  user token or the master key); without them they return `401`.
+- A non-admin caller can only add to or end episodes it created; other episodes return `403`.
+- The read routes (`GET /v1/feedback`, `GET /v1/feedback/{id}` and
+  `GET /v1/feedback/metrics/{metric_name}`) return feedback from every user, so they need the
+  master key or an admin user: `401` without credentials, `403` for non-admin keys.
 
-### Submit Feedback
+## Submit feedback
 
 ```bash
 curl -X POST http://localhost:4000/v1/feedback \
-  -H "Content-Type: application/json" \
   -H "Authorization: Bearer YOUR-API-KEY" \
+  -H "Content-Type: application/json" \
   -d '{
-    "inference_id": "550e8400-e29b-41d4-a716-446655440000",
+    "episode_id": "EPISODE-UUID",
+    "metric_name": "helpful",
     "value": true,
-    "metadata": {
-      "source": "user_click",
-      "user_tier": "premium"
-    }
+    "metadata": {"source": "thumbs_button", "request_id": "chatcmpl-..."}
   }'
 ```
 
-### Response
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `inference_id` | UUID | no | Must exist in `inferences`, which is never populated (see above) |
+| `episode_id` | UUID | no | Must be an existing episode |
+| `metric_name` | string | no | Free-form |
+| `value` | bool, number or string | yes | |
+| `metadata` | object | no | Stored as-is |
+
+The `feedback_type` is inferred from the value:
+
+| Value | `metric_name` set | `feedback_type` |
+|-------|-------------------|-----------------|
+| bool | either | `boolean_metric` |
+| number | yes | `float_metric` |
+| number | no | `boolean_metric` |
+| string | either | `comment` |
+
+`demonstration` exists as a type, but the API can't currently set it. The user ID is taken
+from the caller's credentials when there are any.
+
+Response (`201`):
 
 ```json
 {
   "success": true,
   "data": {
     "id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
-    "inference_id": "550e8400-e29b-41d4-a716-446655440000",
-    "feedback_type": "boolean",
-    "created_at": "2024-01-15T10:30:00Z"
+    "inference_id": null,
+    "episode_id": "EPISODE-UUID",
+    "metric_name": "helpful",
+    "feedback_type": "boolean_metric",
+    "created_at": "2026-01-15T10:30:00Z"
   }
 }
 ```
 
-## Feedback Types
+## Read feedback
 
-### 1. Boolean Feedback
+### `GET /v1/feedback/{id}`
 
-Simple thumbs up/down signal:
+Returns the full record: `value`, `user_id` and `metadata` as well as the fields above.
 
-```json
-{
-  "inference_id": "uuid",
-  "value": true
-}
-```
+### `GET /v1/feedback`
 
-Use cases:
-- "Was this helpful?" buttons
-- Accept/reject suggestions
-- Correct/incorrect classifications
+Query parameters: `inference_id`, `episode_id`, `metric_name`, `feedback_type`,
+`start_time`, `end_time` (RFC 3339), `positive_only`, `offset` (default 0) and `limit`
+(default 100).
 
-### 2. Float Feedback
+> **Known issue:** the filter parameters are added to the SQL without their values being
+> bound, so any filter makes the query fail
+> ([#3](https://github.com/goodput-dev/ultrallm/issues/3)). Only `offset`/`limit` work for
+> now.
 
-Numeric scores for fine-grained ratings:
+### `GET /v1/feedback/metrics/{metric_name}`
 
-```json
-{
-  "inference_id": "uuid",
-  "value": 4.5,
-  "metric_name": "quality_score"
-}
-```
+Statistics for one metric over the last 30 days:
 
-Use cases:
-- 1-5 star ratings
-- Quality scores (0.0-1.0)
-- Custom numeric metrics
-
-### 3. String Feedback (Comments)
-
-Free-form text feedback:
-
-```json
-{
-  "inference_id": "uuid",
-  "value": "The response was accurate but could be more concise"
-}
-```
-
-Use cases:
-- User comments
-- Error descriptions
-- Improvement suggestions
-
-### 4. Demonstration Feedback
-
-Ground truth corrections for training data:
-
-```json
-{
-  "inference_id": "uuid",
-  "value": "The correct answer should be: Paris is the capital of France",
-  "metadata": {
-    "is_demonstration": true
-  }
-}
-```
-
-Use cases:
-- Human corrections
-- Expert annotations
-- Fine-tuning dataset creation
-
-## Episodes
-
-Episodes group multiple LLM calls into a single workflow for holistic feedback.
-
-### Create Episode
-
-```bash
-curl -X POST http://localhost:4000/v1/episodes \
-  -H "Authorization: Bearer YOUR-API-KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"metadata": {"workflow": "customer_support"}}'
-```
-
-Response:
 ```json
 {
   "success": true,
   "data": {
-    "id": "episode-uuid",
-    "started_at": "2024-01-15T10:30:00Z"
+    "total_count": 1000,
+    "positive_count": 850,
+    "negative_count": 150,
+    "average_value": 0.85,
+    "min_value": 0.0,
+    "max_value": 1.0,
+    "std_dev": 0.36
   }
 }
 ```
 
-### Include Episode in Requests
+`std_dev` is always `null` on SQLite.
 
-Pass the episode ID in your chat completion requests:
+## Episodes
 
-```bash
-curl -X POST http://localhost:4000/v1/chat/completions \
-  -H "Authorization: Bearer YOUR-API-KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "gpt-4",
-    "messages": [{"role": "user", "content": "Hello"}],
-    "episode_id": "episode-uuid"
-  }'
-```
+An episode groups several inference IDs so you can rate a multi-step workflow as a whole.
 
-### Add Inference to Episode
+| Endpoint | Body | Description |
+|----------|------|-------------|
+| `POST /v1/episodes` | `{}` | Create; returns `id`, `user_id`, `inference_ids`, `started_at`, `ended_at`. The `metadata` you send is currently not stored |
+| `POST /v1/episodes/{id}/inferences` | `{"inference_id": "UUID"}` | Add an inference ID |
+| `POST /v1/episodes/{id}/end` | none | Set `ended_at` |
 
-```bash
-curl -X POST http://localhost:4000/v1/episodes/{episode_id}/inferences \
-  -H "Authorization: Bearer YOUR-API-KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"inference_id": "inference-uuid"}'
-```
+There is no `GET /v1/episodes/{id}`. To rate an episode, submit feedback with its
+`episode_id`.
 
-### End Episode
+The chat completions request type includes an `episode_id` field, but the server ignores
+it, so requests are not added to episodes automatically.
 
-```bash
-curl -X POST http://localhost:4000/v1/episodes/{episode_id}/end \
-  -H "Authorization: Bearer YOUR-API-KEY"
-```
-
-### Submit Episode Feedback
-
-Rate the entire workflow:
-
-```json
-{
-  "episode_id": "episode-uuid",
-  "value": true,
-  "metric_name": "task_completed"
-}
-```
-
-## API Reference
-
-### POST /v1/feedback
-
-Submit feedback on an inference or episode.
-
-**Request Body:**
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `inference_id` | UUID | No* | ID from chat completion response |
-| `episode_id` | UUID | No* | ID of episode |
-| `metric_name` | string | No | Custom metric name |
-| `value` | bool/number/string | Yes | Feedback value |
-| `metadata` | object | No | Additional context |
-
-*Either `inference_id` or `episode_id` is required.
-
-### GET /v1/feedback/{id}
-
-Retrieve feedback by ID.
-
-### GET /v1/feedback
-
-List feedback with filters.
-
-**Query Parameters:**
-
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `inference_id` | UUID | Filter by inference |
-| `episode_id` | UUID | Filter by episode |
-| `metric_name` | string | Filter by metric |
-| `feedback_type` | string | boolean, float, string, demonstration |
-| `start_time` | datetime | Filter by time range |
-| `end_time` | datetime | Filter by time range |
-| `positive_only` | bool | Only positive feedback |
-| `offset` | int | Pagination offset |
-| `limit` | int | Pagination limit (default 100) |
-
-### GET /v1/feedback/metrics/{metric_name}/stats
-
-Get statistics for a metric.
-
-**Response:**
-```json
-{
-  "metric_name": "quality_score",
-  "count": 1000,
-  "mean": 4.2,
-  "median": 4.0,
-  "std_dev": 0.8,
-  "min": 1.0,
-  "max": 5.0,
-  "positive_rate": 0.85
-}
-```
-
-### POST /v1/episodes
-
-Create a new episode.
-
-### GET /v1/episodes/{id}
-
-Get episode details.
-
-### POST /v1/episodes/{id}/inferences
-
-Add an inference to an episode.
-
-### POST /v1/episodes/{id}/end
-
-Mark an episode as completed.
-
-## Dynamic In-Context Learning (DICL)
-
-DICL automatically retrieves relevant positive examples from feedback to improve LLM responses.
-
-### How It Works
-
-1. User submits positive feedback on an inference
-2. The input/output pair is stored with embeddings (via semantic cache)
-3. On new requests, similar positive examples are retrieved
-4. Examples are prepended to the prompt as few-shot demonstrations
-
-### Configuration
-
-```yaml
-feedback:
-  dicl:
-    enabled: true
-    max_examples: 3           # k-shot examples
-    min_similarity: 0.7       # Embedding similarity threshold
-    cache_ttl_seconds: 3600   # Example cache TTL
-```
-
-### Example Flow
-
-1. **Original Request:**
-   ```
-   User: "What's the capital of France?"
-   Assistant: "The capital of France is Paris."
-   ```
-
-2. **User submits positive feedback** (thumbs up)
-
-3. **New similar request comes in:**
-   ```
-   User: "What's the capital of Germany?"
-   ```
-
-4. **DICL retrieves similar positive example:**
-   ```
-   System: Here's an example of a good response:
-   Q: "What's the capital of France?"
-   A: "The capital of France is Paris."
-
-   User: "What's the capital of Germany?"
-   ```
-
-5. **Better response from LLM** following the pattern
-
-### Per-Model DICL
-
-Configure DICL per model:
-
-```yaml
-model_list:
-  - model_name: "gpt-4"
-    litellm_params:
-      model: "openai/gpt-4"
-    dicl:
-      enabled: true
-      max_examples: 5
-
-  - model_name: "claude-3"
-    litellm_params:
-      model: "anthropic/claude-3-sonnet"
-    dicl:
-      enabled: false  # Disable for this model
-```
-
-## Integration with SDKs
-
-### Python SDK
+## Example (Python)
 
 ```python
+import requests
 from openai import OpenAI
 
-client = OpenAI(
-    api_key="YOUR-API-KEY",
-    base_url="http://localhost:4000/v1"
+BASE = "http://localhost:4000"
+H = {"Authorization": "Bearer YOUR-API-KEY"}
+client = OpenAI(api_key="YOUR-API-KEY", base_url=f"{BASE}/v1")
+
+episode = requests.post(f"{BASE}/v1/episodes", headers=H, json={}).json()["data"]["id"]
+resp = client.chat.completions.create(
+    model="gpt-4", messages=[{"role": "user", "content": "Hello!"}]
 )
-
-# Make request with metadata for tracking
-response = client.chat.completions.create(
-    model="gpt-4",
-    messages=[{"role": "user", "content": "Hello!"}],
-    extra_body={
-        "metadata": {"session_id": "abc123"},
-        "episode_id": "your-episode-uuid"
-    }
-)
-
-# Get inference ID from response
-inference_id = response.id
-
-# Submit feedback
-import requests
 requests.post(
-    "http://localhost:4000/v1/feedback",
-    headers={"Authorization": "Bearer YOUR-API-KEY"},
+    f"{BASE}/v1/feedback",
+    headers=H,
     json={
-        "inference_id": inference_id,
+        "episode_id": episode,
+        "metric_name": "helpful",
         "value": True,
-        "metadata": {"source": "user_click"}
-    }
+        "metadata": {"request_id": resp.id},
+    },
 )
 ```
 
-### JavaScript/TypeScript
+## Not implemented
 
-```typescript
-import OpenAI from 'openai';
+The feedback service contains a Dynamic In-Context Learning (DICL) example cache, but the
+server doesn't set it up or call it. Positive feedback is never injected into prompts, and
+there is no `feedback:` config section. No feedback metrics are exported to Prometheus.
+These are on the roadmap ([ROADMAP.md](../ROADMAP.md)).
 
-const client = new OpenAI({
-  apiKey: 'YOUR-API-KEY',
-  baseURL: 'http://localhost:4000/v1'
-});
+## See also
 
-// Make request
-const response = await client.chat.completions.create({
-  model: 'gpt-4',
-  messages: [{ role: 'user', content: 'Hello!' }]
-});
+- [Telemetry](TELEMETRY.md)
+- [Routing system](ROUTING_SYSTEM.md)
 
-// Submit feedback
-await fetch('http://localhost:4000/v1/feedback', {
-  method: 'POST',
-  headers: {
-    'Authorization': 'Bearer YOUR-API-KEY',
-    'Content-Type': 'application/json'
-  },
-  body: JSON.stringify({
-    inference_id: response.id,
-    value: true
-  })
-});
-```
-
-## Metrics
-
-Feedback metrics exported to Prometheus:
-
-```
-# Feedback submissions by type
-ultrallm_feedback_total{type="boolean",positive="true"} 850
-ultrallm_feedback_total{type="boolean",positive="false"} 150
-
-# Episode metrics
-ultrallm_episodes_total 200
-ultrallm_episode_duration_seconds{quantile="0.5"} 45.0
-
-# DICL metrics
-ultrallm_dicl_retrievals_total 500
-ultrallm_dicl_examples_used{count="3"} 450
-```
-
-## Best Practices
-
-1. **Capture inference IDs** - Store the response ID for later feedback submission
-2. **Use episodes for workflows** - Group related calls for meaningful feedback
-3. **Add metadata** - Include context like user tier, session ID, A/B variant
-4. **Enable DICL for repetitive tasks** - Works best for consistent input patterns
-5. **Monitor positive rates** - Track feedback trends to identify model issues
-
-## See Also
-
-- [Guardrails](GUARDRAILS.md) - Safety checks for LLM requests
-- [Routing System](ROUTING_SYSTEM.md) - Route based on feedback metrics
-- [Telemetry](TELEMETRY.md) - Export feedback metrics
+Known bugs in this area are tracked in [#17](https://github.com/goodput-dev/ultrallm/issues/17).

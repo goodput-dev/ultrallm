@@ -88,48 +88,36 @@ function formatNumber(value: number) {
       <MetricCard
         title="Total Spend"
         :value="formatCurrency(metrics?.total_cost ?? 0)"
-        :change="12.5"
-        change-label="vs last week"
         :icon="CurrencyDollarIcon"
         :loading="loading"
       />
       <MetricCard
         title="Total Requests"
         :value="formatNumber(metrics?.total_requests ?? 0)"
-        :change="8.3"
-        change-label="vs last week"
         :icon="ChartBarIcon"
         :loading="loading"
       />
       <MetricCard
         title="Total Tokens"
         :value="formatNumber(metrics?.total_tokens ?? 0)"
-        :change="15.2"
-        change-label="vs last week"
         :icon="ClockIcon"
         :loading="loading"
       />
       <MetricCard
         title="Success Rate"
-        :value="`${(metrics?.success_rate ?? 99.5).toFixed(1)}%`"
-        :change="0.2"
-        change-label="vs last week"
+        :value="`${(metrics?.success_rate ?? 0).toFixed(1)}%`"
         :icon="CheckCircleIcon"
         :loading="loading"
       />
       <MetricCard
         title="Active Users"
         :value="formatNumber(metrics?.active_users ?? 0)"
-        :change="5.1"
-        change-label="vs last week"
         :icon="UsersIcon"
         :loading="loading"
       />
       <MetricCard
         title="Active API Keys"
         :value="formatNumber(metrics?.active_keys ?? 0)"
-        :change="2.0"
-        change-label="vs last week"
         :icon="KeyIcon"
         :loading="loading"
       />

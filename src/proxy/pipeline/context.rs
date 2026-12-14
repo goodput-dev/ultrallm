@@ -73,12 +73,10 @@ pub struct RequestContext {
     pub cache_key: Option<String>,
     /// Whether response came from cache
     pub cache_hit: bool,
-    /// Skip cache read (Cache-Control: no-cache)
-    pub cache_control_no_cache: bool,
-    /// Skip cache write (Cache-Control: no-store)
-    pub cache_control_no_store: bool,
-    /// Custom TTL override (x-cache-ttl header, in seconds)
-    pub cache_control_ttl: Option<u64>,
+    /// Per-request cache controls (headers, then the body's `cache` object)
+    pub cache_control: crate::proxy::cache::CacheControl,
+    /// Result of the cache lookup, used to store the response afterwards
+    pub cache_lookup: Option<crate::proxy::cache::CacheLookup>,
 
     // === Callbacks ===
     /// Callback context for observability
@@ -91,9 +89,20 @@ pub struct RequestContext {
     #[cfg(feature = "plugins")]
     pub plugin_context: Option<PluginContext>,
 
+    // === Guardrails ===
+    /// Guardrail names the request asked for (`guardrails` / `metadata.guardrails`).
+    pub requested_guardrails: Vec<String>,
+    /// `during_call` guardrails running alongside the provider call.
+    pub during_call_guardrails:
+        Option<tokio::task::JoinHandle<Result<(), crate::proxy::guardrails::GuardrailBlocked>>>,
+
     // === Metadata ===
     /// Timestamp when request was received
     pub created_at: DateTime<Utc>,
+
+    /// The public endpoint the client called, recorded in the request log
+    /// (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`).
+    pub endpoint: &'static str,
 }
 
 impl RequestContext {
@@ -110,14 +119,20 @@ impl RequestContext {
 
         // Estimate tokens
         let estimated_input_tokens = estimate_tokens(&messages);
-        let max_tokens = params
-            .get("max_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(500) as u32;
+        let requested_max = crate::proxy::cost::model_map::requested_max_output_tokens(&params);
+        let max_tokens = requested_max
+            .unwrap_or(crate::proxy::cost::model_map::DEFAULT_ESTIMATED_OUTPUT_TOKENS as u64)
+            .min(u32::MAX as u64) as u32;
 
-        // Rough cost estimation
-        let estimated_cost =
-            (estimated_input_tokens as f64 * 0.00001) + (max_tokens as f64 * 0.00003);
+        // Cost estimate from the model cost map, treating `model_name` as the model.
+        // Route handlers replace it with the estimate for the model group's deployments
+        // (`CostService::estimate_request_cost`) once the config is at hand.
+        let estimated_cost = crate::proxy::cost::model_map::estimate_request_cost(
+            &model_name,
+            estimated_input_tokens as u64,
+            requested_max,
+            &Default::default(),
+        );
 
         // Parse cache control directives from headers
         let (no_cache, no_store, custom_ttl) = parse_cache_control_headers(&headers);
@@ -145,14 +160,18 @@ impl RequestContext {
             status_code: 200,
             cache_key: None,
             cache_hit: false,
-            cache_control_no_cache: no_cache,
-            cache_control_no_store: no_store,
-            cache_control_ttl: custom_ttl,
+            cache_control: crate::proxy::cache::CacheControl::from_header_parts(
+                no_cache, no_store, custom_ttl,
+            ),
+            cache_lookup: None,
             callback_context: None,
             callback_request_data: None,
             #[cfg(feature = "plugins")]
             plugin_context: None,
+            requested_guardrails: Vec::new(),
+            during_call_guardrails: None,
             created_at: Utc::now(),
+            endpoint: "/v1/chat/completions",
         }
     }
 
@@ -196,7 +215,7 @@ impl RequestContext {
 /// - `x-cache-ttl` or `x-litellm-cache-ttl` - Custom TTL in seconds
 ///
 /// Returns (no_cache, no_store, custom_ttl)
-fn parse_cache_control_headers(headers: &HeaderMap) -> (bool, bool, Option<u64>) {
+pub(crate) fn parse_cache_control_headers(headers: &HeaderMap) -> (bool, bool, Option<u64>) {
     let mut no_cache = false;
     let mut no_store = false;
     let mut custom_ttl: Option<u64> = None;

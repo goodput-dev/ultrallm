@@ -4,7 +4,7 @@ Welcome! We're excited that you're interested in contributing to UltraLLM. This 
 
 ## Code of Conduct
 
-By participating in this project, you agree to abide by our Code of Conduct. We strive to create a welcoming and inclusive environment for everyone.
+By participating in this project, you agree to abide by our [Code of Conduct](CODE_OF_CONDUCT.md). We strive to create a welcoming and inclusive environment for everyone.
 
 ## Getting Started
 
@@ -19,15 +19,15 @@ By participating in this project, you agree to abide by our Code of Conduct. We 
 
 ### Prerequisites
 
-- Rust 1.75 or later
-- Cargo (comes with Rust)
+- A recent stable Rust toolchain (CI uses `stable`; the Dockerfiles use Rust 1.95)
 - Git
+- System packages for the default build: `libxmlsec1-dev pkg-config clang libclang-dev` (Debian/Ubuntu names; see `.github/workflows/ci.yml`)
 
 ### Setting Up
 
 ```bash
 # Clone your fork
-git clone https://github.com/yourusername/ultrallm.git
+git clone https://github.com/<your-github-user>/ultrallm.git
 cd ultrallm
 
 # Build the project
@@ -36,16 +36,16 @@ cargo build
 # Run tests
 cargo test
 
-# Run the application
-cargo run -- --config example_config.yaml
+# Run the server
+cargo run -- server --config examples/simple_config.yaml
 ```
 
 ## Pull Request Process
 
-1. Ensure any install or build dependencies are removed before the end of the layer when doing a build
-2. Update the README.md with details of changes to the interface, this includes new environment variables, exposed ports, useful file locations and container parameters
-3. Increase the version numbers in any examples files and the README.md to the new version that this Pull Request would represent
-4. You may merge the Pull Request in once you have the sign-off of two other developers, or if you do not have permission to do that, you may request the second reviewer to merge it for you
+1. Make sure `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test --all-features --workspace` pass; CI runs the same checks.
+2. Update the README or the relevant file under `docs/` when you change user-facing behaviour, configuration or environment variables.
+3. Add an entry under `[Unreleased]` in `CHANGELOG.md` for user-visible changes.
+4. A maintainer reviews and merges the PR.
 
 ## Coding Standards
 
@@ -99,7 +99,7 @@ When requesting a feature, please include:
 ## Areas for Contribution
 
 ### Provider Support
-- Add support for new AI providers (Azure, Google AI, Cohere, etc.)
+- Add support for new AI providers
 - Improve existing provider integrations
 - Add provider-specific features
 
@@ -131,8 +131,7 @@ When requesting a feature, please include:
 
 If you have any questions about contributing, feel free to:
 
-1. Open an issue on GitHub
-2. Contact the maintainers
-3. Join our community discussions (if applicable)
+1. Open an issue on [GitHub](https://github.com/goodput-dev/ultrallm/issues)
+2. See [ROADMAP.md](ROADMAP.md) for planned work you can pick up
 
 Thank you for your interest in contributing to UltraLLM!
