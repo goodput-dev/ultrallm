@@ -51,7 +51,7 @@ cargo build --release
 - `src/enterprise/`, `LICENSE`, `LICENSE-BSL`, `LICENSING.md` and `deny.toml`: maintainer changes only.
 - `Cargo.lock`, `ui/package-lock.json`, `ultrallm-node/package-lock.json`, `ultrallm-python/uv.lock`: only when your change needs a dependency change.
 - README claims and positioning: open an issue instead of editing them.
-- Security problems: do not open a public issue or PR; follow `SECURITY.md`.
+- Security problems: never open a public issue or PR. Report them privately from the repository's **Security** tab, then **Report a vulnerability**.
 
 ## Picking work
 
