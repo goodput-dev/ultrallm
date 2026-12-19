@@ -23,7 +23,7 @@ pub mod tags;
 
 pub use deployments::{DeploymentLoad, DeploymentTracker, ErrorKind};
 pub use health::{HealthChecker, ProviderHealth};
-pub use semantic::{IntentReference, SemanticRoutingConfig, SemanticRoutingStrategy};
+pub use semantic::{AutoRouter, AutoRouters, MatchMethod, RouteMatch};
 pub use strategy::{
     ComplexityLevel, ExtendedRouteContext, Intent, IntentClassification, RoutingStrategy,
 };
@@ -34,6 +34,10 @@ pub struct RouteOptions {
     /// Request tags (body `tags` / `metadata.tags`, `x-litellm-tags` / `x-ultrallm-tags`),
     /// applied when `router_settings.enable_tag_filtering` is on (see [`tags`]).
     pub tags: Vec<String>,
+    /// Fallback model groups for this request (an auto-router route's pool after its
+    /// first model). Tried in order on 429s, timeouts and 5xx, before the requested
+    /// group's own configured `fallbacks`.
+    pub fallbacks: Vec<String>,
 }
 
 /// Router for handling model selection and request routing
@@ -141,6 +145,12 @@ impl ModelRouter {
         cost_service: Option<Arc<CostService>>,
         provider_registry: Option<Arc<ProviderRegistry>>,
     ) -> Self {
+        // Auto-router entries are resolved before routing (see `semantic`); they are not
+        // deployments.
+        let models: Vec<ModelConfig> = models
+            .into_iter()
+            .filter(|m| !semantic::is_auto_router(m))
+            .collect();
         // LiteLLM's default strategy is simple-shuffle.
         let strategy_name = settings
             .routing_strategy
@@ -431,14 +441,23 @@ impl ModelRouter {
         Duration::from_secs_f64(base * 2f64.powi(retry.saturating_sub(1) as i32)).min(max)
     }
 
-    /// Fallback model groups for an error, in order.
-    fn fallbacks_for(&self, group: &str, kind: ErrorKind) -> Vec<String> {
+    /// Fallback model groups for an error, in order. `extra` (the request's own
+    /// fallbacks) come first for errors that use the general `fallbacks` list.
+    fn fallbacks_for(&self, group: &str, kind: ErrorKind, extra: &[String]) -> Vec<String> {
         let list = match kind {
             ErrorKind::ContextWindowExceeded => self.context_window_fallbacks.get(group).cloned(),
             ErrorKind::ContentPolicyViolation => self.content_policy_fallbacks.get(group).cloned(),
             // The same request would be refused by any model.
             ErrorKind::BadRequest => None,
-            _ => Some(self.get_fallback_chain(group)),
+            _ => {
+                let mut chain = extra.to_vec();
+                for m in self.get_fallback_chain(group) {
+                    if !chain.contains(&m) {
+                        chain.push(m);
+                    }
+                }
+                Some(chain)
+            }
         };
         let max = self.settings.max_fallbacks.unwrap_or(DEFAULT_MAX_FALLBACKS);
         list.unwrap_or_default()
@@ -607,7 +626,7 @@ impl ModelRouter {
 
             // Fallbacks are taken from the original model's lists, in order.
             if fallback_list.is_none() {
-                let list = self.fallbacks_for(&original_group, kind);
+                let list = self.fallbacks_for(&original_group, kind, &options.fallbacks);
                 if !list.is_empty() {
                     tracing::info!(
                         "Model '{}' failed ({:?}); trying fallbacks {:?}",
@@ -1143,6 +1162,44 @@ mod tests {
         assert_eq!(provider, "openai");
         assert_eq!(route.model_group, "gpt");
         assert_eq!(route.attempted_fallbacks, 1);
+    }
+
+    #[tokio::test]
+    async fn request_fallbacks_come_before_configured_ones() {
+        let r = router(
+            vec![
+                deployment("claude", "anthropic/claude-sonnet-4-5", "a"),
+                deployment("gpt", "openai/gpt-4o", "b"),
+                deployment("mistral", "mistral/mistral-large", "c"),
+            ],
+            RouterSettings {
+                num_retries: Some(0),
+                fallbacks: Some(HashMap::from([("claude".into(), vec!["gpt".into()])])),
+                ..fast_retries()
+            },
+        );
+        let options = RouteOptions {
+            fallbacks: vec!["mistral".into()],
+            ..Default::default()
+        };
+        let tried = std::sync::Mutex::new(Vec::new());
+        let (_, route) = r
+            .execute_with_options("claude", None, &options, |p| {
+                let name = p.get_provider_name().to_string();
+                tried.lock().unwrap().push(name.clone());
+                async move {
+                    if name == "openai" {
+                        Ok(())
+                    } else {
+                        Err(api_error(503, "overloaded"))
+                    }
+                }
+            })
+            .await
+            .expect("second fallback succeeds");
+        assert_eq!(*tried.lock().unwrap(), ["anthropic", "mistral", "openai"]);
+        assert_eq!(route.model_group, "gpt");
+        assert_eq!(route.attempted_fallbacks, 2);
     }
 
     #[tokio::test]

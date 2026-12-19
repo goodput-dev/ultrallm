@@ -107,6 +107,10 @@ pub struct RequestContext {
     // === Routing ===
     /// Per-request routing inputs (request tags, ...), passed to the router.
     pub route_options: crate::proxy::router::RouteOptions,
+    /// Request `metadata` (for auto-router conditions).
+    pub metadata: HashMap<String, Value>,
+    /// The auto-router's decision, when the request named a router alias.
+    pub route_match: Option<crate::proxy::router::RouteMatch>,
 }
 
 impl RequestContext {
@@ -177,6 +181,8 @@ impl RequestContext {
             created_at: Utc::now(),
             endpoint: "/v1/chat/completions",
             route_options: Default::default(),
+            metadata: HashMap::new(),
+            route_match: None,
         }
     }
 

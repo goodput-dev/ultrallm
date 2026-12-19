@@ -53,16 +53,17 @@ pub async fn chat_completions_integrated(
 
     // Extract fields to avoid borrow issues
     // Use get_model() to apply default model from config if not specified
-    let model_name = request.get_model(&state);
+    let mut model_name = request.get_model(&state);
     let mut messages = request.messages.clone();
     let requested_guardrails = crate::proxy::guardrails::manager::requested_guardrails(
         &serde_json::json!({"guardrails": request.guardrails, "metadata": request.metadata}),
     );
-    let route_options = crate::proxy::router::RouteOptions {
+    let mut route_options = crate::proxy::router::RouteOptions {
         tags: crate::proxy::router::tags::request_tags(
             &headers,
             &serde_json::json!({"tags": request.extra.get("tags"), "metadata": request.metadata}),
         ),
+        ..Default::default()
     };
 
     // 1. AUTHENTICATION
@@ -114,6 +115,18 @@ pub async fn chat_completions_integrated(
             "Chat completions permission required",
         );
     }
+
+    // 2.2 AUTO-ROUTING: a router alias becomes the matched route's model.
+    let route_match = crate::proxy::pipeline::stages::resolve_auto_route(
+        &state,
+        &mut model_name,
+        &mut route_options,
+        &messages,
+        &params,
+        &request.metadata.clone().unwrap_or_default(),
+        Some(&user_context),
+    )
+    .await;
 
     // 2.5 INPUT GUARDRAILS (pre_call: block or mask the messages sent upstream;
     // during_call: started now, awaited before anything is returned)
@@ -369,7 +382,10 @@ pub async fn chat_completions_integrated(
         model: model_name.clone(),
         provider: String::new(), // Will be set after routing
         start_time: chrono::Utc::now().timestamp_millis(),
-        metadata: std::collections::HashMap::new(),
+        metadata: route_match
+            .as_ref()
+            .map(crate::proxy::router::RouteMatch::callback_metadata)
+            .unwrap_or_default(),
         tags: route_options.tags.clone(),
     };
 
@@ -489,6 +505,10 @@ pub async fn chat_completions_integrated(
                         if let Some(lookup) = &cache_lookup {
                             set_cache_key_header(&mut sse_response, &lookup.key);
                         }
+                        crate::proxy::pipeline::stages::add_route_headers(
+                            &mut sse_response,
+                            route_match.as_ref(),
+                        );
                         trigger_webhook(
                             &state,
                             WebhookEvent::StreamingStarted,
@@ -530,6 +550,7 @@ pub async fn chat_completions_integrated(
                                 .with_deployment(Some(route_result.deployment_id.clone()));
                         event.request_id = request_id.to_string();
                         event.tags = route_options.tags.clone();
+                        event.route = route_match.clone();
                         event.provider = Some(provider_name.clone());
                         event.start_time = SystemTime::now()
                             .checked_sub(start_time.elapsed())
@@ -578,6 +599,7 @@ pub async fn chat_completions_integrated(
                             .with_params(&params);
                     event.request_id = request_id.to_string();
                     event.tags = route_options.tags.clone();
+                    event.route = route_match.clone();
                     event.stream = true;
                     event.start_time = SystemTime::now()
                         .checked_sub(start_time.elapsed())
@@ -842,7 +864,9 @@ pub async fn chat_completions_integrated(
             )
             .await;
 
-            (StatusCode::OK, Json(response)).into_response()
+            let mut resp = (StatusCode::OK, Json(response)).into_response();
+            crate::proxy::pipeline::stages::add_route_headers(&mut resp, route_match.as_ref());
+            resp
         }
         Err(err) => {
             let error_message = err.to_string();

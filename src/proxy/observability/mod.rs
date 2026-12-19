@@ -95,6 +95,8 @@ pub struct RequestEvent {
     pub request_params: HashMap<String, Value>,
     /// Request tags (body `tags` / `metadata.tags`, tag headers).
     pub tags: Vec<String>,
+    /// The auto-router's decision, when the request named a router alias.
+    pub route: Option<crate::proxy::router::RouteMatch>,
 }
 
 impl RequestEvent {
@@ -129,6 +131,7 @@ impl RequestEvent {
             output: None,
             request_params: HashMap::new(),
             tags: Vec::new(),
+            route: None,
         }
     }
 

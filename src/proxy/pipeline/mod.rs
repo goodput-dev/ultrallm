@@ -265,6 +265,7 @@ impl PipelineBuilder {
         RequestPipeline::new()
             .add_stage(Arc::new(AuthStage))
             .add_stage(Arc::new(AuthorizationStage))
+            .add_stage(Arc::new(AutoRouteStage))
             .add_stage(Arc::new(InputGuardrailStage))
             // Budgets are checked before the cache, so a caller over budget is refused
             // even when the answer is cached (as in LiteLLM).

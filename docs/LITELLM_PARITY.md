@@ -100,6 +100,7 @@ documented wire format, and the main ones also against a real
 | `order` (deployment priority) | missing | present | Lowest `order` among available deployments |
 | `model_group_alias` | partial | present | String and `{model, hidden}` forms; hidden aliases are left out of `/v1/models` |
 | Wildcard deployments (`model_name: "*"`, `openai/*`) | missing | present | The matched part replaces `*` in `litellm_params.model` |
+| Semantic auto-router (`model: auto_router/<name>`) | missing | present | LiteLLM's [semantic auto-router](https://docs.litellm.ai/docs/proxy/auto_routing_semantic) (read 2026-12-19; LiteLLM now marks it deprecated in favour of its complexity router). Keys: `auto_router_config_path` or inline `auto_router_config`, `auto_router_default_model`, `auto_router_embedding_model`, `auto_router_max_input_chars`; routes with `name`, `description`, `utterances`, `score_threshold`. ultrallm adds an ordered `models` pool per route (primary, then fallbacks), `when` metadata conditions, and the `x-ultrallm-route*` headers. `encoder_type`/`encoder_name` are ignored: embeddings always come from `auto_router_embedding_model` |
 | `max_parallel_requests` (per deployment) | missing | missing | Per key and team: see below |
 | Team-based routing **[ENT]** | missing | missing | |
 
@@ -223,5 +224,6 @@ documented wire format, and the main ones also against a real
 
 LiteLLM features with no planned ultrallm equivalent: fleet and data-plane control,
 Skills Hub, Claude Code plugin marketplace, AI Hub, the policy engine, artifacts, workflows,
-memory, evals, CloudZero and Vantage cost exports, projects **[ENT]**, and LiteLLM's own
-auto/complexity router (Goodput's routing lives in route-switch).
+memory, evals, CloudZero and Vantage cost exports, projects **[ENT]**, and LiteLLM's
+complexity router (`auto_router/complexity_router`). Its older semantic auto-router is
+supported (see Routing).

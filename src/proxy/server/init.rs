@@ -67,6 +67,30 @@ impl ProxyServer {
             Some(cost_service.clone()),
         ));
 
+        // Semantic auto-routers embed through the router, with its retries and fallbacks.
+        let auto_routers = {
+            let router = router.clone();
+            Arc::new(
+                crate::proxy::router::AutoRouters::from_model_list(&config.model_list, |model| {
+                    Arc::new(crate::proxy::cache::semantic_store::RouterEmbedder::new(
+                        router.clone(),
+                        model.to_string(),
+                    ))
+                })
+                .context("invalid auto-router (`auto_router/...`) configuration")?,
+            )
+        };
+        for alias in auto_routers.aliases() {
+            let auto = auto_routers.get(alias).expect("listed");
+            for model in auto.target_models() {
+                if !router.has_model(&model) {
+                    tracing::warn!(
+                        "Auto-router '{alias}' sends to '{model}', which is not in model_list"
+                    );
+                }
+            }
+        }
+
         // Initialize plugin manager
         let plugin_manager = Arc::new(plugins::PluginManager::new());
 
@@ -243,6 +267,7 @@ impl ProxyServer {
             rate_limiter,
             webhook_manager,
             router,
+            auto_routers,
             plugin_manager,
             feedback_service,
             guardrail_manager,
