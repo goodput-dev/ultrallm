@@ -216,3 +216,38 @@ async fn auto_router_matches_routes_by_embedding_similarity() {
         "{models}"
     );
 }
+
+/// `examples/auto_router_config.yaml` parses, and its auto-router builds and only sends
+/// to models it lists.
+#[test]
+fn the_example_config_builds() {
+    std::env::set_var(
+        "ULTRALLM_MASTER_KEY",
+        random_secret("sk-example-master-key"),
+    );
+    let yaml = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/examples/auto_router_config.yaml"
+    ))
+    .unwrap();
+    let config = ultrallm::proxy::config::ProxyConfig::from_yaml(&yaml).expect("valid config");
+    let routers = ultrallm::proxy::router::AutoRouters::from_model_list(&config.model_list, |_| {
+        std::sync::Arc::new(ultrallm::proxy::cache::semantic::SimpleEmbeddingProvider::new(8))
+    })
+    .expect("auto-router builds");
+    let auto = routers.get("auto").expect("the `auto` alias");
+    let names: Vec<&str> = config
+        .model_list
+        .iter()
+        .map(|m| m.model_name.as_str())
+        .collect();
+    for model in auto.target_models() {
+        assert!(
+            names.contains(&model.as_str()),
+            "{model} is not in model_list"
+        );
+    }
+    let router = config.router_settings.as_ref().unwrap();
+    assert_eq!(router.enable_tag_filtering, Some(true));
+    assert!(router.session_affinity.as_ref().unwrap().route_on_user_only);
+}
