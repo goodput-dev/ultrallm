@@ -198,6 +198,9 @@ fn management_routes(admin_user_id: &str) -> Vec<(Method, &'static str, Option<V
         ),
         (Method::POST, "/user/delete", Some(json!({}))),
         (Method::POST, "/cache/delete", Some(json!({"keys": []}))),
+        (Method::GET, "/cache/ping", None),
+        (Method::GET, "/health/deployments", None),
+        (Method::GET, "/health/services", None),
         (Method::GET, "/v1/feedback", None),
         (
             Method::GET,
@@ -278,6 +281,30 @@ async fn admin_credentials_can_use_compat_routes() {
         .send(Method::GET, "/v1/feedback", Some(&srv.master_key), None)
         .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn detailed_health_routes_answer_admins_and_probes_stay_public() {
+    let srv = TestServer::start().await;
+    for path in ["/health/deployments", "/health/services", "/cache/ping"] {
+        let (status, body) = srv
+            .send(Method::GET, path, Some(&srv.master_key), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "GET {path} as admin: {body}");
+    }
+    for path in [
+        "/health",
+        "/ready",
+        "/health/readiness",
+        "/health/liveliness",
+    ] {
+        let (status, body) = srv.send(Method::GET, path, None, None).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "GET {path} without credentials: {body}"
+        );
+    }
 }
 
 #[tokio::test]

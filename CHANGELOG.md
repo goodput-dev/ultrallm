@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Health:** `GET /health/deployments`, `/health/services` and `/cache/ping` need admin
+  credentials, as LiteLLM's `/health` does. They name deployments (whose ids can include
+  internal `api_base` hosts), backend errors and cache state. `/health`, `/ready`,
+  `/health/readiness` and `/health/liveliness` stay open for probes (#64).
+
+### Fixed
+- **Health:** `/health/deployments` reports a deployment in router cooldown as unhealthy,
+  with `in_cooldown` and `cooldown_remaining_secs` (#64).
+
 ## [0.2.1] - 2026-12-13
 
 ### Fixed
