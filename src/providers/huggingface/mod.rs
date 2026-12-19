@@ -80,15 +80,12 @@ impl HuggingFaceProvider {
                             generated_responses.push(content.clone());
                         }
                     }
-                    "system" => {
-                        // For system messages, prepend to the first user message
-                        if i == 0 && !request.messages.is_empty() {
-                            // Add system context to conversation
-                            user_inputs.insert(
-                                0,
-                                format!("System: {}", message.content.as_deref().unwrap_or("")),
-                            );
-                        }
+                    // A leading system message is prepended to the user inputs.
+                    "system" if i == 0 => {
+                        user_inputs.insert(
+                            0,
+                            format!("System: {}", message.content.as_deref().unwrap_or("")),
+                        );
                     }
                     _ => {}
                 }
