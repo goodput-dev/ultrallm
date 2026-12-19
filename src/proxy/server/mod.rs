@@ -32,6 +32,7 @@ pub struct ProxyServer {
     rate_limiter: RateLimiter,
     webhook_manager: Arc<WebhookManager>,
     router: Arc<ModelRouter>,
+    auto_routers: Arc<super::router::AutoRouters>,
     plugin_manager: Arc<plugins::PluginManager>,
     feedback_service: Arc<FeedbackService>,
     guardrail_manager: Arc<GuardrailManager>,
@@ -53,6 +54,8 @@ pub struct CoreServices {
 #[derive(Clone)]
 pub struct RoutingServices {
     pub router: Arc<ModelRouter>,
+    /// Semantic auto-routers (`model_list` entries with `model: auto_router/...`), by alias.
+    pub auto_routers: Arc<super::router::AutoRouters>,
     pub rate_limiter: RateLimiter,
 }
 

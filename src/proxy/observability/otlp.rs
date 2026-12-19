@@ -398,6 +398,26 @@ pub fn span_from_event(ev: &RequestEvent) -> SpanData {
     if ev.cache_hit {
         s("ultrallm.cache_hit", AttrValue::Bool(true));
     }
+    if !ev.tags.is_empty() {
+        s(
+            "ultrallm.request.tags",
+            AttrValue::StrArray(ev.tags.clone()),
+        );
+    }
+    if let Some(route) = &ev.route {
+        s("ultrallm.router", AttrValue::Str(route.router.clone()));
+        s(
+            "ultrallm.route.name",
+            AttrValue::Str(route.route_name().to_string()),
+        );
+        s(
+            "ultrallm.route.method",
+            AttrValue::Str(route.method.as_str().to_string()),
+        );
+        if let Some(score) = route.score {
+            s("ultrallm.route.score", AttrValue::Double(f64::from(score)));
+        }
+    }
     let failed = ev.is_failure();
     if failed {
         s("error.type", AttrValue::Str(ev.error_type()));
@@ -761,6 +781,49 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn span_carries_tags_and_the_matched_route() {
+        use crate::proxy::router::{MatchMethod, RouteMatch};
+        let mut ev = RequestEvent::new(
+            crate::proxy::observability::Operation::Chat,
+            "/v1/chat/completions",
+            "coder",
+        );
+        ev.tags = vec!["team-a".into()];
+        ev.route = Some(RouteMatch {
+            router: "auto".into(),
+            route: Some("coding".into()),
+            score: Some(0.75),
+            method: MatchMethod::Semantic,
+            models: vec!["coder".into()],
+            reason: None,
+        });
+        let span = span_from_event(&ev);
+        let attr = |k: &str| {
+            span.attributes
+                .iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| format!("{v:?}"))
+        };
+        assert_eq!(attr("ultrallm.router").as_deref(), Some("Str(\"auto\")"));
+        assert_eq!(
+            attr("ultrallm.route.name").as_deref(),
+            Some("Str(\"coding\")")
+        );
+        assert_eq!(
+            attr("ultrallm.route.method").as_deref(),
+            Some("Str(\"semantic\")")
+        );
+        assert_eq!(
+            attr("ultrallm.route.score").as_deref(),
+            Some("Double(0.75)")
+        );
+        assert_eq!(
+            attr("ultrallm.request.tags").as_deref(),
+            Some("StrArray([\"team-a\"])")
+        );
     }
 
     #[test]

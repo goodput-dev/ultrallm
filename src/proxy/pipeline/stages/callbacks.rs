@@ -2,7 +2,6 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::proxy::callbacks::{
@@ -44,8 +43,12 @@ impl PipelineStage for CallbackStartStage {
             model: ctx.model_name.clone(),
             provider: String::new(), // Will be set after routing
             start_time: chrono::Utc::now().timestamp_millis(),
-            metadata: HashMap::new(),
-            tags: vec![],
+            metadata: ctx
+                .route_match
+                .as_ref()
+                .map(crate::proxy::router::RouteMatch::callback_metadata)
+                .unwrap_or_default(),
+            tags: ctx.route_options.tags.clone(),
         };
 
         let callback_request_data = CallbackRequestData {

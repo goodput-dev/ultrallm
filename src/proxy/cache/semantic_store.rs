@@ -204,6 +204,48 @@ impl EmbeddingProvider for RouterEmbedder {
         first_embedding(&response)
     }
 
+    /// One embeddings request for all `texts`.
+    async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Embedding>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let input = json!(texts);
+        let call = self
+            .router
+            .execute_with_retries(&self.model, None, |provider| {
+                let input = input.clone();
+                async move { provider.embedding(input, HashMap::new()).await }
+            });
+        let (response, _route) = tokio::time::timeout(self.timeout, call)
+            .await
+            .map_err(|_| anyhow!("embedding request to {} timed out", self.model))?
+            .with_context(|| format!("embedding request to {} failed", self.model))?;
+        let mut rows: Vec<(usize, Embedding)> = Vec::with_capacity(texts.len());
+        for (pos, item) in response
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("embeddings response has no data array"))?
+            .iter()
+            .enumerate()
+        {
+            let index = item
+                .get("index")
+                .and_then(Value::as_u64)
+                .map(|i| i as usize)
+                .unwrap_or(pos);
+            rows.push((index, first_embedding(&json!({"data": [item]}))?));
+        }
+        rows.sort_by_key(|(i, _)| *i);
+        if rows.len() != texts.len() {
+            return Err(anyhow!(
+                "embeddings response has {} vectors for {} inputs",
+                rows.len(),
+                texts.len()
+            ));
+        }
+        Ok(rows.into_iter().map(|(_, e)| e).collect())
+    }
+
     fn dimension(&self) -> usize {
         0
     }
