@@ -45,7 +45,7 @@ impl PipelineStage for CallbackStartStage {
             provider: String::new(), // Will be set after routing
             start_time: chrono::Utc::now().timestamp_millis(),
             metadata: HashMap::new(),
-            tags: vec![],
+            tags: ctx.route_options.tags.clone(),
         };
 
         let callback_request_data = CallbackRequestData {

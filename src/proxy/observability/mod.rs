@@ -93,6 +93,8 @@ pub struct RequestEvent {
     pub output: Option<Value>,
     /// Sampling parameters (temperature, top_p, max_tokens, ...).
     pub request_params: HashMap<String, Value>,
+    /// Request tags (body `tags` / `metadata.tags`, tag headers).
+    pub tags: Vec<String>,
 }
 
 impl RequestEvent {
@@ -126,6 +128,7 @@ impl RequestEvent {
             input: None,
             output: None,
             request_params: HashMap::new(),
+            tags: Vec::new(),
         }
     }
 

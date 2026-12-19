@@ -398,6 +398,12 @@ pub fn span_from_event(ev: &RequestEvent) -> SpanData {
     if ev.cache_hit {
         s("ultrallm.cache_hit", AttrValue::Bool(true));
     }
+    if !ev.tags.is_empty() {
+        s(
+            "ultrallm.request.tags",
+            AttrValue::StrArray(ev.tags.clone()),
+        );
+    }
     let failed = ev.is_failure();
     if failed {
         s("error.type", AttrValue::Str(ev.error_type()));

@@ -37,16 +37,21 @@ impl PipelineStage for ProviderExecuteStage {
         // Execute request with retries and fallbacks via router
         let result = state
             .router
-            .execute_with_retries(&model_name, Some(estimated_input_tokens), |provider| {
-                let msgs = messages.clone();
-                let prms = params.clone();
-                let provider_name = provider.get_provider_name().to_string();
-                state
-                    .observability
-                    .observe_attempt(&model_name, &provider_name, async move {
-                        provider.chat_completion(msgs, prms).await
-                    })
-            })
+            .execute_with_options(
+                &model_name,
+                Some(estimated_input_tokens),
+                &ctx.route_options,
+                |provider| {
+                    let msgs = messages.clone();
+                    let prms = params.clone();
+                    let provider_name = provider.get_provider_name().to_string();
+                    state
+                        .observability
+                        .observe_attempt(&model_name, &provider_name, async move {
+                            provider.chat_completion(msgs, prms).await
+                        })
+                },
+            )
             .await;
 
         match result {

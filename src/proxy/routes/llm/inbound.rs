@@ -166,6 +166,7 @@ async fn handle(
     ctx.endpoint = inbound.endpoint();
     // Per-request guardrail selection (`guardrails` or `metadata.guardrails`), as on chat.
     ctx.requested_guardrails = crate::proxy::guardrails::manager::requested_guardrails(&parsed);
+    ctx.route_options.tags = crate::proxy::router::tags::request_tags(&ctx.headers, &parsed);
 
     if stream {
         return stream_response(state, ctx, inbound, model).await;
@@ -298,9 +299,10 @@ async fn stream_response(
     let params = ctx.params.clone();
     let attempt = state
         .router
-        .execute_with_retries(
+        .execute_with_options(
             &ctx.model_name,
             Some(ctx.estimated_input_tokens),
+            &ctx.route_options,
             |provider| open_stream(provider, messages.clone(), params.clone()),
         )
         .await;
