@@ -242,6 +242,10 @@ pub struct DeploymentHealth {
     pub avg_latency_ms: f64,
     /// Circuit breaker state
     pub circuit_state: String,
+    /// Whether the router is skipping this deployment because it is cooling down
+    pub in_cooldown: bool,
+    /// Seconds left in the cooldown, when cooling down
+    pub cooldown_remaining_secs: Option<u64>,
     /// Last error message if any
     pub last_error: Option<String>,
 }
@@ -295,23 +299,8 @@ pub async fn deployments_health(State(state): State<AppState>) -> Json<Deploymen
     let deployments: Vec<DeploymentHealth> = all_stats
         .into_iter()
         .map(|(id, health)| {
-            let circuit_state = match health.circuit_state {
-                CircuitState::Closed => "closed".to_string(),
-                CircuitState::Open(_) => "open".to_string(),
-                CircuitState::HalfOpen => "half_open".to_string(),
-            };
-
-            DeploymentHealth {
-                deployment_id: id,
-                is_healthy: health.is_healthy,
-                total_requests: health.total_requests,
-                successful_requests: health.successful_requests,
-                failed_requests: health.failed_requests,
-                success_rate: health.success_rate,
-                avg_latency_ms: health.avg_latency_ms,
-                circuit_state,
-                last_error: health.last_error,
-            }
+            let cooldown = state.router.cooldown_remaining(&id);
+            deployment_health(id, health, cooldown)
         })
         .collect();
 
@@ -322,6 +311,34 @@ pub async fn deployments_health(State(state): State<AppState>) -> Json<Deploymen
         deployments,
         timestamp: chrono::Utc::now(),
     })
+}
+
+/// One deployment's entry in `/health/deployments`. A deployment the router has put in
+/// cooldown is reported unhealthy: requests are not being routed to it.
+fn deployment_health(
+    id: String,
+    health: crate::proxy::router::health::ProviderHealth,
+    cooldown: Option<std::time::Duration>,
+) -> DeploymentHealth {
+    let circuit_state = match health.circuit_state {
+        CircuitState::Closed => "closed".to_string(),
+        CircuitState::Open(_) => "open".to_string(),
+        CircuitState::HalfOpen => "half_open".to_string(),
+    };
+    DeploymentHealth {
+        deployment_id: id,
+        is_healthy: health.is_healthy && cooldown.is_none(),
+        total_requests: health.total_requests,
+        successful_requests: health.successful_requests,
+        failed_requests: health.failed_requests,
+        success_rate: health.success_rate,
+        avg_latency_ms: health.avg_latency_ms,
+        circuit_state,
+        in_cooldown: cooldown.is_some(),
+        // Round up so a cooldown with time left never reads as 0.
+        cooldown_remaining_secs: cooldown.map(|d| d.as_millis().div_ceil(1000) as u64),
+        last_error: health.last_error,
+    }
 }
 
 #[cfg(test)]
@@ -343,5 +360,51 @@ mod uptime_tests {
         let a = uptime_seconds();
         let b = uptime_seconds();
         assert!(b >= a);
+    }
+}
+
+#[cfg(test)]
+mod deployment_health_tests {
+    use super::*;
+    use crate::proxy::router::health::ProviderHealth;
+    use std::time::Duration;
+
+    fn healthy(id: &str) -> ProviderHealth {
+        ProviderHealth {
+            deployment_id: id.to_string(),
+            is_healthy: true,
+            total_requests: 3,
+            successful_requests: 2,
+            failed_requests: 1,
+            success_rate: 2.0 / 3.0,
+            avg_latency_ms: 12.0,
+            circuit_state: CircuitState::Closed,
+            last_updated: Instant::now(),
+            last_error: Some("429".to_string()),
+        }
+    }
+
+    #[test]
+    fn cooldown_marks_a_closed_deployment_unhealthy() {
+        let d = deployment_health("d".into(), healthy("d"), Some(Duration::from_millis(4_200)));
+        assert!(!d.is_healthy);
+        assert!(d.in_cooldown);
+        assert_eq!(d.cooldown_remaining_secs, Some(5));
+        assert_eq!(d.circuit_state, "closed");
+    }
+
+    #[test]
+    fn no_cooldown_keeps_the_health_checker_view() {
+        let d = deployment_health("d".into(), healthy("d"), None);
+        assert!(d.is_healthy);
+        assert!(!d.in_cooldown);
+        assert_eq!(d.cooldown_remaining_secs, None);
+
+        let mut open = healthy("d");
+        open.is_healthy = false;
+        open.circuit_state = CircuitState::Open(Instant::now());
+        let d = deployment_health("d".into(), open, None);
+        assert!(!d.is_healthy);
+        assert_eq!(d.circuit_state, "open");
     }
 }

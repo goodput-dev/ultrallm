@@ -93,7 +93,9 @@ success rate below 50%. Open deployments are skipped; if every deployment of a m
 unhealthy, the strategy chooses among all of them. After `router_settings.cooldown_time`
 seconds (default 30) the circuit moves to half-open.
 
-Health data is in memory, per instance, and visible at `GET /health/deployments`.
+Health data is in memory, per instance, and visible at `GET /health/deployments` (admin
+credentials). A deployment the router has put in cooldown shows `is_healthy: false`,
+`in_cooldown: true` and `cooldown_remaining_secs`.
 
 Limitations:
 

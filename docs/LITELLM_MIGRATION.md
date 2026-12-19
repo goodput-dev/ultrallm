@@ -138,8 +138,9 @@ credentials, and return `401` without credentials and `403` for non-admin keys.
 | `/openai/*`, `/anthropic/*`, `/gemini/*`, `/cohere/*`, `/mistral/*` | Provider pass-through (see [PASS_THROUGH.md](PASS_THROUGH.md)) |
 | `GET /model/info`, `/v1/model/info`, `/model_group/info` | Supported; credentials redacted |
 | `GET /guardrails/list` | Supported |
-| `GET /health/liveliness`, `/health/readiness`, `/health/services`, `/health/deployments` | Supported |
-| `GET /cache/ping` | Supported |
+| `GET /health/liveliness`, `/health/readiness` | Supported; no credentials needed |
+| `GET /health/services`, `/health/deployments` | Admin only |
+| `GET /cache/ping` | Admin only |
 | `POST /cache/delete` | Admin only (see [CACHING](CACHING.md)) |
 | `/key/generate`, `/key/update`, `/key/delete`, `/key/info`, `/key/list`, `/key/block`, `/key/unblock` | LiteLLM bodies and responses. `user_id` may be an ultrallm user id, an email or a username; a user is created when none matches |
 | `/team/new`, `/team/update`, `/team/delete`, `/team/info`, `/team/list`, `/team/member_add`, `/team/member_delete`, `/team/block`, `/team/unblock` | LiteLLM bodies. Ids are UUIDs chosen by ultrallm (a `team_id` in `/team/new` is ignored); teams without `organization_id` are put in a `default` organisation |
