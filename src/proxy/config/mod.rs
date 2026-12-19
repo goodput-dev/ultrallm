@@ -24,7 +24,7 @@ pub use features::{
 };
 pub use model::{
     AllowedFailsPolicy, EmbeddingConfigYaml, HybridEmbeddingConfigYaml, LiteLLMParams, ModelConfig,
-    ModelInfo, RetryPolicy, RouterSettings, SemanticRoutingConfigYaml,
+    ModelInfo, RetryPolicy, RouterSettings, SemanticRoutingConfigYaml, SessionAffinitySettings,
 };
 pub use security::{AuditConfig, SecurityConfig};
 pub use server::{ServerConfig, SslConfig};
@@ -621,6 +621,7 @@ impl ProxyConfig {
                 caching_groups: None,
                 client_ttl: None,
                 semantic_routing: None,
+                session_affinity: None,
             }),
             guardrails: None,
             callbacks: None,

@@ -15,6 +15,7 @@ use crate::providers::ProviderTrait;
 use crate::proxy::config::{ModelConfig, RouterSettings};
 use crate::proxy::cost::CostService;
 
+pub mod affinity;
 pub mod deployments;
 pub mod health;
 pub mod semantic;
@@ -38,6 +39,34 @@ pub struct RouteOptions {
     /// first model). Tried in order on 429s, timeouts and 5xx, before the requested
     /// group's own configured `fallbacks`.
     pub fallbacks: Vec<String>,
+    /// The auto-router's decision, kept with a session pin.
+    pub route: Option<RouteMatch>,
+    /// The request's session, when it sent `X-Model-Affinity` / `X-Session-Id` (see
+    /// [`affinity`]). A successful request pins the deployment that served it.
+    pub session: Option<affinity::Session>,
+}
+
+/// Callback metadata describing the routing decision: the auto-router's
+/// (`ultrallm_route`, ...) and session affinity's (`ultrallm_affinity`).
+pub fn callback_metadata(
+    matched: Option<&RouteMatch>,
+    options: &RouteOptions,
+) -> HashMap<String, serde_json::Value> {
+    let mut m = matched
+        .map(RouteMatch::callback_metadata)
+        .unwrap_or_default();
+    if let Some(a) = options.affinity() {
+        m.insert("ultrallm_affinity".to_string(), serde_json::Value::from(a));
+    }
+    m
+}
+
+impl RouteOptions {
+    /// What session affinity did (`pinned`, `new`, `repicked`), if the request named a
+    /// session.
+    pub fn affinity(&self) -> Option<&'static str> {
+        self.session.as_ref().map(|s| s.outcome.as_str())
+    }
 }
 
 /// Router for handling model selection and request routing
@@ -83,6 +112,9 @@ pub struct ModelRouter {
 
     /// Context window fallbacks (when context exceeds limit, try these)
     context_window_fallbacks: HashMap<String, Vec<String>>,
+
+    /// Session pins (`None` when `session_affinity.enabled: false`)
+    affinity: Option<affinity::AffinityStore>,
 }
 
 /// LiteLLM's default `cooldown_time` in seconds.
@@ -202,7 +234,13 @@ impl ModelRouter {
             }
         }
 
+        let affinity_settings = settings.session_affinity.clone().unwrap_or_default();
+        let affinity = affinity_settings
+            .enabled
+            .then(|| affinity::AffinityStore::new(affinity_settings));
+
         Self {
+            affinity,
             models,
             model_index,
             wildcard_indices,
@@ -226,7 +264,7 @@ impl ModelRouter {
         model_name: &str,
         input_tokens: Option<u32>,
     ) -> Result<RouteResult> {
-        self.route_with(model_name, input_tokens, None, &HashSet::new())
+        self.route_with(model_name, input_tokens, None, &HashSet::new(), None)
             .await
     }
 
@@ -237,8 +275,14 @@ impl ModelRouter {
         input_tokens: Option<u32>,
         request_tags: Option<&[String]>,
     ) -> Result<RouteResult> {
-        self.route_with(model_name, input_tokens, request_tags, &HashSet::new())
-            .await
+        self.route_with(
+            model_name,
+            input_tokens,
+            request_tags,
+            &HashSet::new(),
+            None,
+        )
+        .await
     }
 
     /// Pick a deployment of `model_name`, skipping `exclude` (deployments already tried
@@ -249,6 +293,7 @@ impl ModelRouter {
         input_tokens: Option<u32>,
         request_tags: Option<&[String]>,
         exclude: &HashSet<String>,
+        preferred: Option<&str>,
     ) -> Result<RouteResult> {
         let group = self.resolve_model_alias(model_name);
         let mut candidates = self.find_model_deployments_owned(&group);
@@ -332,7 +377,17 @@ impl ModelRouter {
             None => under_limits,
         };
 
-        let chosen = self.pick(&eligible, &group, input_tokens).await?;
+        // A session's pinned deployment, while it can take the request.
+        let pinned = preferred.and_then(|id| {
+            eligible
+                .iter()
+                .find(|d| Self::deployment_id_of(d) == id)
+                .cloned()
+        });
+        let chosen = match pinned {
+            Some(d) => d,
+            None => self.pick(&eligible, &group, input_tokens).await?,
+        };
         let deployment_id = Self::deployment_id_of(&chosen);
         let provider_config = self.create_provider_config(&chosen);
         let provider = self
@@ -509,6 +564,10 @@ impl ModelRouter {
         Fut: std::future::Future<Output = Result<T>>,
     {
         let request_tags = Some(options.tags.as_slice());
+        let preferred = options
+            .session
+            .as_ref()
+            .and_then(|s| s.preferred_deployment.as_deref());
         let original_group = self.resolve_model_alias(model_name);
         let mut groups: Vec<String> = vec![original_group.clone()];
         let mut fallback_list: Option<Vec<String>> = None;
@@ -527,7 +586,13 @@ impl ModelRouter {
             let mut retries = 0u32;
             let (err, kind) = loop {
                 let mut route = match self
-                    .route_with(&group, input_tokens, request_tags, &exclude)
+                    .route_with(
+                        &group,
+                        input_tokens,
+                        request_tags,
+                        &exclude,
+                        if group_idx == 0 { preferred } else { None },
+                    )
                     .await
                 {
                     Ok(r) => r,
@@ -577,6 +642,7 @@ impl ModelRouter {
                         );
                         route.attempted_retries = total_retries;
                         route.attempted_fallbacks = group_idx as u32;
+                        self.pin_session(options, &route);
                         return Ok((result, route));
                     }
                     Err(e) => {
@@ -644,6 +710,32 @@ impl ModelRouter {
             }
         };
         Err(last_error)
+    }
+
+    /// Pin the request's session to the deployment that served it.
+    fn pin_session(&self, options: &RouteOptions, route: &RouteResult) {
+        let (Some(store), Some(session)) = (&self.affinity, &options.session) else {
+            return;
+        };
+        store.put(
+            &session.key,
+            affinity::Pin {
+                model_group: route.model_group.clone(),
+                deployment_id: route.deployment_id.clone(),
+                fallbacks: options
+                    .fallbacks
+                    .iter()
+                    .filter(|m| **m != route.model_group)
+                    .cloned()
+                    .collect(),
+                route: options.route.clone(),
+            },
+        );
+    }
+
+    /// Session pins, unless `session_affinity.enabled: false`.
+    pub fn affinity(&self) -> Option<&affinity::AffinityStore> {
+        self.affinity.as_ref()
     }
 
     /// Deployments serving `model_name`: exact matches, else the first wildcard
@@ -1200,6 +1292,92 @@ mod tests {
         assert_eq!(*tried.lock().unwrap(), ["anthropic", "mistral", "openai"]);
         assert_eq!(route.model_group, "gpt");
         assert_eq!(route.attempted_fallbacks, 2);
+    }
+
+    #[tokio::test]
+    async fn sessions_stay_on_their_deployment_and_repin_after_a_failure() {
+        let r = router(
+            vec![
+                deployment("gpt", "openai/gpt-4o", "a"),
+                deployment("gpt", "openai/gpt-4o", "b"),
+                deployment("gpt", "openai/gpt-4o", "c"),
+            ],
+            RouterSettings {
+                num_retries: Some(1),
+                ..fast_retries()
+            },
+        );
+        let store = r.affinity().expect("affinity is on by default");
+        let session = |preferred: Option<String>| RouteOptions {
+            session: Some(affinity::Session {
+                key: "k".into(),
+                outcome: affinity::AffinityOutcome::New,
+                preferred_deployment: preferred,
+            }),
+            ..Default::default()
+        };
+
+        // First request: any deployment, then pinned.
+        let (_, first) = r
+            .execute_with_options("gpt", None, &session(None), |_| async { Ok(()) })
+            .await
+            .unwrap();
+        let pinned = store.get("k").unwrap().deployment_id;
+        assert_eq!(pinned, first.deployment_id);
+
+        // Later requests prefer the pin, whatever the strategy would pick.
+        for _ in 0..20 {
+            let (_, route) = r
+                .execute_with_options("gpt", None, &session(Some(pinned.clone())), |_| async {
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert_eq!(route.deployment_id, pinned);
+        }
+
+        // The pinned deployment fails: the retry goes elsewhere and becomes the pin.
+        let attempts = std::sync::Mutex::new(0);
+        let (_, route) = r
+            .execute_with_options("gpt", None, &session(Some(pinned.clone())), |_| {
+                let first_attempt = {
+                    let mut a = attempts.lock().unwrap();
+                    *a += 1;
+                    *a == 1
+                };
+                async move {
+                    if first_attempt {
+                        Err(api_error(503, "pinned deployment down"))
+                    } else {
+                        Ok(())
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert_ne!(route.deployment_id, pinned);
+        assert_eq!(store.get("k").unwrap().deployment_id, route.deployment_id);
+
+        // Requests without a session are not pinned.
+        r.execute_with_retries("gpt", None, |_| async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn session_affinity_can_be_turned_off() {
+        let r = router(
+            vec![deployment("gpt", "openai/gpt-4o", "a")],
+            RouterSettings {
+                session_affinity: Some(crate::proxy::config::SessionAffinitySettings {
+                    enabled: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(r.affinity().is_none());
     }
 
     #[tokio::test]

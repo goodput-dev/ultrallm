@@ -695,6 +695,7 @@ const ROUTER_SETTINGS: &[&str] = &[
     "hidden_model_group_aliases",
     "enable_tag_filtering",
     "tag_filtering_match_any",
+    "session_affinity",
     "health_check_interval",
     "caching_groups",
 ];

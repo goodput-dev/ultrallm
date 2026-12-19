@@ -102,6 +102,7 @@ impl PipelineStage for ProviderExecuteStage {
                 event.request_id = ctx.request_id.to_string();
                 event.tags = ctx.route_options.tags.clone();
                 event.route = ctx.route_match.clone();
+                event.affinity = ctx.route_options.affinity();
                 event.start_time = SystemTime::now()
                     .checked_sub(ctx.start_time.elapsed())
                     .unwrap_or_else(SystemTime::now);

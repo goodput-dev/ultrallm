@@ -404,6 +404,12 @@ pub fn span_from_event(ev: &RequestEvent) -> SpanData {
             AttrValue::StrArray(ev.tags.clone()),
         );
     }
+    if let Some(affinity) = ev.affinity {
+        s(
+            "ultrallm.session.affinity",
+            AttrValue::Str(affinity.to_string()),
+        );
+    }
     if let Some(route) = &ev.route {
         s("ultrallm.router", AttrValue::Str(route.router.clone()));
         s(

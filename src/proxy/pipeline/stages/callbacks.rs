@@ -43,11 +43,10 @@ impl PipelineStage for CallbackStartStage {
             model: ctx.model_name.clone(),
             provider: String::new(), // Will be set after routing
             start_time: chrono::Utc::now().timestamp_millis(),
-            metadata: ctx
-                .route_match
-                .as_ref()
-                .map(crate::proxy::router::RouteMatch::callback_metadata)
-                .unwrap_or_default(),
+            metadata: crate::proxy::router::callback_metadata(
+                ctx.route_match.as_ref(),
+                &ctx.route_options,
+            ),
             tags: ctx.route_options.tags.clone(),
         };
 

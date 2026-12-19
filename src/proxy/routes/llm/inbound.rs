@@ -187,7 +187,7 @@ async fn handle(
                     Json(inbound.answer_from_chat(&response, &model)),
                 )
                     .into_response();
-                add_route_headers(&mut resp, ctx.route_match.as_ref());
+                add_route_headers(&mut resp, ctx.route_match.as_ref(), &ctx.route_options);
                 resp
             }
             None => inbound.error(
@@ -450,10 +450,8 @@ fn translate_stream(
     inbound: Inbound,
     model: &str,
 ) -> Response {
-    let route_headers = ctx
-        .route_match
-        .as_ref()
-        .map(crate::proxy::pipeline::stages::route_headers);
+    let route_headers =
+        crate::proxy::pipeline::stages::route_headers(ctx.route_match.as_ref(), &ctx.route_options);
     let translator = match inbound {
         Inbound::Responses => {
             Translator::Responses(Box::new(formats::responses::ResponsesStream::new(model)))
@@ -509,9 +507,7 @@ fn translate_stream(
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
-    if let Some(route_headers) = route_headers {
-        headers.extend(route_headers);
-    }
+    headers.extend(route_headers);
     response
 }
 

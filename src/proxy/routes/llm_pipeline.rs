@@ -72,6 +72,7 @@ pub async fn chat_completions_pipeline(
                 crate::proxy::pipeline::stages::add_route_headers(
                     &mut resp,
                     ctx.route_match.as_ref(),
+                    &ctx.route_options,
                 );
                 if let Some(value) = ctx
                     .cache_key

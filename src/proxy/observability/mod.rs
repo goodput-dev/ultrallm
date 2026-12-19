@@ -97,6 +97,8 @@ pub struct RequestEvent {
     pub tags: Vec<String>,
     /// The auto-router's decision, when the request named a router alias.
     pub route: Option<crate::proxy::router::RouteMatch>,
+    /// What session affinity did (`pinned`, `new`, `repicked`).
+    pub affinity: Option<&'static str>,
 }
 
 impl RequestEvent {
@@ -132,6 +134,7 @@ impl RequestEvent {
             request_params: HashMap::new(),
             tags: Vec::new(),
             route: None,
+            affinity: None,
         }
     }
 

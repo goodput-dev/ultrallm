@@ -117,10 +117,11 @@ pub async fn chat_completions_integrated(
     }
 
     // 2.2 AUTO-ROUTING: a router alias becomes the matched route's model.
-    let route_match = crate::proxy::pipeline::stages::resolve_auto_route(
+    let route_match = crate::proxy::pipeline::stages::resolve_route(
         &state,
         &mut model_name,
         &mut route_options,
+        &headers,
         &messages,
         &params,
         &request.metadata.clone().unwrap_or_default(),
@@ -382,10 +383,7 @@ pub async fn chat_completions_integrated(
         model: model_name.clone(),
         provider: String::new(), // Will be set after routing
         start_time: chrono::Utc::now().timestamp_millis(),
-        metadata: route_match
-            .as_ref()
-            .map(crate::proxy::router::RouteMatch::callback_metadata)
-            .unwrap_or_default(),
+        metadata: crate::proxy::router::callback_metadata(route_match.as_ref(), &route_options),
         tags: route_options.tags.clone(),
     };
 
@@ -508,6 +506,7 @@ pub async fn chat_completions_integrated(
                         crate::proxy::pipeline::stages::add_route_headers(
                             &mut sse_response,
                             route_match.as_ref(),
+                            &route_options,
                         );
                         trigger_webhook(
                             &state,
@@ -551,6 +550,7 @@ pub async fn chat_completions_integrated(
                         event.request_id = request_id.to_string();
                         event.tags = route_options.tags.clone();
                         event.route = route_match.clone();
+                        event.affinity = route_options.affinity();
                         event.provider = Some(provider_name.clone());
                         event.start_time = SystemTime::now()
                             .checked_sub(start_time.elapsed())
@@ -600,6 +600,7 @@ pub async fn chat_completions_integrated(
                     event.request_id = request_id.to_string();
                     event.tags = route_options.tags.clone();
                     event.route = route_match.clone();
+                    event.affinity = route_options.affinity();
                     event.stream = true;
                     event.start_time = SystemTime::now()
                         .checked_sub(start_time.elapsed())
@@ -865,7 +866,11 @@ pub async fn chat_completions_integrated(
             .await;
 
             let mut resp = (StatusCode::OK, Json(response)).into_response();
-            crate::proxy::pipeline::stages::add_route_headers(&mut resp, route_match.as_ref());
+            crate::proxy::pipeline::stages::add_route_headers(
+                &mut resp,
+                route_match.as_ref(),
+                &route_options,
+            );
             resp
         }
         Err(err) => {
