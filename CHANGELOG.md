@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Semantic auto-routing.** A `model_list` entry with `model: auto_router/<name>` (LiteLLM's
+  semantic auto-router config) turns its `model_name`, for example `auto`, into a router
+  alias. Each request is matched to the route with the most similar utterance, using a
+  configured embedding deployment; requests below the threshold go to
+  `auto_router_default_model`. ultrallm adds ordered `models` pools per route (primary,
+  then fallbacks), `when` metadata conditions (the `ConditionalStrategy`, now selectable
+  from config), and the `x-ultrallm-route`, `x-ultrallm-route-method` and
+  `x-ultrallm-route-score` response headers and matching OTel attributes (#93).
+- **Request tags.** Clients send tags in `tags`, `metadata.tags`, `x-litellm-tags` or
+  `x-ultrallm-tags`. With `enable_tag_filtering` they choose deployments with LiteLLM's
+  semantics: plain, `&required` and `!excluded` tags, the `default` pool, and
+  `tag_filtering_match_any` (#92).
+- **Session affinity.** `X-Model-Affinity` (or `X-Session-Id`) pins a session to the first
+  deployment that served it, for `session_ttl_seconds` since last use. With
+  `route_on_user_only`, a new user turn is routed afresh but a tool loop never is. A failed
+  pin falls back and re-pins. The `x-ultrallm-affinity` header reports `new`, `pinned` or
+  `repicked`. Pins are in memory per process (#94).
+
+### Changed
+- With `enable_tag_filtering`, untagged requests go to the `default`-tagged deployments
+  when there are any, and a request whose tags match nothing (and no `default` pool) gets
+  `429 no_deployments_with_tag_routing` instead of being sent to any deployment, as in
+  LiteLLM.
+- `docs/ROUTING_SYSTEM.md` and `docs/SEMANTIC_ROUTING.md` describe the current router;
+  `examples/semantic_routing_config.yaml`, which configured an unused component, is
+  replaced by `examples/auto_router_config.yaml`.
+
 ## [0.2.1] - 2026-12-13
 
 ### Fixed

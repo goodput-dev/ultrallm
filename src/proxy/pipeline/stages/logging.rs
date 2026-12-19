@@ -137,6 +137,9 @@ impl PipelineStage for LoggingStage {
             event = event.with_response(response);
         }
         event.cache_hit = ctx.cache_hit;
+        event.tags = ctx.route_options.tags.clone();
+        event.route = ctx.route_match.clone();
+        event.affinity = ctx.route_options.affinity();
         state.observability.emit(event).await;
 
         let db = state.database.clone();

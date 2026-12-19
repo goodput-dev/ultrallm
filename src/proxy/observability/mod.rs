@@ -93,6 +93,12 @@ pub struct RequestEvent {
     pub output: Option<Value>,
     /// Sampling parameters (temperature, top_p, max_tokens, ...).
     pub request_params: HashMap<String, Value>,
+    /// Request tags (body `tags` / `metadata.tags`, tag headers).
+    pub tags: Vec<String>,
+    /// The auto-router's decision, when the request named a router alias.
+    pub route: Option<crate::proxy::router::RouteMatch>,
+    /// What session affinity did (`pinned`, `new`, `repicked`).
+    pub affinity: Option<&'static str>,
 }
 
 impl RequestEvent {
@@ -126,6 +132,9 @@ impl RequestEvent {
             input: None,
             output: None,
             request_params: HashMap::new(),
+            tags: Vec::new(),
+            route: None,
+            affinity: None,
         }
     }
 

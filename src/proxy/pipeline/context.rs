@@ -103,6 +103,14 @@ pub struct RequestContext {
     /// The public endpoint the client called, recorded in the request log
     /// (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`).
     pub endpoint: &'static str,
+
+    // === Routing ===
+    /// Per-request routing inputs (request tags, ...), passed to the router.
+    pub route_options: crate::proxy::router::RouteOptions,
+    /// Request `metadata` (for auto-router conditions).
+    pub metadata: HashMap<String, Value>,
+    /// The auto-router's decision, when the request named a router alias.
+    pub route_match: Option<crate::proxy::router::RouteMatch>,
 }
 
 impl RequestContext {
@@ -172,6 +180,9 @@ impl RequestContext {
             during_call_guardrails: None,
             created_at: Utc::now(),
             endpoint: "/v1/chat/completions",
+            route_options: Default::default(),
+            metadata: HashMap::new(),
+            route_match: None,
         }
     }
 
