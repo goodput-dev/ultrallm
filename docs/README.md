@@ -39,5 +39,6 @@ Reference docs for the ultrallm gateway. Each page describes what the code does 
 | [AUDIT_LINEAGE.md](AUDIT_LINEAGE.md) | Hash-chained, signed audit records and `GET /admin/audit/verify` (BSL-1.1 `enterprise` build) |
 | [FIPS.md](FIPS.md) | The `fips` build and `--fips` |
 | [COMPLIANCE_OSSF.md](COMPLIANCE_OSSF.md) | OpenSSF Scorecard, `cargo deny` and the current advisory ignores |
+| [CONTROL_MAPPING.md](CONTROL_MAPPING.md) | Questionnaire rows (AI-CAIQ so far) mapped to these docs, with known gaps |
 
 Example configs live in [`../examples/`](../examples/); deployment manifests in [`../deployment/`](../deployment/). The captures in `assets/` are regenerated with `make screenshots` (see [`../scripts/screenshots/`](../scripts/screenshots/)).
