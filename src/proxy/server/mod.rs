@@ -108,6 +108,35 @@ pub struct AppState {
 pub mod init;
 pub mod router;
 
+impl AppState {
+    /// Whether `litellm_settings.turn_off_message_logging` is set.
+    pub fn message_logging_disabled(&self) -> bool {
+        self.config
+            .litellm_settings
+            .as_ref()
+            .and_then(|s| s.turn_off_message_logging)
+            .unwrap_or(false)
+    }
+
+    /// Store a request log row without blocking the caller. Every handler
+    /// writes request logs through here, so `turn_off_message_logging` is
+    /// applied in one place: with it set, the prompt and response bodies are
+    /// replaced by placeholders before anything reaches the database.
+    pub fn record_request_log(&self, log: super::database::RequestLog) {
+        let log = if self.message_logging_disabled() {
+            log.without_message_content()
+        } else {
+            log
+        };
+        let db = self.database.clone();
+        tokio::spawn(async move {
+            if let Err(err) = db.request_logs().create(log).await {
+                warn!("Failed to log request: {}", err);
+            }
+        });
+    }
+}
+
 impl ProxyServer {
     pub async fn start(&self) -> Result<()> {
         let app = self.create_router();

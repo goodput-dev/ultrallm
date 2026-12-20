@@ -79,6 +79,38 @@ pub struct RequestLog {
     pub created_at: DateTime<Utc>,
 }
 
+impl RequestLog {
+    /// Replace the stored request and response bodies with placeholders that
+    /// keep only their shape (item counts), for `turn_off_message_logging`.
+    /// Model, provider, status, tokens, cost and latency are left as they are.
+    pub fn without_message_content(mut self) -> Self {
+        fn parse(body: &str) -> serde_json::Value {
+            serde_json::from_str(body).unwrap_or(serde_json::Value::Null)
+        }
+        self.request_body = self.request_body.as_deref().map(|body| {
+            let value = parse(body);
+            let count = match &value {
+                serde_json::Value::Array(items) => items.len(),
+                serde_json::Value::Null => 0,
+                _ => 1,
+            };
+            serde_json::json!({"redacted": true, "message_count": count}).to_string()
+        });
+        self.response_body = self.response_body.as_deref().map(|body| {
+            let value = parse(body);
+            let count = value
+                .get("choices")
+                .or_else(|| value.get("data"))
+                .or_else(|| value.get("results"))
+                .and_then(|items| items.as_array())
+                .map(|items| items.len())
+                .unwrap_or(0);
+            serde_json::json!({"redacted": true, "choices_count": count}).to_string()
+        });
+        self
+    }
+}
+
 /// Metrics aggregate entity
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct MetricsAggregate {
@@ -681,4 +713,63 @@ pub struct AddMember {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct UpdateMemberRole {
     pub role: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn log(request: Option<&str>, response: Option<&str>) -> RequestLog {
+        RequestLog {
+            id: Uuid::new_v4(),
+            user_id: None,
+            api_key_id: None,
+            model: "m".into(),
+            provider: "p".into(),
+            endpoint: "/v1/completions".into(),
+            method: "POST".into(),
+            status_code: 200,
+            request_body: request.map(String::from),
+            response_body: response.map(String::from),
+            error_message: None,
+            latency_ms: 12,
+            input_tokens: Some(3),
+            output_tokens: Some(4),
+            cost: Some(0.5),
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn without_message_content_keeps_metadata_only() {
+        let out = log(
+            Some(r#"[{"role":"user","content":"secret prompt"}]"#),
+            Some(r#"{"choices":[{"message":{"content":"secret answer"}}]}"#),
+        )
+        .without_message_content();
+        let stored = format!("{:?} {:?}", out.request_body, out.response_body);
+        assert!(!stored.contains("secret"), "{stored}");
+        let parse = |b: Option<String>| -> serde_json::Value {
+            serde_json::from_str(&b.expect("placeholder")).unwrap()
+        };
+        assert_eq!(
+            parse(out.request_body.clone()),
+            serde_json::json!({"redacted": true, "message_count": 1})
+        );
+        assert_eq!(
+            parse(out.response_body.clone()),
+            serde_json::json!({"redacted": true, "choices_count": 1})
+        );
+        assert_eq!(out.input_tokens, Some(3));
+        assert_eq!(out.output_tokens, Some(4));
+        assert_eq!(out.latency_ms, 12);
+        assert_eq!(out.model, "m");
+    }
+
+    #[test]
+    fn without_message_content_handles_plain_text_and_missing_bodies() {
+        let out = log(Some(r#""secret prompt""#), None).without_message_content();
+        assert!(!out.request_body.unwrap().contains("secret"));
+        assert!(out.response_body.is_none());
+    }
 }

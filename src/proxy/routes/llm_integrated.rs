@@ -1054,12 +1054,7 @@ async fn log_request(
     }
     state.observability.emit(event).await;
 
-    let db = state.database.clone();
-    tokio::spawn(async move {
-        if let Err(err) = db.request_logs().create(request_log).await {
-            tracing::warn!("Failed to log request: {}", err);
-        }
-    });
+    state.record_request_log(request_log);
 }
 
 /// Helper: Trigger webhook event

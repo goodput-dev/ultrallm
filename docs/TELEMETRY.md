@@ -327,7 +327,8 @@ litellm_settings:
   redact_user_api_key_info: true   # drops user_id / api_key_id from callback payloads
 ```
 
-`turn_off_message_logging` covers database request logs and the `litellm_settings`
+`turn_off_message_logging` covers database request logs on every LLM endpoint (chat,
+streaming chat, completions, embeddings, rerank) and the `litellm_settings`
 callbacks (`langfuse` receives no input or output; `otel` and `lmstore` spans never carry
 content). The older `callbacks:` section integrations still include message content.
 `redact_user_api_key_info` also drops the user id, team id and key alias from

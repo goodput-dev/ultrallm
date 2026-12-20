@@ -156,12 +156,7 @@ pub async fn rerank(
                 )
                 .await;
 
-            let db = state.database.clone();
-            tokio::spawn(async move {
-                if let Err(err) = db.request_logs().create(request_log).await {
-                    tracing::warn!("Failed to log request: {}", err);
-                }
-            });
+            state.record_request_log(request_log);
 
             (StatusCode::OK, Json(response)).into_response()
         }
@@ -206,12 +201,7 @@ pub async fn rerank(
                 )
                 .await;
 
-            let db = state.database.clone();
-            tokio::spawn(async move {
-                if let Err(err) = db.request_logs().create(request_log).await {
-                    tracing::warn!("Failed to log request: {}", err);
-                }
-            });
+            state.record_request_log(request_log);
 
             if let Some(pe) = crate::providers::error::ProviderError::find(&err) {
                 return (error_status, Json(pe.openai_error_body())).into_response();

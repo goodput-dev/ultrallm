@@ -4,7 +4,9 @@
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::Arc;
 use ultrallm::proxy::config::{LiteLLMParams, ModelConfig, PoolConfig, ProxyConfig, RetryPolicy};
+use ultrallm::proxy::database::DatabaseAdapter;
 use ultrallm::proxy::server::ProxyServer;
 
 /// Random per-run secret so no credential is hard-coded in the test.
@@ -35,12 +37,23 @@ pub struct Proxy {
     pub base: String,
     pub master_key: String,
     pub client: reqwest::Client,
+    /// The proxy's database, for tests that check what was stored.
+    pub database: Arc<dyn DatabaseAdapter>,
 }
 
 impl Proxy {
     /// Start the proxy with `model_list`, one attempt per request (no
     /// retries, so error tests see the first upstream answer).
     pub async fn start(model_list: Vec<ModelConfig>) -> Self {
+        Self::start_with(model_list, |_| {}).await
+    }
+
+    /// Like [`Proxy::start`], with a hook to adjust the config before the
+    /// server is built.
+    pub async fn start_with(
+        model_list: Vec<ModelConfig>,
+        adjust: impl FnOnce(&mut ProxyConfig),
+    ) -> Self {
         let master_key = random_secret("sk-proxy-master");
         let mut config = ProxyConfig::default_dev();
         config.model_list = model_list;
@@ -67,7 +80,9 @@ impl Proxy {
                 ..Default::default()
             });
         }
+        adjust(&mut config);
         let server = ProxyServer::new(config).await.expect("server init");
+        let database = server.database().clone();
         let app = server.create_router();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -78,6 +93,7 @@ impl Proxy {
             base: format!("http://{addr}"),
             master_key,
             client: reqwest::Client::new(),
+            database,
         }
     }
 

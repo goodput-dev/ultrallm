@@ -13,39 +13,6 @@ use crate::proxy::server::AppState;
 /// Logging stage - records request details to database
 pub struct LoggingStage;
 
-impl LoggingStage {
-    /// Check if message logging is disabled in the config
-    fn is_message_logging_disabled(state: &AppState) -> bool {
-        state
-            .config
-            .litellm_settings
-            .as_ref()
-            .and_then(|s| s.turn_off_message_logging)
-            .unwrap_or(false)
-    }
-
-    /// Redact message content for privacy
-    fn redact_messages(messages: &serde_json::Value) -> serde_json::Value {
-        // Return a placeholder indicating messages were redacted
-        serde_json::json!({
-            "redacted": true,
-            "message_count": messages.as_array().map(|a| a.len()).unwrap_or(0)
-        })
-    }
-
-    /// Redact response content for privacy
-    fn redact_response(response: &serde_json::Value) -> serde_json::Value {
-        // Keep structure but redact content
-        serde_json::json!({
-            "redacted": true,
-            "choices_count": response.get("choices")
-                .and_then(|c| c.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0)
-        })
-    }
-}
-
 #[async_trait]
 impl PipelineStage for LoggingStage {
     fn name(&self) -> &'static str {
@@ -59,25 +26,13 @@ impl PipelineStage for LoggingStage {
             .clone()
             .unwrap_or_else(|| "unknown".to_string());
 
-        // Check if message logging is disabled
-        let message_logging_disabled = Self::is_message_logging_disabled(state);
-
-        // Prepare request/response bodies based on logging settings
-        let request_body = if message_logging_disabled {
-            Some(Self::redact_messages(&ctx.messages).to_string())
-        } else {
-            serde_json::to_string(&ctx.messages).ok()
-        };
-
-        let response_body = if message_logging_disabled {
-            ctx.response
-                .as_ref()
-                .map(|r| Self::redact_response(r).to_string())
-        } else {
-            ctx.response
-                .as_ref()
-                .and_then(|r| serde_json::to_string(r).ok())
-        };
+        // Bodies are stored in full here; `AppState::record_request_log` applies
+        // `turn_off_message_logging` before the row is written.
+        let request_body = serde_json::to_string(&ctx.messages).ok();
+        let response_body = ctx
+            .response
+            .as_ref()
+            .and_then(|r| serde_json::to_string(r).ok());
 
         let request_log = RequestLog {
             id: Uuid::new_v4(),
@@ -139,12 +94,7 @@ impl PipelineStage for LoggingStage {
         event.cache_hit = ctx.cache_hit;
         state.observability.emit(event).await;
 
-        let db = state.database.clone();
-        tokio::spawn(async move {
-            if let Err(err) = db.request_logs().create(request_log).await {
-                tracing::warn!("Failed to log request: {}", err);
-            }
-        });
+        state.record_request_log(request_log);
 
         Ok(StageResult::Continue)
     }

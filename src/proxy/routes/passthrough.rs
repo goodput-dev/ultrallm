@@ -308,12 +308,7 @@ fn log_call(
         cost: None,
         created_at: Utc::now(),
     };
-    let db = state.database.clone();
-    tokio::spawn(async move {
-        if let Err(err) = db.request_logs().create(log).await {
-            tracing::warn!("Failed to log pass-through request: {}", err);
-        }
-    });
+    state.record_request_log(log);
 }
 
 async fn read_body(body: Body) -> Result<bytes::Bytes, Response> {
