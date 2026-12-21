@@ -617,6 +617,7 @@ impl ProxyConfig {
                 content_policy_fallbacks: None,
                 context_window_fallbacks: None,
                 enable_tag_filtering: None,
+                tag_filtering_match_any: None,
                 caching_groups: None,
                 client_ttl: None,
                 semantic_routing: None,

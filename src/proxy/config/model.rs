@@ -170,6 +170,11 @@ pub struct RouterSettings {
     /// Enable tag-based filtering for model selection
     pub enable_tag_filtering: Option<bool>,
 
+    /// With several plain request tags, a deployment needs any one of them (`true`, the
+    /// default) or all of them (`false`).
+    #[serde(default)]
+    pub tag_filtering_match_any: Option<bool>,
+
     /// Group models for shared caching (model_name -> group_name). Also accepts
     /// LiteLLM's list form, `[["gpt-4o", "azure-gpt-4o"], ...]`.
     #[serde(default, deserialize_with = "de_caching_groups")]

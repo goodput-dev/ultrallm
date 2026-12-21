@@ -19,6 +19,7 @@ pub mod deployments;
 pub mod health;
 pub mod semantic;
 pub mod strategy;
+pub mod tags;
 
 pub use deployments::{DeploymentLoad, DeploymentTracker, ErrorKind};
 pub use health::{HealthChecker, ProviderHealth};
@@ -26,6 +27,14 @@ pub use semantic::{IntentReference, SemanticRoutingConfig, SemanticRoutingStrate
 pub use strategy::{
     ComplexityLevel, ExtendedRouteContext, Intent, IntentClassification, RoutingStrategy,
 };
+
+/// Per-request routing inputs beyond the model name.
+#[derive(Debug, Clone, Default)]
+pub struct RouteOptions {
+    /// Request tags (body `tags` / `metadata.tags`, `x-litellm-tags` / `x-ultrallm-tags`),
+    /// applied when `router_settings.enable_tag_filtering` is on (see [`tags`]).
+    pub tags: Vec<String>,
+}
 
 /// Router for handling model selection and request routing
 pub struct ModelRouter {
@@ -211,7 +220,7 @@ impl ModelRouter {
             .await
     }
 
-    /// Route a request with optional tag filtering (see [`Self::filter_by_tags`]).
+    /// Route a request with optional tag filtering (see [`tags::filter_by_tags`]).
     pub async fn route_request_with_tags(
         &self,
         model_name: &str,
@@ -240,10 +249,13 @@ impl ModelRouter {
         }
         let group_size = candidates.len();
 
-        if let Some(tags) = request_tags.filter(|t| !t.is_empty()) {
-            if self.settings.enable_tag_filtering.unwrap_or(false) {
-                candidates = Self::filter_by_tags(candidates, tags, &group);
-            }
+        if self.settings.enable_tag_filtering.unwrap_or(false) {
+            let match_any = self.settings.tag_filtering_match_any.unwrap_or(true);
+            candidates = tags::filter_by_tags(candidates, request_tags.unwrap_or(&[]), match_any)
+                .map_err(|e| NoDeploymentAvailable {
+                model: group.clone(),
+                reason: e.0,
+            })?;
         }
 
         // Prefer deployments not yet tried for this request.
@@ -372,40 +384,6 @@ impl ModelRouter {
         Ok(eligible[idx].clone())
     }
 
-    /// Tag routing: deployments carrying any of the request's tags; if none match,
-    /// deployments tagged `default`; if there are none either, all deployments.
-    fn filter_by_tags(
-        deployments: Vec<ModelConfig>,
-        request_tags: &[String],
-        group: &str,
-    ) -> Vec<ModelConfig> {
-        let has_tag = |d: &ModelConfig, wanted: &dyn Fn(&String) -> bool| {
-            d.tags.as_ref().is_some_and(|tags| tags.iter().any(wanted))
-        };
-        let tagged: Vec<ModelConfig> = deployments
-            .iter()
-            .filter(|d| has_tag(d, &|t| request_tags.contains(t)))
-            .cloned()
-            .collect();
-        if !tagged.is_empty() {
-            return tagged;
-        }
-        let defaults: Vec<ModelConfig> = deployments
-            .iter()
-            .filter(|d| has_tag(d, &|t| t == "default"))
-            .cloned()
-            .collect();
-        if !defaults.is_empty() {
-            return defaults;
-        }
-        tracing::warn!(
-            "No deployments of '{}' match tags {:?}; using all deployments",
-            group,
-            request_tags
-        );
-        deployments
-    }
-
     /// Retries allowed after the first attempt for an error kind: LiteLLM's per-exception
     /// `retry_policy` count if set, else `num_retries`.
     fn retries_for(&self, kind: ErrorKind) -> u32 {
@@ -490,6 +468,28 @@ impl ModelRouter {
         F: Fn(Arc<dyn ProviderTrait>) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
+        self.execute_with_options(
+            model_name,
+            input_tokens,
+            &RouteOptions::default(),
+            request_fn,
+        )
+        .await
+    }
+
+    /// [`Self::execute_with_retries`] with per-request [`RouteOptions`] (tags, ...).
+    pub async fn execute_with_options<F, Fut, T>(
+        &self,
+        model_name: &str,
+        input_tokens: Option<u32>,
+        options: &RouteOptions,
+        request_fn: F,
+    ) -> Result<(T, RouteResult)>
+    where
+        F: Fn(Arc<dyn ProviderTrait>) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let request_tags = Some(options.tags.as_slice());
         let original_group = self.resolve_model_alias(model_name);
         let mut groups: Vec<String> = vec![original_group.clone()];
         let mut fallback_list: Option<Vec<String>> = None;
@@ -507,7 +507,10 @@ impl ModelRouter {
             let mut exclude = HashSet::new();
             let mut retries = 0u32;
             let (err, kind) = loop {
-                let mut route = match self.route_with(&group, input_tokens, None, &exclude).await {
+                let mut route = match self
+                    .route_with(&group, input_tokens, request_tags, &exclude)
+                    .await
+                {
                     Ok(r) => r,
                     Err(e) => {
                         let kind = ErrorKind::classify(&e);

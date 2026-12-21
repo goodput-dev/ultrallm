@@ -95,7 +95,7 @@ documented wire format, and the main ones also against a real
 | `allowed_fails`, `cooldown_time` | partial | present | Default 3 fails a minute and 5 s; 429/401/404/408 cool down at once; a group's only deployment never cools down; `disable_cooldowns` |
 | `allowed_fails_policy` | missing | missing | Parses; not applied ([#46](https://github.com/goodput-dev/ultrallm/issues/46)) |
 | `timeout`, `stream_timeout` | partial | partial | `timeout` bounds each attempt (408); `stream_timeout` bounds the time to the first byte of a stream ([#46](https://github.com/goodput-dev/ultrallm/issues/46)) |
-| Tag routing (`tags`, `enable_tag_filtering`) | partial | partial | `litellm_params.tags` and the `default` tag work in the router; requests can't send tags yet ([#46](https://github.com/goodput-dev/ultrallm/issues/46)) |
+| Tag routing (`tags`, `enable_tag_filtering`) | partial | present | Requests send tags in the body (`tags`, `metadata.tags`) or the `x-litellm-tags` / `x-ultrallm-tags` header. Plain tags match any (all with `tag_filtering_match_any: false`), `&tag` is required, `!tag` excludes, and the `default` pool serves untagged or unmatched requests. Not yet: `tag_regex`, key/team tags, per-group `model_info.enable_tag_filtering` ([#46](https://github.com/goodput-dev/ultrallm/issues/46)) |
 | Per-deployment `rpm` / `tpm` | missing | present | Deployments at their limit for the minute are skipped; 429 when all are |
 | `order` (deployment priority) | missing | present | Lowest `order` among available deployments |
 | `model_group_alias` | partial | present | String and `{model, hidden}` forms; hidden aliases are left out of `/v1/models` |
