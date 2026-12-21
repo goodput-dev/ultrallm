@@ -22,7 +22,9 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Code-scanning uploads on a private repo need GitHub Advanced Security
       # (Code Security). Probe for it so the analysis always runs, and results are
@@ -42,12 +44,12 @@ jobs:
             echo "upload=never" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: github/codeql-action/init@v4
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: rust
           build-mode: none
 
-      - uses: github/codeql-action/analyze@v4
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: "/language:rust"
           upload: ${{ steps.gate.outputs.upload }}
@@ -55,7 +57,7 @@ jobs:
 
       - name: Store SARIF as artifact
         if: always() && steps.gate.outputs.upload == 'never'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: codeql-rust-sarif
           path: sarif-results

@@ -47,6 +47,12 @@ cargo run -- server --config examples/simple_config.yaml
 3. Add an entry under `[Unreleased]` in `CHANGELOG.md` for user-visible changes.
 4. A maintainer reviews and merges the PR.
 
+## Releasing
+
+1. Move the `[Unreleased]` entries in `CHANGELOG.md` under a new `## [X.Y.Z] - YYYY-MM-DD` heading and bump the crate version.
+2. Tag `vX.Y.Z` on main and push the tag (`git tag vX.Y.Z && git push origin vX.Y.Z`).
+3. The release workflow builds, signs and publishes; the GitHub Release notes are that `CHANGELOG.md` section. If the section is missing, the release job fails and the crates.io publish after it does not run.
+
 ## Coding Standards
 
 ### Rust Style Guide
