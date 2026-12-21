@@ -92,6 +92,7 @@ impl From<&ModelDeployment> for ultrallm::proxy::config::ModelConfig {
                 supports_streaming: Some(true),
                 supports_function_calling: None,
                 supports_vision: None,
+                extra: Default::default(),
             }),
             rpm: dep.inner.rpm,
             tpm: dep.inner.tpm,

@@ -309,3 +309,49 @@ async fn model_info_endpoints() {
         .unwrap();
     assert_eq!(resp.status(), 404);
 }
+
+#[tokio::test]
+async fn model_info_returns_custom_fields_and_tags_without_secrets() {
+    let upstream_key = random_secret("sk-upstream");
+    let custom_secret = random_secret("custom-secret");
+    // Parsed from the same shape a config file has, so custom keys go through serde.
+    let d: ModelConfig = serde_json::from_value(json!({
+        "model_name": "chat-eu",
+        "litellm_params": {
+            "model": "openai/gpt-4o",
+            "api_key": upstream_key,
+            "api_base": "https://api.example.com/v1",
+        },
+        "model_info": {
+            "region": "eu-west-1",
+            "data_residency": "eu",
+            "residency_signing_secret": custom_secret,
+            "provider_meta": {"sovereign": true, "access_token": custom_secret},
+        },
+        "tags": ["eu", "prod"],
+    }))
+    .unwrap();
+    let (base, key) = start(vec![d], None).await;
+    let resp = Client::new()
+        .get(format!("{base}/model/info"))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    assert!(!text.contains(&upstream_key), "api_key leaked");
+    assert!(
+        !text.contains(&custom_secret),
+        "custom model_info secret leaked"
+    );
+    let body: Value = serde_json::from_str(&text).unwrap();
+    let entry = &body["data"][0];
+    assert_eq!(entry["model_info"]["region"], "eu-west-1");
+    assert_eq!(entry["model_info"]["data_residency"], "eu");
+    assert_eq!(entry["model_info"]["provider_meta"]["sovereign"], true);
+    assert!(entry["model_info"]
+        .get("residency_signing_secret")
+        .is_none());
+    assert_eq!(entry["litellm_params"]["tags"], json!(["eu", "prod"]));
+}
