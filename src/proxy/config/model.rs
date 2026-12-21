@@ -91,6 +91,11 @@ pub struct ModelInfo {
     pub supports_streaming: Option<bool>,
     pub supports_function_calling: Option<bool>,
     pub supports_vision: Option<bool>,
+    /// Any other keys set under `model_info` (for example `region` or
+    /// `data_residency`). Kept so `/model/info` can return them; keys that look like
+    /// credentials are dropped there.
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 /// Router settings (LiteLLM compatible)

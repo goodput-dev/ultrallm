@@ -8,9 +8,14 @@
 //!   group's providers, context window, prices, mode and `supports_*` flags.
 //!   Optional `?model_group=<name>`.
 //!
+//! Custom keys a deployment sets under `model_info` (for example `region` or
+//! `data_residency`) are returned in `model_info`, and the deployment's `tags` are
+//! returned in `litellm_params.tags`, as in LiteLLM.
+//!
 //! Any valid credential may read these (as in LiteLLM). Credentials are never returned:
 //! `api_key`, AWS keys and tokens, Vertex credentials and any other key/secret/password
-//! field are dropped from `litellm_params`, and `api_base` loses URL userinfo and query.
+//! field are dropped from `litellm_params` and from custom `model_info` keys (at any
+//! depth), and `api_base` loses URL userinfo and query.
 
 use axum::{
     extract::{Query, State},
@@ -54,7 +59,22 @@ fn sanitize_api_base(base: &str) -> String {
     }
 }
 
-/// `litellm_params` with credentials removed.
+/// `v` with every object key that looks like a credential removed, at any depth.
+fn strip_secrets(v: Value) -> Value {
+    match v {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .filter(|(k, _)| !is_secret_field(k))
+                .map(|(k, v)| (k, strip_secrets(v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(strip_secrets).collect()),
+        other => other,
+    }
+}
+
+/// `litellm_params` with credentials removed. The deployment's `tags` are added to
+/// `tags` (LiteLLM keeps deployment tags in `litellm_params`).
 pub fn redacted_litellm_params(deployment: &ModelConfig) -> Value {
     let mut out = Map::new();
     if let Ok(Value::Object(params)) = serde_json::to_value(&deployment.litellm_params) {
@@ -68,8 +88,27 @@ pub fn redacted_litellm_params(deployment: &ModelConfig) -> Value {
                 }
                 continue;
             }
-            out.insert(k, v);
+            out.insert(k, strip_secrets(v));
         }
+    }
+    if let Some(tags) = deployment.tags.as_ref().filter(|t| !t.is_empty()) {
+        let mut merged: Vec<Value> = match out.remove("tags") {
+            Some(Value::Array(existing)) => existing,
+            Some(Value::String(s)) => s
+                .split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(|t| Value::String(t.to_string()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for t in tags {
+            let t = Value::String(t.clone());
+            if !merged.contains(&t) {
+                merged.push(t);
+            }
+        }
+        out.insert("tags".into(), Value::Array(merged));
     }
     Value::Object(out)
 }
@@ -102,7 +141,8 @@ fn provider_of(deployment: &ModelConfig, mapped: Option<&str>) -> Option<String>
 }
 
 /// `model_info` for one deployment: the cost map entry (with per-deployment overrides
-/// applied) plus `id`, and any non-null fields set in the deployment's own `model_info`.
+/// applied) plus `id`, and any non-null fields set in the deployment's own `model_info`,
+/// including custom keys (credential-like custom keys are dropped).
 pub fn deployment_model_info(deployment: &ModelConfig) -> Value {
     let pricing = resolve_pricing(
         &deployment.litellm_params.model,
@@ -137,14 +177,22 @@ pub fn deployment_model_info(deployment: &ModelConfig) -> Value {
     ] {
         info.entry(field).or_insert(Value::Null);
     }
-    if let Some(Value::Object(own)) = deployment
-        .model_info
-        .as_ref()
-        .and_then(|m| serde_json::to_value(m).ok())
-    {
-        for (k, v) in own {
-            if !v.is_null() {
-                info.insert(k, v);
+    if let Some(own) = deployment.model_info.as_ref() {
+        // Custom keys first, so a known field of the same name wins.
+        for (k, v) in &own.extra {
+            if !v.is_null() && !is_secret_field(k) {
+                info.insert(k.clone(), strip_secrets(v.clone()));
+            }
+        }
+        let known = crate::proxy::config::ModelInfo {
+            extra: Default::default(),
+            ..own.clone()
+        };
+        if let Ok(Value::Object(fields)) = serde_json::to_value(&known) {
+            for (k, v) in fields {
+                if !v.is_null() {
+                    info.insert(k, v);
+                }
             }
         }
     }
@@ -379,6 +427,46 @@ mod tests {
         let unknown = deployment_model_info(&dep("x", "acme/unknown-model"));
         assert!(unknown["input_cost_per_token"].is_null());
         assert_eq!(unknown["litellm_provider"], "acme");
+    }
+
+    #[test]
+    fn custom_model_info_and_tags_returned_without_secrets() {
+        let mut d = dep("gpt", "openai/gpt-4o");
+        let info: crate::proxy::config::ModelInfo = serde_json::from_value(json!({
+            "max_tokens": 100,
+            "region": "eu-west-1",
+            "data_residency": "eu",
+            "compliance": {"tier": "gold", "signing_secret": "hunter2", "nested_api_key": "k1"},
+            "owner_password": "pw",
+            "vendor_token": "vt",
+        }))
+        .unwrap();
+        assert_eq!(info.extra["region"], "eu-west-1");
+        d.model_info = Some(info);
+        d.tags = Some(vec!["eu".into(), "prod".into()]);
+        d.litellm_params
+            .additional_params
+            .insert("tags".into(), json!(["prod", "fast"]));
+
+        let mi = deployment_model_info(&d);
+        assert_eq!(mi["region"], "eu-west-1");
+        assert_eq!(mi["data_residency"], "eu");
+        assert_eq!(mi["max_tokens"], 100);
+        assert_eq!(mi["compliance"]["tier"], "gold");
+        let s = mi.to_string();
+        for leaked in [
+            "hunter2",
+            "k1",
+            "\"pw\"",
+            "\"vt\"",
+            "owner_password",
+            "vendor_token",
+        ] {
+            assert!(!s.contains(leaked), "{leaked} leaked from model_info");
+        }
+
+        let p = redacted_litellm_params(&d);
+        assert_eq!(p["tags"], json!(["prod", "fast", "eu"]));
     }
 
     #[test]
