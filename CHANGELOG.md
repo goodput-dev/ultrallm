@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   startup and then every `maximum_spend_logs_retention_interval` (default `1d`). An invalid
   duration fails startup. Unset keeps today's behaviour: rows stay until deleted (#112).
 
+### Fixed
+- **`/model/info`:** custom keys under a deployment's `model_info` (for example `region` or
+  `data_residency`) are kept at config load and returned, and the deployment's `tags` are
+  returned in `litellm_params.tags`. Credential-like custom keys are still dropped, at any
+  depth (#111).
+
 ## [0.2.1] - 2026-12-13
 
 ### Fixed

@@ -548,6 +548,7 @@ impl ProxyConfig {
                     supports_streaming: Some(true),
                     supports_function_calling: Some(true),
                     supports_vision: Some(false),
+                    extra: Default::default(),
                 }),
                 rpm: Some(1000),
                 tpm: Some(10000),
