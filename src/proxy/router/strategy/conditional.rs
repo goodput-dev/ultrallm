@@ -108,12 +108,28 @@ pub struct RequestContext {
     pub api_key_id: Option<String>,
     /// Model name
     pub model: Option<String>,
+    /// Request tags
+    pub tags: Vec<String>,
 }
 
 impl RequestContext {
-    /// Get a field value from the context
+    /// Get a field value from the context: `metadata.<key>`, `params.<key>`, `user.id`,
+    /// `api_key.id`, `model` or `tags` (a list; list fields match when any element does).
     pub fn get_field(&self, field: &str) -> Option<serde_json::Value> {
-        let parts: Vec<&str> = field.split('.').collect();
+        match field {
+            "tags" => {
+                return Some(serde_json::Value::Array(
+                    self.tags
+                        .iter()
+                        .cloned()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ))
+            }
+            "model" => return self.model.clone().map(serde_json::Value::String),
+            _ => {}
+        }
+        let parts: Vec<&str> = field.splitn(2, '.').collect();
         if parts.len() != 2 {
             return None;
         }
@@ -195,6 +211,9 @@ impl QueryExpression {
 
     fn value_matches(json_value: &serde_json::Value, query_value: &QueryValue) -> bool {
         match (json_value, query_value) {
+            (serde_json::Value::Array(items), _) => {
+                items.iter().any(|i| Self::value_matches(i, query_value))
+            }
             (serde_json::Value::String(s), QueryValue::String(qs)) => s == qs,
             (serde_json::Value::Number(n), QueryValue::Number(qn)) => n
                 .as_f64()

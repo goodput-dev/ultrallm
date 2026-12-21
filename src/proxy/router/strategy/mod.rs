@@ -165,9 +165,10 @@ pub fn create_strategy_with_tracker(
     match name {
         "semantic" | "intent" | "intent-based" => {
             tracing::warn!(
-                "Semantic routing strategy requires async initialization with embedding provider. \
-                 Use create_semantic_strategy_async() or configure via semantic_routing config. \
-                 Falling back to adaptive strategy."
+                "routing_strategy '{}' is not a deployment strategy: semantic routing is \
+                 configured as a model_list entry with `model: auto_router/<name>`. \
+                 Using the adaptive strategy.",
+                name
             );
             let tracker = latency_tracker.unwrap_or_else(|| Arc::new(LatencyTracker::new()));
             Arc::new(AdaptiveStrategy::new(tracker, cost_service))

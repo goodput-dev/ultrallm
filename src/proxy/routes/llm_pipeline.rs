@@ -46,6 +46,11 @@ pub async fn chat_completions_pipeline(
     ctx.requested_guardrails = crate::proxy::guardrails::manager::requested_guardrails(
         &serde_json::json!({"guardrails": request.guardrails, "metadata": request.metadata}),
     );
+    ctx.route_options.tags = crate::proxy::router::tags::request_tags(
+        &ctx.headers,
+        &serde_json::json!({"tags": request.extra.get("tags"), "metadata": request.metadata}),
+    );
+    ctx.metadata = request.metadata.clone().unwrap_or_default();
     if let Some(cache) = &request.cache {
         ctx.cache_control.apply_body(cache);
     }
@@ -64,6 +69,10 @@ pub async fn chat_completions_pipeline(
         Ok(ctx) => {
             if let Some(response) = ctx.response {
                 let mut resp = (StatusCode::OK, Json(response)).into_response();
+                crate::proxy::pipeline::stages::add_route_headers(
+                    &mut resp,
+                    ctx.route_match.as_ref(),
+                );
                 if let Some(value) = ctx
                     .cache_key
                     .as_deref()

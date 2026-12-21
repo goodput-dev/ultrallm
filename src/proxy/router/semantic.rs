@@ -1,579 +1,931 @@
-//! Semantic routing strategy using intent classification
+//! Semantic auto-routing: a router alias (`model: "auto"`, or any configured name) is
+//! resolved per request to one of several named routes by embedding similarity.
 //!
-//! Routes requests to specialized models based on detected intent:
-//! - Code queries → Code-specialized models (CodeLlama, DeepSeek Coder)
-//! - Math queries → Math-specialized models (DeepSeek Math)
-//! - Creative writing → Creative models (Claude, GPT-4)
-//! - Simple queries → Cost-effective models (Llama 3.1 8B)
+//! The config is LiteLLM's semantic auto-router
+//! (<https://docs.litellm.ai/docs/proxy/auto_routing_semantic>, read 2026-12-19): a
+//! `model_list` entry whose `litellm_params.model` is `auto_router/<name>`, with
+//! `auto_router_config_path` (a `router.json`) or `auto_router_config` (inline),
+//! `auto_router_default_model` and `auto_router_embedding_model`. Each route has a
+//! `name`, a `description`, example `utterances` and a `score_threshold`.
+//!
+//! ultrallm adds, in the spirit of Plano's routing preferences:
+//!
+//! - `models`: an ordered pool per route. The first model serves the request; the rest are
+//!   its fallbacks, tried in order on 429s, timeouts and 5xx (before the first model's own
+//!   configured `fallbacks`). Without `models` the route's `name` is the model, as in
+//!   LiteLLM.
+//! - `when`: a metadata condition (ultrallm's [`ConditionalStrategy`]). A route whose
+//!   condition holds is chosen without an embedding call, ahead of semantic matching.
+//! - a router-wide `score_threshold` (default 0.5) for routes without their own.
+//! - a route with no `utterances` is matched on its `description`.
+//!
+//! Matching: the newest user message (its text, cut to `auto_router_max_input_chars`,
+//! default 2000) is embedded with the embedding deployment; the route of the single most
+//! similar utterance wins if that cosine similarity is at least the route's threshold.
+//! Otherwise, or when there is no user text or the embedding call fails, the request goes
+//! to `auto_router_default_model`.
 
-use anyhow::Result;
-use async_trait::async_trait;
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Deserialize;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-use crate::proxy::cache::semantic::EmbeddingProvider;
+use crate::proxy::cache::semantic::{cosine_similarity, EmbeddingProvider};
 use crate::proxy::config::ModelConfig;
 
 use super::strategy::{
-    ComplexityLevel, ExtendedRouteContext, Intent, IntentClassification, RouteDecision,
-    RoutingStrategy,
+    ConditionalStrategy, QueryExpression, QueryValue, RequestContext, RoutingCondition,
+    SimpleStrategy,
 };
 
-/// Reference embedding for an intent
-#[derive(Debug, Clone)]
-pub struct IntentReference {
-    /// Intent this reference represents
-    pub intent: Intent,
-    /// Example phrases for this intent
-    pub examples: Vec<String>,
-    /// Computed mean embedding of examples
-    pub embedding: Option<Vec<f32>>,
-    /// Similarity threshold for matching
-    pub threshold: f32,
+/// `litellm_params.model` prefix that marks an auto-router entry.
+pub const AUTO_ROUTER_PREFIX: &str = "auto_router/";
+
+/// Threshold for routes that set none (LiteLLM's examples use 0.5).
+pub const DEFAULT_SCORE_THRESHOLD: f32 = 0.5;
+
+/// LiteLLM's default for `auto_router_max_input_chars`.
+pub const DEFAULT_MAX_INPUT_CHARS: usize = 2000;
+
+/// Most query embeddings kept per router (cleared when full).
+const QUERY_CACHE_ENTRIES: usize = 4096;
+
+/// Whether a deployment is an auto-router entry rather than a model.
+pub fn is_auto_router(model: &ModelConfig) -> bool {
+    model.litellm_params.model.starts_with(AUTO_ROUTER_PREFIX)
 }
 
-/// Cached embedding entry
-struct EmbeddingCacheEntry {
-    embedding: Vec<f32>,
-    created_at: std::time::Instant,
+/// The routes file (`router.json`) or inline `auto_router_config`.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct AutoRouterConfig {
+    #[serde(default)]
+    pub routes: Vec<RouteSpec>,
+    /// Threshold for routes without their own (ultrallm).
+    #[serde(default)]
+    pub score_threshold: Option<f32>,
+    /// LiteLLM's encoder fields. ultrallm always embeds with `auto_router_embedding_model`.
+    #[serde(default)]
+    pub encoder_type: Option<String>,
+    #[serde(default)]
+    pub encoder_name: Option<String>,
 }
 
-/// Configuration for semantic routing
-#[derive(Debug, Clone)]
-pub struct SemanticRoutingConfig {
-    /// Default similarity threshold
-    pub default_threshold: f32,
-    /// Minimum confidence for intent match
-    pub min_confidence: f32,
-    /// Default model when no intent matches
-    pub default_model: Option<String>,
-    /// Models by complexity level
-    pub complexity_models: HashMap<ComplexityLevel, Vec<String>>,
-    /// Models by intent
-    pub intent_models: HashMap<Intent, Vec<String>>,
-    /// Embedding cache TTL in seconds
-    pub cache_ttl_secs: u64,
-    /// Enable complexity-based routing
-    pub use_complexity: bool,
+/// One route.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RouteSpec {
+    /// Route name; the target model when `models` is not set (LiteLLM).
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub utterances: Vec<String>,
+    #[serde(default)]
+    pub score_threshold: Option<f32>,
+    /// Ordered model pool: primary first, then fallbacks (ultrallm).
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// Metadata condition that selects this route outright (ultrallm).
+    #[serde(default)]
+    pub when: Option<Condition>,
 }
 
-impl Default for SemanticRoutingConfig {
-    fn default() -> Self {
-        Self {
-            default_threshold: 0.75,
-            min_confidence: 0.5,
-            default_model: None,
-            complexity_models: HashMap::new(),
-            intent_models: HashMap::new(),
-            cache_ttl_secs: 3600,
-            use_complexity: true,
-        }
-    }
-}
-
-/// Semantic routing strategy using embeddings for intent classification
-pub struct SemanticRoutingStrategy {
-    /// Embedding provider for computing embeddings
-    embedding_provider: Arc<dyn EmbeddingProvider>,
-    /// Intent reference embeddings
-    intent_references: Arc<RwLock<HashMap<Intent, IntentReference>>>,
-    /// Embedding cache for requests
-    embedding_cache: Arc<RwLock<HashMap<String, EmbeddingCacheEntry>>>,
-    /// Configuration
-    config: SemanticRoutingConfig,
-    /// Fallback strategy when semantic routing fails
-    fallback_strategy: Arc<dyn RoutingStrategy>,
-}
-
-impl SemanticRoutingStrategy {
-    /// Create a new semantic routing strategy
-    pub fn new(
-        embedding_provider: Arc<dyn EmbeddingProvider>,
-        config: SemanticRoutingConfig,
-        fallback_strategy: Arc<dyn RoutingStrategy>,
-    ) -> Self {
-        Self {
-            embedding_provider,
-            intent_references: Arc::new(RwLock::new(HashMap::new())),
-            embedding_cache: Arc::new(RwLock::new(HashMap::new())),
-            config,
-            fallback_strategy,
+impl RouteSpec {
+    /// The route's model pool, primary first.
+    pub fn pool(&self) -> Vec<String> {
+        if self.models.is_empty() {
+            vec![self.name.clone()]
+        } else {
+            self.models.clone()
         }
     }
 
-    /// Initialize intent references with example phrases
-    pub async fn initialize_intents(&self, intents: Vec<IntentReference>) -> Result<()> {
-        let mut references = self.intent_references.write().await;
+    /// Texts embedded for this route: its utterances, else its description.
+    fn texts(&self) -> Vec<String> {
+        if !self.utterances.is_empty() {
+            return self.utterances.clone();
+        }
+        self.description
+            .iter()
+            .filter(|d| !d.trim().is_empty())
+            .cloned()
+            .collect()
+    }
+}
 
-        for mut intent_ref in intents {
-            if !intent_ref.examples.is_empty() {
-                // Compute mean embedding for examples
-                let embeddings = self
-                    .embedding_provider
-                    .embed_batch(&intent_ref.examples)
-                    .await?;
+/// A route condition in config:
+///
+/// ```yaml
+/// when: {field: metadata.tier, eq: premium}
+/// when: {any: [{field: tags, in: [batch, offline]}, {field: params.max_tokens, gt: 4000}]}
+/// when: {all: [...]}   # and
+/// when: {not: {...}}
+/// ```
+///
+/// Fields: `metadata.<key>`, `params.<key>` (request parameters), `user.id`,
+/// `api_key.id`, `tags` (any request tag matches) and `model`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Condition {
+    All { all: Vec<Condition> },
+    Any { any: Vec<Condition> },
+    Not { not: Box<Condition> },
+    Field(FieldCondition),
+}
 
-                if !embeddings.is_empty() {
-                    let dim = embeddings[0].len();
-                    let mut mean = vec![0.0f32; dim];
+/// Tests on one field; all that are set must hold.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldCondition {
+    pub field: String,
+    #[serde(default)]
+    pub eq: Option<Value>,
+    #[serde(default)]
+    pub ne: Option<Value>,
+    #[serde(default, rename = "in")]
+    pub in_: Option<Vec<Value>>,
+    #[serde(default)]
+    pub not_in: Option<Vec<Value>>,
+    #[serde(default)]
+    pub regex: Option<String>,
+    #[serde(default)]
+    pub gt: Option<f64>,
+    #[serde(default)]
+    pub gte: Option<f64>,
+    #[serde(default)]
+    pub lt: Option<f64>,
+    #[serde(default)]
+    pub lte: Option<f64>,
+}
 
-                    for emb in &embeddings {
-                        for (i, &v) in emb.iter().enumerate() {
-                            mean[i] += v;
-                        }
-                    }
+fn query_value(v: &Value) -> Result<QueryValue> {
+    Ok(match v {
+        Value::String(s) => QueryValue::String(s.clone()),
+        Value::Bool(b) => QueryValue::Bool(*b),
+        Value::Number(n) => QueryValue::Number(n.as_f64().unwrap_or_default()),
+        other => bail!("condition values must be strings, numbers or booleans, got {other}"),
+    })
+}
 
-                    let count = embeddings.len() as f32;
-                    for v in &mut mean {
-                        *v /= count;
-                    }
-
-                    // Normalize the mean embedding
-                    let norm: f32 = mean.iter().map(|x| x * x).sum::<f32>().sqrt();
-                    if norm > 0.0 {
-                        for v in &mut mean {
-                            *v /= norm;
-                        }
-                    }
-
-                    intent_ref.embedding = Some(mean);
+impl Condition {
+    /// Compile to a [`QueryExpression`].
+    pub fn to_query(&self) -> Result<QueryExpression> {
+        Ok(match self {
+            Condition::All { all } => {
+                QueryExpression::And(all.iter().map(Self::to_query).collect::<Result<_>>()?)
+            }
+            Condition::Any { any } => {
+                QueryExpression::Or(any.iter().map(Self::to_query).collect::<Result<_>>()?)
+            }
+            Condition::Not { not } => QueryExpression::Not(Box::new(not.to_query()?)),
+            Condition::Field(f) => {
+                let field = f.field.clone();
+                let mut tests = Vec::new();
+                if let Some(v) = &f.eq {
+                    tests.push(QueryExpression::Eq {
+                        field: field.clone(),
+                        value: query_value(v)?,
+                    });
+                }
+                if let Some(v) = &f.ne {
+                    tests.push(QueryExpression::Ne {
+                        field: field.clone(),
+                        value: query_value(v)?,
+                    });
+                }
+                if let Some(vs) = &f.in_ {
+                    tests.push(QueryExpression::In {
+                        field: field.clone(),
+                        values: vs.iter().map(query_value).collect::<Result<_>>()?,
+                    });
+                }
+                if let Some(vs) = &f.not_in {
+                    tests.push(QueryExpression::NotIn {
+                        field: field.clone(),
+                        values: vs.iter().map(query_value).collect::<Result<_>>()?,
+                    });
+                }
+                if let Some(p) = &f.regex {
+                    regex::Regex::new(p).with_context(|| format!("invalid regex '{p}'"))?;
+                    tests.push(QueryExpression::Regex {
+                        field: field.clone(),
+                        pattern: p.clone(),
+                    });
+                }
+                if let Some(value) = f.gt {
+                    tests.push(QueryExpression::Gt {
+                        field: field.clone(),
+                        value,
+                    });
+                }
+                if let Some(value) = f.gte {
+                    tests.push(QueryExpression::Gte {
+                        field: field.clone(),
+                        value,
+                    });
+                }
+                if let Some(value) = f.lt {
+                    tests.push(QueryExpression::Lt {
+                        field: field.clone(),
+                        value,
+                    });
+                }
+                if let Some(value) = f.lte {
+                    tests.push(QueryExpression::Lte {
+                        field: field.clone(),
+                        value,
+                    });
+                }
+                match tests.len() {
+                    0 => bail!(
+                        "condition on '{}' has no test (eq, ne, in, not_in, regex, gt, gte, lt, lte)",
+                        f.field
+                    ),
+                    1 => tests.remove(0),
+                    _ => QueryExpression::And(tests),
                 }
             }
+        })
+    }
+}
 
-            references.insert(intent_ref.intent.clone(), intent_ref);
+/// How a request was routed by an auto-router.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchMethod {
+    /// A route's utterance was similar enough.
+    Semantic,
+    /// A route's `when` condition held.
+    Condition,
+    /// Nothing matched (or the best score was under the threshold): the default model.
+    Default,
+}
+
+impl MatchMethod {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MatchMethod::Semantic => "semantic",
+            MatchMethod::Condition => "condition",
+            MatchMethod::Default => "default",
         }
+    }
+}
 
-        tracing::info!(
-            "Initialized {} intent references for semantic routing",
-            references.len()
-        );
+/// The outcome of auto-routing one request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteMatch {
+    /// The alias the client asked for (`model_name` of the auto-router entry).
+    pub router: String,
+    /// The matched route's name; `None` when the default model was used.
+    pub route: Option<String>,
+    /// Best cosine similarity seen, when an embedding was computed.
+    pub score: Option<f32>,
+    pub method: MatchMethod,
+    /// Models to try, primary first.
+    pub models: Vec<String>,
+    /// Why the default was used, when it was (`below_threshold`, `no_user_text`, ...).
+    pub reason: Option<String>,
+}
 
-        Ok(())
+impl RouteMatch {
+    /// The route name for headers and logs (`default` for the default model).
+    pub fn route_name(&self) -> &str {
+        self.route.as_deref().unwrap_or("default")
     }
 
-    /// Classify request intent
-    pub async fn classify_intent(&self, text: &str) -> Result<IntentClassification> {
-        // Check cache first
-        let cache_key = Self::compute_cache_key(text);
-        if let Some(cached) = self.get_cached_embedding(&cache_key).await {
-            return self.classify_from_embedding(&cached).await;
+    /// Callback metadata (`ultrallm_router`, `ultrallm_route`, `ultrallm_route_method`,
+    /// `ultrallm_route_score`).
+    pub fn callback_metadata(&self) -> HashMap<String, Value> {
+        let mut m = HashMap::from([
+            (
+                "ultrallm_router".to_string(),
+                Value::from(self.router.clone()),
+            ),
+            ("ultrallm_route".to_string(), Value::from(self.route_name())),
+            (
+                "ultrallm_route_method".to_string(),
+                Value::from(self.method.as_str()),
+            ),
+        ]);
+        if let Some(score) = self.score {
+            m.insert(
+                "ultrallm_route_score".to_string(),
+                Value::from(f64::from(score)),
+            );
         }
-
-        // Compute embedding
-        let embedding = self.embedding_provider.embed(text).await?;
-
-        // Cache it
-        self.cache_embedding(&cache_key, embedding.clone()).await;
-
-        // Classify
-        self.classify_from_embedding(&embedding).await
+        m
     }
+}
 
-    /// Classify from a pre-computed embedding
-    async fn classify_from_embedding(&self, embedding: &[f32]) -> Result<IntentClassification> {
-        let references = self.intent_references.read().await;
+/// Embedded utterances, one row per text.
+struct Index {
+    rows: Vec<(usize, Vec<f32>)>,
+}
 
-        if references.is_empty() {
-            // No intent references configured, return general
-            return Ok(IntentClassification {
-                intent: Intent::General,
-                confidence: 0.0,
-                secondary_intents: vec![],
-                complexity: self.estimate_complexity_heuristic(""),
-            });
+/// One configured auto-router.
+pub struct AutoRouter {
+    alias: String,
+    routes: Vec<RouteSpec>,
+    default_model: String,
+    default_threshold: f32,
+    max_input_chars: usize,
+    conditions: Option<ConditionalStrategy>,
+    embedder: Option<Arc<dyn EmbeddingProvider>>,
+    index: RwLock<Option<Arc<Index>>>,
+    queries: RwLock<HashMap<String, Vec<f32>>>,
+}
+
+impl std::fmt::Debug for AutoRouter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AutoRouter")
+            .field("alias", &self.alias)
+            .field("routes", &self.routes.len())
+            .field("default_model", &self.default_model)
+            .finish()
+    }
+}
+
+fn string_param(entry: &ModelConfig, key: &str) -> Option<String> {
+    entry
+        .litellm_params
+        .additional_params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty())
+}
+
+impl AutoRouter {
+    /// Build from a `model_list` entry. `embedder` embeds with the entry's
+    /// `auto_router_embedding_model` (built by the caller, usually through the router);
+    /// `None` is allowed only when every route uses `when` alone.
+    pub fn from_entry(
+        entry: &ModelConfig,
+        embedder: impl FnOnce(&str) -> Arc<dyn EmbeddingProvider>,
+    ) -> Result<Self> {
+        let alias = entry.model_name.clone();
+        let params = &entry.litellm_params.additional_params;
+        let config: AutoRouterConfig = if let Some(inline) = params.get("auto_router_config") {
+            match inline {
+                Value::String(s) => serde_json::from_str(s)
+                    .or_else(|_| serde_saphyr::from_str(s))
+                    .with_context(|| {
+                        format!("auto-router '{alias}': invalid auto_router_config")
+                    })?,
+                other => serde_json::from_value(other.clone()).with_context(|| {
+                    format!("auto-router '{alias}': invalid auto_router_config")
+                })?,
+            }
+        } else if let Some(path) = string_param(entry, "auto_router_config_path") {
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("auto-router '{alias}': cannot read {path}"))?;
+            serde_json::from_str(&text)
+                .or_else(|_| serde_saphyr::from_str(&text))
+                .with_context(|| format!("auto-router '{alias}': invalid routes file {path}"))?
+        } else {
+            bail!("auto-router '{alias}' needs auto_router_config_path or auto_router_config");
+        };
+        let default_model = string_param(entry, "auto_router_default_model")
+            .ok_or_else(|| anyhow!("auto-router '{alias}' needs auto_router_default_model"))?;
+        let max_input_chars = params
+            .get("auto_router_max_input_chars")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(DEFAULT_MAX_INPUT_CHARS);
+        if config.routes.is_empty() {
+            bail!("auto-router '{alias}' has no routes");
         }
 
-        let mut scores: Vec<(Intent, f32)> = Vec::new();
-
-        for (intent, reference) in references.iter() {
-            if let Some(ref_embedding) = &reference.embedding {
-                let similarity = cosine_similarity(embedding, ref_embedding);
-                scores.push((intent.clone(), similarity));
+        let mut conditions = Vec::new();
+        for (i, route) in config.routes.iter().enumerate() {
+            if let Some(when) = &route.when {
+                let query = when
+                    .to_query()
+                    .with_context(|| format!("auto-router '{alias}', route '{}'", route.name))?;
+                conditions.push(RoutingCondition {
+                    query,
+                    target_model: Some(route.name.clone()),
+                    target_strategy: None,
+                    // Earlier routes win.
+                    priority: -(i as i32),
+                });
+            }
+            if route.when.is_none() && route.texts().is_empty() {
+                bail!(
+                    "auto-router '{alias}', route '{}': needs utterances, a description or `when`",
+                    route.name
+                );
             }
         }
-
-        // Sort by similarity descending
-        scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-        if scores.is_empty() {
-            return Ok(IntentClassification {
-                intent: Intent::General,
-                confidence: 0.0,
-                secondary_intents: vec![],
-                complexity: ComplexityLevel::Moderate,
-            });
-        }
-
-        let (primary_intent, primary_score) = scores[0].clone();
-        let secondary_intents: Vec<(Intent, f32)> = scores
-            .into_iter()
-            .skip(1)
-            .filter(|(_, score)| *score >= self.config.min_confidence)
-            .take(3)
-            .collect();
-
-        // Check if primary meets threshold
-        let intent = if primary_score >= self.config.default_threshold {
-            primary_intent
-        } else {
-            Intent::General
+        let semantic = config.routes.iter().any(|r| !r.texts().is_empty());
+        let embedder = match string_param(entry, "auto_router_embedding_model") {
+            Some(model) => Some(embedder(&model)),
+            None if semantic => {
+                bail!("auto-router '{alias}' needs auto_router_embedding_model")
+            }
+            None => None,
         };
+        let conditions = (!conditions.is_empty())
+            .then(|| ConditionalStrategy::new(conditions, Arc::new(SimpleStrategy)));
 
-        Ok(IntentClassification {
-            intent,
-            confidence: primary_score,
-            secondary_intents,
-            complexity: self.estimate_complexity_heuristic(""),
+        Ok(Self {
+            alias,
+            default_threshold: config.score_threshold.unwrap_or(DEFAULT_SCORE_THRESHOLD),
+            routes: config.routes,
+            default_model,
+            max_input_chars,
+            conditions,
+            embedder,
+            index: RwLock::new(None),
+            queries: RwLock::new(HashMap::new()),
         })
     }
 
-    /// Estimate complexity using heuristics
-    fn estimate_complexity_heuristic(&self, text: &str) -> ComplexityLevel {
-        let len = text.len();
-        let word_count = text.split_whitespace().count();
-
-        // Simple heuristics based on length and content
-        if word_count <= 5 || len < 20 {
-            return ComplexityLevel::Simple;
-        }
-
-        // Check for complexity indicators
-        let has_technical_terms = text.contains("implement")
-            || text.contains("algorithm")
-            || text.contains("architecture")
-            || text.contains("optimize");
-
-        let has_reasoning_terms = text.contains("explain")
-            || text.contains("analyze")
-            || text.contains("compare")
-            || text.contains("evaluate");
-
-        let has_complex_math = text.contains("integral")
-            || text.contains("derivative")
-            || text.contains("theorem")
-            || text.contains("proof");
-
-        if has_complex_math || (has_technical_terms && has_reasoning_terms) {
-            return ComplexityLevel::Expert;
-        }
-
-        if has_technical_terms || has_reasoning_terms || word_count > 50 {
-            return ComplexityLevel::Complex;
-        }
-
-        if word_count > 20 || len > 100 {
-            return ComplexityLevel::Moderate;
-        }
-
-        ComplexityLevel::Simple
+    pub fn alias(&self) -> &str {
+        &self.alias
     }
 
-    /// Get target models for an intent
-    fn get_models_for_intent(&self, intent: &Intent) -> Vec<String> {
-        self.config
-            .intent_models
-            .get(intent)
-            .cloned()
-            .unwrap_or_default()
+    pub fn routes(&self) -> &[RouteSpec] {
+        &self.routes
     }
 
-    /// Get target models for a complexity level
-    fn get_models_for_complexity(&self, complexity: &ComplexityLevel) -> Vec<String> {
-        self.config
-            .complexity_models
-            .get(complexity)
-            .cloned()
-            .unwrap_or_default()
+    pub fn default_model(&self) -> &str {
+        &self.default_model
     }
 
-    /// Select deployment based on classification
-    async fn select_by_classification<'a>(
+    /// Every model the router can send to (route pools and the default).
+    pub fn target_models(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.routes.iter().flat_map(RouteSpec::pool).collect();
+        out.push(self.default_model.clone());
+        out.dedup();
+        out
+    }
+
+    fn default_match(&self, score: Option<f32>, reason: &str) -> RouteMatch {
+        RouteMatch {
+            router: self.alias.clone(),
+            route: None,
+            score,
+            method: MatchMethod::Default,
+            models: vec![self.default_model.clone()],
+            reason: Some(reason.to_string()),
+        }
+    }
+
+    /// Embed every route's texts once (retried on the next request if it fails).
+    async fn index(&self, embedder: &Arc<dyn EmbeddingProvider>) -> Result<Arc<Index>> {
+        if let Some(index) = self.index.read().await.as_ref() {
+            return Ok(index.clone());
+        }
+        let mut slot = self.index.write().await;
+        if let Some(index) = slot.as_ref() {
+            return Ok(index.clone());
+        }
+        let mut owners = Vec::new();
+        let mut texts = Vec::new();
+        for (i, route) in self.routes.iter().enumerate() {
+            for t in route.texts() {
+                owners.push(i);
+                texts.push(t);
+            }
+        }
+        let vectors = embedder.embed_batch(&texts).await?;
+        if vectors.len() != texts.len() {
+            bail!(
+                "embedding model returned {} vectors for {} utterances",
+                vectors.len(),
+                texts.len()
+            );
+        }
+        let index = Arc::new(Index {
+            rows: owners.into_iter().zip(vectors).collect(),
+        });
+        *slot = Some(index.clone());
+        Ok(index)
+    }
+
+    async fn embed_query(
         &self,
-        deployments: &'a [&'a ModelConfig],
-        classification: &IntentClassification,
-    ) -> Option<RouteDecision<'a>> {
-        // Get candidate models for intent
-        let mut candidate_models = self.get_models_for_intent(&classification.intent);
+        embedder: &Arc<dyn EmbeddingProvider>,
+        text: &str,
+    ) -> Result<Vec<f32>> {
+        if let Some(v) = self.queries.read().await.get(text) {
+            return Ok(v.clone());
+        }
+        let v = embedder.embed(text).await?;
+        let mut cache = self.queries.write().await;
+        if cache.len() >= QUERY_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(text.to_string(), v.clone());
+        Ok(v)
+    }
 
-        // If using complexity, also consider complexity-based models
-        if self.config.use_complexity {
-            let complexity_models = self.get_models_for_complexity(&classification.complexity);
-            // Interleave complexity models
-            for model in complexity_models {
-                if !candidate_models.contains(&model) {
-                    candidate_models.push(model);
+    /// Route one request. Never fails: problems fall back to the default model.
+    pub async fn route(&self, messages: &Value, context: &RequestContext) -> RouteMatch {
+        if let Some(conditions) = &self.conditions {
+            if let Some(hit) = conditions.evaluate(context) {
+                let name = hit.target_model.clone().unwrap_or_default();
+                if let Some(route) = self.routes.iter().find(|r| r.name == name) {
+                    return RouteMatch {
+                        router: self.alias.clone(),
+                        route: Some(route.name.clone()),
+                        score: None,
+                        method: MatchMethod::Condition,
+                        models: route.pool(),
+                        reason: None,
+                    };
                 }
             }
         }
-
-        // Find matching deployment
-        for (i, deployment) in deployments.iter().enumerate() {
-            let model_name = &deployment.model_name;
-            let provider_model = &deployment.litellm_params.model;
-
-            for candidate in &candidate_models {
-                if model_name.contains(candidate) || provider_model.contains(candidate) {
-                    return Some(RouteDecision {
-                        deployment,
-                        index: i,
-                        estimated_cost: None,
-                        reason: format!(
-                            "semantic_{}_{}_conf_{:.2}",
-                            classification.intent.as_str(),
-                            classification.complexity.as_str(),
-                            classification.confidence
-                        ),
-                    });
-                }
-            }
-        }
-
-        None
-    }
-
-    /// Compute cache key for text
-    fn compute_cache_key(text: &str) -> String {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        let mut hasher = DefaultHasher::new();
-        text.hash(&mut hasher);
-        format!("{:x}", hasher.finish())
-    }
-
-    /// Get cached embedding
-    async fn get_cached_embedding(&self, key: &str) -> Option<Vec<f32>> {
-        let cache = self.embedding_cache.read().await;
-        if let Some(entry) = cache.get(key) {
-            if entry.created_at.elapsed().as_secs() < self.config.cache_ttl_secs {
-                return Some(entry.embedding.clone());
-            }
-        }
-        None
-    }
-
-    /// Cache an embedding
-    async fn cache_embedding(&self, key: &str, embedding: Vec<f32>) {
-        let mut cache = self.embedding_cache.write().await;
-        cache.insert(
-            key.to_string(),
-            EmbeddingCacheEntry {
-                embedding,
-                created_at: std::time::Instant::now(),
-            },
-        );
-
-        // Cleanup old entries if cache is too large
-        if cache.len() > 10000 {
-            let _now = std::time::Instant::now();
-            cache.retain(|_, v| v.created_at.elapsed().as_secs() < self.config.cache_ttl_secs);
-        }
-    }
-
-    /// Select deployment with extended context
-    pub async fn select_deployment_with_context<'a>(
-        &self,
-        deployments: &'a [&'a ModelConfig],
-        model_name: &str,
-        input_tokens: Option<u32>,
-        context: &ExtendedRouteContext,
-    ) -> Result<RouteDecision<'a>> {
-        // If no content provided, use fallback
-        let content = match &context.request_content {
-            Some(c) if !c.is_empty() => c,
-            _ => {
-                return self
-                    .fallback_strategy
-                    .select_deployment(deployments, model_name, input_tokens)
-                    .await
+        let Some(embedder) = &self.embedder else {
+            return self.default_match(None, "no_condition_matched");
+        };
+        let Some(text) = last_user_text(messages, self.max_input_chars) else {
+            return self.default_match(None, "no_user_text");
+        };
+        let index = match self.index(embedder).await {
+            Ok(i) => i,
+            Err(e) => {
+                tracing::warn!("auto-router '{}': cannot embed routes: {e:#}", self.alias);
+                return self.default_match(None, "embedding_error");
             }
         };
-
-        // Try to classify intent
-        let classification = match &context.classification {
-            Some(c) => c.clone(),
-            None => match self.classify_intent(content).await {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!("Intent classification failed: {}, using fallback", e);
-                    return self
-                        .fallback_strategy
-                        .select_deployment(deployments, model_name, input_tokens)
-                        .await;
-                }
-            },
+        let query = match self.embed_query(embedder, &text).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("auto-router '{}': cannot embed request: {e:#}", self.alias);
+                return self.default_match(None, "embedding_error");
+            }
         };
-
-        // Try to select based on classification
-        if let Some(decision) = self
-            .select_by_classification(deployments, &classification)
-            .await
-        {
-            return Ok(decision);
+        let best = index
+            .rows
+            .iter()
+            .map(|(i, v)| (*i, cosine_similarity(&query, v)))
+            .fold(None, |best: Option<(usize, f32)>, (i, s)| match best {
+                Some((_, b)) if b >= s => best,
+                _ => Some((i, s)),
+            });
+        let Some((i, score)) = best else {
+            return self.default_match(None, "no_routes");
+        };
+        let route = &self.routes[i];
+        let threshold = route.score_threshold.unwrap_or(self.default_threshold);
+        if score >= threshold {
+            RouteMatch {
+                router: self.alias.clone(),
+                route: Some(route.name.clone()),
+                score: Some(score),
+                method: MatchMethod::Semantic,
+                models: route.pool(),
+                reason: None,
+            }
+        } else {
+            self.default_match(Some(score), "below_threshold")
         }
-
-        // No matching deployment found, use fallback
-        self.fallback_strategy
-            .select_deployment(deployments, model_name, input_tokens)
-            .await
     }
 }
 
-#[async_trait]
-impl RoutingStrategy for SemanticRoutingStrategy {
-    async fn select_deployment<'a>(
-        &self,
-        deployments: &'a [&'a ModelConfig],
-        model_name: &str,
-        input_tokens: Option<u32>,
-    ) -> Result<RouteDecision<'a>> {
-        // Without context, fall back to default strategy
-        self.fallback_strategy
-            .select_deployment(deployments, model_name, input_tokens)
-            .await
+/// Text of the newest user message (string content, or the text parts of a content
+/// list), trimmed and cut to `max_chars` characters.
+pub fn last_user_text(messages: &Value, max_chars: usize) -> Option<String> {
+    let msg = messages
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))?;
+    let text = match msg.get("content")? {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| match p {
+                Value::String(s) => Some(s.as_str()),
+                _ if p.get("type").and_then(Value::as_str) == Some("text") => {
+                    p.get("text").and_then(Value::as_str)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
     }
-
-    fn name(&self) -> &str {
-        "semantic"
-    }
+    Some(text.chars().take(max_chars).collect())
 }
 
-/// Compute cosine similarity between two vectors
-fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-    if a.len() != b.len() || a.is_empty() {
-        return 0.0;
-    }
-
-    let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
-    let norm_a: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let norm_b: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-
-    if norm_a > 0.0 && norm_b > 0.0 {
-        dot / (norm_a * norm_b)
-    } else {
-        0.0
-    }
+/// Every auto-router in the config, by alias.
+#[derive(Default)]
+pub struct AutoRouters {
+    by_alias: HashMap<String, Arc<AutoRouter>>,
 }
 
-/// Default intent examples for initialization
-pub fn default_intent_references() -> Vec<IntentReference> {
-    vec![
-        IntentReference {
-            intent: Intent::Code,
-            examples: vec![
-                "Write a Python function to sort a list".to_string(),
-                "Create a REST API endpoint in Node.js".to_string(),
-                "Implement a binary search algorithm".to_string(),
-                "Debug this JavaScript code".to_string(),
-                "Write unit tests for this class".to_string(),
-                "Refactor this function to be more efficient".to_string(),
-            ],
-            embedding: None,
-            threshold: 0.72,
-        },
-        IntentReference {
-            intent: Intent::Math,
-            examples: vec![
-                "Solve this calculus problem".to_string(),
-                "Calculate the integral of x squared".to_string(),
-                "Prove that the square root of 2 is irrational".to_string(),
-                "What is the derivative of sin(x)".to_string(),
-                "Solve this system of linear equations".to_string(),
-            ],
-            embedding: None,
-            threshold: 0.72,
-        },
-        IntentReference {
-            intent: Intent::Creative,
-            examples: vec![
-                "Write a short story about a dragon".to_string(),
-                "Compose a poem about nature".to_string(),
-                "Create a fictional character description".to_string(),
-                "Write a creative essay about time travel".to_string(),
-                "Generate a song lyrics about love".to_string(),
-            ],
-            embedding: None,
-            threshold: 0.70,
-        },
-        IntentReference {
-            intent: Intent::Factual,
-            examples: vec![
-                "What is the capital of France".to_string(),
-                "Who invented the telephone".to_string(),
-                "When did World War II end".to_string(),
-                "How does photosynthesis work".to_string(),
-                "What causes earthquakes".to_string(),
-            ],
-            embedding: None,
-            threshold: 0.70,
-        },
-        IntentReference {
-            intent: Intent::Conversation,
-            examples: vec![
-                "Hello".to_string(),
-                "Hi there".to_string(),
-                "How are you".to_string(),
-                "Good morning".to_string(),
-                "Thanks for your help".to_string(),
-                "Bye".to_string(),
-            ],
-            embedding: None,
-            threshold: 0.65,
-        },
-        IntentReference {
-            intent: Intent::DocumentAnalysis,
-            examples: vec![
-                "Summarize this document".to_string(),
-                "What are the key points in this article".to_string(),
-                "Analyze the tone of this text".to_string(),
-                "Extract the main arguments from this essay".to_string(),
-            ],
-            embedding: None,
-            threshold: 0.72,
-        },
-        IntentReference {
-            intent: Intent::Translation,
-            examples: vec![
-                "Translate this to Spanish".to_string(),
-                "How do you say hello in Japanese".to_string(),
-                "Convert this English text to French".to_string(),
-                "Translate from German to English".to_string(),
-            ],
-            embedding: None,
-            threshold: 0.75,
-        },
-    ]
+impl AutoRouters {
+    /// Build every `auto_router/...` entry of `model_list`.
+    pub fn from_model_list(
+        model_list: &[ModelConfig],
+        embedder: impl Fn(&str) -> Arc<dyn EmbeddingProvider>,
+    ) -> Result<Self> {
+        let mut by_alias = HashMap::new();
+        for entry in model_list.iter().filter(|m| is_auto_router(m)) {
+            let router = AutoRouter::from_entry(entry, &embedder)?;
+            tracing::info!(
+                "Auto-router '{}': {} route(s), default model '{}'",
+                router.alias,
+                router.routes.len(),
+                router.default_model
+            );
+            by_alias.insert(router.alias.clone(), Arc::new(router));
+        }
+        Ok(Self { by_alias })
+    }
+
+    pub fn get(&self, alias: &str) -> Option<Arc<AutoRouter>> {
+        self.by_alias.get(alias).cloned()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_alias.is_empty()
+    }
+
+    pub fn aliases(&self) -> impl Iterator<Item = &str> {
+        self.by_alias.keys().map(String::as_str)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::config::LiteLLMParams;
+    use async_trait::async_trait;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    fn test_intent_from_str() {
-        assert_eq!(Intent::from_str("code"), Some(Intent::Code));
-        assert_eq!(Intent::from_str("MATH"), Some(Intent::Math));
-        assert_eq!(Intent::from_str("creative"), Some(Intent::Creative));
-        assert_eq!(Intent::from_str("unknown"), None);
+    /// Bag-of-words embedder over a tiny vocabulary, counting calls.
+    struct Words {
+        calls: AtomicUsize,
+        fail: bool,
+    }
+
+    const VOCAB: &[&str] = &[
+        "code", "python", "function", "bug", "poem", "story", "write", "invoice", "refund",
+        "billing",
+    ];
+
+    #[async_trait]
+    impl EmbeddingProvider for Words {
+        async fn embed(&self, text: &str) -> Result<Vec<f32>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                bail!("embedding service down");
+            }
+            let lower = text.to_lowercase();
+            let mut v: Vec<f32> = VOCAB
+                .iter()
+                .map(|w| if lower.contains(w) { 1.0 } else { 0.0 })
+                .collect();
+            v.push(0.05);
+            Ok(v)
+        }
+        fn dimension(&self) -> usize {
+            VOCAB.len() + 1
+        }
+        fn name(&self) -> &str {
+            "words"
+        }
+    }
+
+    fn entry(params: Value) -> ModelConfig {
+        let mut p = json!({"model": "auto_router/support"});
+        p.as_object_mut()
+            .unwrap()
+            .extend(params.as_object().unwrap().clone());
+        ModelConfig {
+            model_name: "auto".into(),
+            litellm_params: serde_json::from_value::<LiteLLMParams>(p).unwrap(),
+            model_info: None,
+            rpm: None,
+            tpm: None,
+            tags: None,
+        }
+    }
+
+    fn router(fail: bool) -> (AutoRouter, Arc<Words>) {
+        let words = Arc::new(Words {
+            calls: AtomicUsize::new(0),
+            fail,
+        });
+        let w = words.clone();
+        let r = AutoRouter::from_entry(
+            &entry(json!({
+                "auto_router_default_model": "small",
+                "auto_router_embedding_model": "embedder",
+                "auto_router_config": {
+                    "routes": [
+                        {"name": "coding", "description": "write and fix code",
+                         "utterances": ["write a python function", "fix this bug in my code"],
+                         "score_threshold": 0.6, "models": ["coder-large", "coder-small"]},
+                        {"name": "creative", "utterances": ["write a poem", "tell me a story"]},
+                        {"name": "billing", "description": "refund and invoice questions"},
+                        {"name": "vip", "when": {"field": "metadata.tier", "eq": "vip"},
+                         "models": ["frontier"]}
+                    ]
+                }
+            })),
+            |_| w.clone() as Arc<dyn EmbeddingProvider>,
+        )
+        .unwrap();
+        (r, words)
+    }
+
+    fn user(text: &str) -> Value {
+        json!([{"role": "system", "content": "be nice"}, {"role": "user", "content": text}])
+    }
+
+    #[tokio::test]
+    async fn matches_the_most_similar_route_with_its_pool() {
+        let (r, _) = router(false);
+        let m = r
+            .route(
+                &user("please fix the bug in my python code"),
+                &RequestContext::default(),
+            )
+            .await;
+        assert_eq!(m.route.as_deref(), Some("coding"));
+        assert_eq!(m.method, MatchMethod::Semantic);
+        assert_eq!(m.models, ["coder-large", "coder-small"]);
+        assert!(m.score.unwrap() >= 0.6);
+
+        // LiteLLM shape: the route name is the model.
+        let m = r
+            .route(&user("write a poem"), &RequestContext::default())
+            .await;
+        assert_eq!(m.route.as_deref(), Some("creative"));
+        assert_eq!(m.models, ["creative"]);
+
+        // A route without utterances matches on its description.
+        let m = r
+            .route(
+                &user("where is my refund for this invoice"),
+                &RequestContext::default(),
+            )
+            .await;
+        assert_eq!(m.route.as_deref(), Some("billing"));
+    }
+
+    #[tokio::test]
+    async fn below_threshold_goes_to_the_default_model() {
+        let (r, _) = router(false);
+        let m = r
+            .route(&user("what's the weather like"), &RequestContext::default())
+            .await;
+        assert_eq!(m.method, MatchMethod::Default);
+        assert_eq!(m.models, ["small"]);
+        assert_eq!(m.reason.as_deref(), Some("below_threshold"));
+        assert!(m.score.is_some());
+    }
+
+    #[tokio::test]
+    async fn conditions_win_without_an_embedding_call() {
+        let (r, words) = router(false);
+        let ctx = RequestContext {
+            metadata: HashMap::from([("tier".to_string(), json!("vip"))]),
+            ..Default::default()
+        };
+        let m = r.route(&user("write a poem"), &ctx).await;
+        assert_eq!(m.route.as_deref(), Some("vip"));
+        assert_eq!(m.method, MatchMethod::Condition);
+        assert_eq!(m.models, ["frontier"]);
+        assert_eq!(words.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn utterances_are_embedded_once_and_queries_cached() {
+        let (r, words) = router(false);
+        for _ in 0..3 {
+            r.route(&user("write a poem"), &RequestContext::default())
+                .await;
+        }
+        // 2 + 2 utterances + 1 description, then one query embedding.
+        assert_eq!(words.calls.load(Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test]
+    async fn embedding_errors_and_missing_text_fall_back_to_default() {
+        let (r, _) = router(true);
+        let m = r
+            .route(&user("write a poem"), &RequestContext::default())
+            .await;
+        assert_eq!(m.models, ["small"]);
+        assert_eq!(m.reason.as_deref(), Some("embedding_error"));
+
+        let (r, _) = router(false);
+        let m = r
+            .route(
+                &json!([{"role": "assistant", "content": "hi"}]),
+                &RequestContext::default(),
+            )
+            .await;
+        assert_eq!(m.reason.as_deref(), Some("no_user_text"));
     }
 
     #[test]
-    fn test_cosine_similarity() {
-        let a = vec![1.0, 0.0, 0.0];
-        let b = vec![1.0, 0.0, 0.0];
-        assert!((cosine_similarity(&a, &b) - 1.0).abs() < 0.001);
-
-        let a = vec![1.0, 0.0, 0.0];
-        let b = vec![0.0, 1.0, 0.0];
-        assert!((cosine_similarity(&a, &b) - 0.0).abs() < 0.001);
+    fn last_user_text_reads_parts_and_truncates() {
+        let msgs = json!([
+            {"role": "user", "content": "old"},
+            {"role": "assistant", "content": "x"},
+            {"role": "user", "content": [{"type": "text", "text": "héllo"},
+                                         {"type": "image_url", "image_url": {"url": "u"}},
+                                         {"type": "text", "text": "world"}]}
+        ]);
+        assert_eq!(last_user_text(&msgs, 100).as_deref(), Some("héllo\nworld"));
+        assert_eq!(last_user_text(&msgs, 3).as_deref(), Some("hél"));
     }
 
     #[test]
-    fn test_default_intent_references() {
-        let refs = default_intent_references();
-        assert!(refs.len() >= 5);
-        assert!(refs.iter().any(|r| r.intent == Intent::Code));
-        assert!(refs.iter().any(|r| r.intent == Intent::Math));
+    fn config_errors_are_reported() {
+        let none = |_: &str| -> Arc<dyn EmbeddingProvider> { unreachable!() };
+        let err =
+            AutoRouter::from_entry(&entry(json!({"auto_router_config": {"routes": []}})), none)
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("auto_router_default_model")
+                || err.to_string().contains("no routes")
+        );
+        let err = AutoRouter::from_entry(
+            &entry(json!({
+                "auto_router_default_model": "small",
+                "auto_router_config": {"routes": [{"name": "a", "utterances": ["x"]}]}
+            })),
+            none,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("auto_router_embedding_model"));
+        let err = AutoRouter::from_entry(
+            &entry(json!({
+                "auto_router_default_model": "small",
+                "auto_router_config": {"routes": [{"name": "a", "when": {"field": "metadata.x"}}]}
+            })),
+            none,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("no test"));
+    }
+
+    #[tokio::test]
+    async fn reads_litellm_router_json_from_a_path() {
+        // LiteLLM's router.json shape, with its unused fields.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("router.json");
+        std::fs::write(
+            &path,
+            r#"{"encoder_type": "openai", "encoder_name": "text-embedding-3-large",
+                "routes": [{"name": "litellm-gpt-4.1", "utterances": ["write some python code"],
+                            "description": "coding assistant", "function_schemas": null,
+                            "llm": null, "score_threshold": 0.5, "metadata": {}}]}"#,
+        )
+        .unwrap();
+        let words: Arc<dyn EmbeddingProvider> = Arc::new(Words {
+            calls: AtomicUsize::new(0),
+            fail: false,
+        });
+        let r = AutoRouter::from_entry(
+            &entry(json!({
+                "auto_router_config_path": path.to_str().unwrap(),
+                "auto_router_default_model": "gpt-4o-mini",
+                "auto_router_embedding_model": "custom-text-embedding-model",
+            })),
+            |model| {
+                assert_eq!(model, "custom-text-embedding-model");
+                words.clone()
+            },
+        )
+        .unwrap();
+        let m = r
+            .route(&user("python code please"), &RequestContext::default())
+            .await;
+        assert_eq!(m.models, ["litellm-gpt-4.1"]);
+        assert_eq!(r.target_models(), ["litellm-gpt-4.1", "gpt-4o-mini"]);
+    }
+
+    #[test]
+    fn conditions_compile_from_yaml() {
+        let c: Condition = serde_saphyr::from_str(
+            "any: [{field: tags, in: [batch]}, {all: [{field: params.max_tokens, gt: 4000}, {not: {field: user.id, eq: bob}}]}]",
+        )
+        .unwrap();
+        let q = c.to_query().unwrap();
+        let mut ctx = RequestContext {
+            tags: vec!["batch".into()],
+            ..Default::default()
+        };
+        assert!(q.evaluate(&ctx));
+        ctx.tags.clear();
+        ctx.params.insert("max_tokens".into(), json!(5000));
+        assert!(q.evaluate(&ctx));
+        ctx.user_id = Some("bob".into());
+        assert!(!q.evaluate(&ctx));
     }
 }
