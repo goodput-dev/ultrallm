@@ -250,13 +250,7 @@ pub async fn chat_completions(
                 created_at: Utc::now(),
             };
 
-            // Store log in database (fire and forget to not block response)
-            let db = state.database.clone();
-            tokio::spawn(async move {
-                if let Err(err) = db.request_logs().create(request_log).await {
-                    tracing::warn!("Failed to log request: {}", err);
-                }
-            });
+            state.record_request_log(request_log);
 
             (StatusCode::OK, Json(response)).into_response()
         }
@@ -285,12 +279,7 @@ pub async fn chat_completions(
                 created_at: Utc::now(),
             };
 
-            let db = state.database.clone();
-            tokio::spawn(async move {
-                if let Err(err) = db.request_logs().create(request_log).await {
-                    tracing::warn!("Failed to log request: {}", err);
-                }
-            });
+            state.record_request_log(request_log);
 
             let error =
                 ErrorResponse::new("completion_error", error_status.as_str(), error_message);
@@ -538,13 +527,7 @@ pub async fn completions(
                 )
                 .await;
 
-            // Store log in database (fire and forget to not block response)
-            let db = state.database.clone();
-            tokio::spawn(async move {
-                if let Err(err) = db.request_logs().create(request_log).await {
-                    tracing::warn!("Failed to log request: {}", err);
-                }
-            });
+            state.record_request_log(request_log);
 
             (StatusCode::OK, Json(response)).into_response()
         }
@@ -583,12 +566,7 @@ pub async fn completions(
                 )
                 .await;
 
-            let db = state.database.clone();
-            tokio::spawn(async move {
-                if let Err(err) = db.request_logs().create(request_log).await {
-                    tracing::warn!("Failed to log request: {}", err);
-                }
-            });
+            state.record_request_log(request_log);
 
             let error =
                 ErrorResponse::new("completion_error", error_status.as_str(), error_message);
