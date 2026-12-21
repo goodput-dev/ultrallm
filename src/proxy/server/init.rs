@@ -20,6 +20,30 @@ impl ProxyServer {
         database.initialize().await?;
         let database: Arc<dyn DatabaseAdapter> = Arc::from(database);
 
+        // turn_off_message_logging: clear message content stored by earlier versions, once.
+        let message_logging_off = config
+            .litellm_settings
+            .as_ref()
+            .and_then(|s| s.turn_off_message_logging)
+            .unwrap_or(false);
+        match crate::proxy::database::purge_message_content_on_startup(
+            database.as_ref(),
+            message_logging_off,
+        )
+        .await
+        {
+            Ok(Some(cleared)) => tracing::info!(
+                cleared,
+                "turn_off_message_logging: cleared stored message content from request logs"
+            ),
+            Ok(None) => {}
+            // Not fatal: the marker is only written on success, so the next start retries.
+            Err(e) => tracing::warn!(
+                "turn_off_message_logging: could not clear stored message content: {e}; \
+                 run `ultrallm admin purge-message-content`"
+            ),
+        }
+
         // Initialize authentication service.
         // Master key comes from the resolved config (which already incorporates
         // general_settings.master_key for LiteLLM compatibility and the

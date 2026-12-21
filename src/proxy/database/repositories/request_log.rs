@@ -11,6 +11,14 @@ use crate::proxy::database::models::{RequestLog, RequestMetrics};
 use crate::proxy::utils::redact_sensitive_fields;
 use std::collections::HashMap;
 
+/// Marker recorded in `_migrations` once stored message content has been cleared.
+pub const PURGE_MESSAGE_CONTENT_MARKER: &str = "purge_message_content_v1";
+
+/// Clears stored request and response content; rows without content are not touched.
+const CLEAR_MESSAGE_CONTENT_SQL: &str =
+    "UPDATE request_logs SET request_body = NULL, response_body = NULL
+     WHERE request_body IS NOT NULL OR response_body IS NOT NULL";
+
 /// SQLite request log repository
 pub struct SqliteRequestLogRepository {
     pool: Pool<Sqlite>,
@@ -264,6 +272,51 @@ impl RequestLogRepository for SqliteRequestLogRepository {
             .await?;
         Ok(result.rows_affected())
     }
+
+    async fn count_with_message_content(&self) -> Result<i64> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) as count FROM request_logs
+             WHERE request_body IS NOT NULL OR response_body IS NOT NULL",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get("count"))
+    }
+
+    async fn purge_message_content(&self) -> Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        let cleared = sqlx::query(CLEAR_MESSAGE_CONTENT_SQL)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        sqlx::query("INSERT OR IGNORE INTO _migrations (name) VALUES (?)")
+            .bind(PURGE_MESSAGE_CONTENT_MARKER)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(cleared)
+    }
+
+    async fn purge_message_content_once(&self) -> Result<Option<u64>> {
+        let mut tx = self.pool.begin().await?;
+        // The marker insert is the lock: a second instance starting at the same time sees
+        // the row and does nothing.
+        let claimed = sqlx::query("INSERT OR IGNORE INTO _migrations (name) VALUES (?)")
+            .bind(PURGE_MESSAGE_CONTENT_MARKER)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if claimed == 0 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let cleared = sqlx::query(CLEAR_MESSAGE_CONTENT_SQL)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(Some(cleared))
+    }
 }
 
 /// PostgreSQL request log repository
@@ -505,6 +558,52 @@ impl RequestLogRepository for PostgresRequestLogRepository {
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected())
+    }
+
+    async fn count_with_message_content(&self) -> Result<i64> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) as count FROM request_logs
+             WHERE request_body IS NOT NULL OR response_body IS NOT NULL",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get("count"))
+    }
+
+    async fn purge_message_content(&self) -> Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        let cleared = sqlx::query(CLEAR_MESSAGE_CONTENT_SQL)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        sqlx::query("INSERT INTO _migrations (name) VALUES ($1) ON CONFLICT (name) DO NOTHING")
+            .bind(PURGE_MESSAGE_CONTENT_MARKER)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(cleared)
+    }
+
+    async fn purge_message_content_once(&self) -> Result<Option<u64>> {
+        let mut tx = self.pool.begin().await?;
+        // The marker insert is the lock: a second instance starting at the same time sees
+        // the row and does nothing.
+        let claimed =
+            sqlx::query("INSERT INTO _migrations (name) VALUES ($1) ON CONFLICT (name) DO NOTHING")
+                .bind(PURGE_MESSAGE_CONTENT_MARKER)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        if claimed == 0 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let cleared = sqlx::query(CLEAR_MESSAGE_CONTENT_SQL)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(Some(cleared))
     }
 }
 

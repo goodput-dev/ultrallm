@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Message logging hardening:** with `litellm_settings.turn_off_message_logging: true`,
+  earlier versions could still keep prompt and response text in the `request_body` and
+  `response_body` columns of `request_logs` for some endpoints. The first start after
+  upgrading, with the setting on, clears those two columns on every existing request log
+  once and records that it ran (`purge_message_content_v1` in `_migrations`), so later
+  starts skip it. Token counts, cost, latency, status and other metadata are kept. With the
+  setting off nothing is changed.
+- **`ultrallm admin purge-message-content`** clears the same columns on demand, on SQLite
+  and PostgreSQL; `--dry-run` only reports how many request logs hold content.
+
+  **What operators should do:** if you run with `turn_off_message_logging` on, upgrade and
+  start the gateway; the log line `cleared stored message content from request logs` reports
+  how many rows were cleared. If that step logs a warning, or you want to clear content
+  without restarting, run `ultrallm admin purge-message-content` (it reads the database from
+  the config at `ULTRALLM_CONFIG`). Database backups and replicas taken before the upgrade
+  can still hold the old content: expire or clean them under your retention policy.
+
 ## [0.2.1] - 2026-12-13
 
 ### Fixed

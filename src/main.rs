@@ -126,6 +126,14 @@ enum AdminCommands {
         #[arg(short, long)]
         user_email: Option<String>,
     },
+
+    /// Clear stored prompt and response content (`request_body`, `response_body`) from
+    /// every request log. Token counts, cost and other metadata are kept.
+    PurgeMessageContent {
+        /// Only report how many request logs hold content; change nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[tokio::main]
@@ -449,6 +457,18 @@ async fn main() -> Result<()> {
                     }
                 }
 
+                AdminCommands::PurgeMessageContent { dry_run } => {
+                    let logs = database.request_logs();
+                    if dry_run {
+                        let count = logs.count_with_message_content().await?;
+                        println!("{count} request log(s) hold prompt or response content");
+                    } else {
+                        let cleared = logs.purge_message_content().await?;
+                        println!(
+                            "Cleared prompt and response content from {cleared} request log(s)"
+                        );
+                    }
+                }
                 AdminCommands::ListApiKeys { user_email } => {
                     if let Some(email) = user_email {
                         tracing::info!("Listing API keys for user: {}", email);
