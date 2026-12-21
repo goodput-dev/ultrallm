@@ -53,11 +53,18 @@ pub async fn chat_completions_integrated(
 
     // Extract fields to avoid borrow issues
     // Use get_model() to apply default model from config if not specified
-    let model_name = request.get_model(&state);
+    let mut model_name = request.get_model(&state);
     let mut messages = request.messages.clone();
     let requested_guardrails = crate::proxy::guardrails::manager::requested_guardrails(
         &serde_json::json!({"guardrails": request.guardrails, "metadata": request.metadata}),
     );
+    let mut route_options = crate::proxy::router::RouteOptions {
+        tags: crate::proxy::router::tags::request_tags(
+            &headers,
+            &serde_json::json!({"tags": request.extra.get("tags"), "metadata": request.metadata}),
+        ),
+        ..Default::default()
+    };
 
     // 1. AUTHENTICATION
     let user_context = match extract_user_context(&state, &headers).await {
@@ -108,6 +115,19 @@ pub async fn chat_completions_integrated(
             "Chat completions permission required",
         );
     }
+
+    // 2.2 AUTO-ROUTING: a router alias becomes the matched route's model.
+    let route_match = crate::proxy::pipeline::stages::resolve_route(
+        &state,
+        &mut model_name,
+        &mut route_options,
+        &headers,
+        &messages,
+        &params,
+        &request.metadata.clone().unwrap_or_default(),
+        Some(&user_context),
+    )
+    .await;
 
     // 2.5 INPUT GUARDRAILS (pre_call: block or mask the messages sent upstream;
     // during_call: started now, awaited before anything is returned)
@@ -363,8 +383,8 @@ pub async fn chat_completions_integrated(
         model: model_name.clone(),
         provider: String::new(), // Will be set after routing
         start_time: chrono::Utc::now().timestamp_millis(),
-        metadata: std::collections::HashMap::new(),
-        tags: vec![],
+        metadata: crate::proxy::router::callback_metadata(route_match.as_ref(), &route_options),
+        tags: route_options.tags.clone(),
     };
 
     let callback_request_data = CallbackRequestData {
@@ -385,23 +405,28 @@ pub async fn chat_completions_integrated(
 
         let streaming_attempt = state
             .router
-            .execute_with_retries(&model_name, Some(estimated_input_tokens), |provider| {
-                let messages_clone = messages.clone();
-                let params_clone = params.clone();
-                async move {
-                    if !provider.supports_streaming() {
-                        return Err(StreamingNotSupportedError.into());
-                    }
+            .execute_with_options(
+                &model_name,
+                Some(estimated_input_tokens),
+                &route_options,
+                |provider| {
+                    let messages_clone = messages.clone();
+                    let params_clone = params.clone();
+                    async move {
+                        if !provider.supports_streaming() {
+                            return Err(StreamingNotSupportedError.into());
+                        }
 
-                    match provider
-                        .chat_completion_stream(messages_clone, params_clone)
-                        .await?
-                    {
-                        Some(response) => Ok(response),
-                        None => Err(StreamingNotSupportedError.into()),
+                        match provider
+                            .chat_completion_stream(messages_clone, params_clone)
+                            .await?
+                        {
+                            Some(response) => Ok(response),
+                            None => Err(StreamingNotSupportedError.into()),
+                        }
                     }
-                }
-            })
+                },
+            )
             .await;
 
         match streaming_attempt {
@@ -478,6 +503,11 @@ pub async fn chat_completions_integrated(
                         if let Some(lookup) = &cache_lookup {
                             set_cache_key_header(&mut sse_response, &lookup.key);
                         }
+                        crate::proxy::pipeline::stages::add_route_headers(
+                            &mut sse_response,
+                            route_match.as_ref(),
+                            &route_options,
+                        );
                         trigger_webhook(
                             &state,
                             WebhookEvent::StreamingStarted,
@@ -518,6 +548,9 @@ pub async fn chat_completions_integrated(
                                 .with_params(&params)
                                 .with_deployment(Some(route_result.deployment_id.clone()));
                         event.request_id = request_id.to_string();
+                        event.tags = route_options.tags.clone();
+                        event.route = route_match.clone();
+                        event.affinity = route_options.affinity();
                         event.provider = Some(provider_name.clone());
                         event.start_time = SystemTime::now()
                             .checked_sub(start_time.elapsed())
@@ -565,6 +598,9 @@ pub async fn chat_completions_integrated(
                             .with_input(messages.clone())
                             .with_params(&params);
                     event.request_id = request_id.to_string();
+                    event.tags = route_options.tags.clone();
+                    event.route = route_match.clone();
+                    event.affinity = route_options.affinity();
                     event.stream = true;
                     event.start_time = SystemTime::now()
                         .checked_sub(start_time.elapsed())
@@ -613,16 +649,21 @@ pub async fn chat_completions_integrated(
     // 8. EXECUTE REQUEST with retries and fallbacks via router
     let response_result = state
         .router
-        .execute_with_retries(&model_name, Some(estimated_input_tokens), |provider| {
-            let messages_clone = messages.clone();
-            let params_clone = params.clone();
-            let provider_name = provider.get_provider_name().to_string();
-            state
-                .observability
-                .observe_attempt(&model_name, &provider_name, async move {
-                    provider.chat_completion(messages_clone, params_clone).await
-                })
-        })
+        .execute_with_options(
+            &model_name,
+            Some(estimated_input_tokens),
+            &route_options,
+            |provider| {
+                let messages_clone = messages.clone();
+                let params_clone = params.clone();
+                let provider_name = provider.get_provider_name().to_string();
+                state
+                    .observability
+                    .observe_attempt(&model_name, &provider_name, async move {
+                        provider.chat_completion(messages_clone, params_clone).await
+                    })
+            },
+        )
         .await;
 
     match response_result {
@@ -824,7 +865,13 @@ pub async fn chat_completions_integrated(
             )
             .await;
 
-            (StatusCode::OK, Json(response)).into_response()
+            let mut resp = (StatusCode::OK, Json(response)).into_response();
+            crate::proxy::pipeline::stages::add_route_headers(
+                &mut resp,
+                route_match.as_ref(),
+                &route_options,
+            );
+            resp
         }
         Err(err) => {
             let error_message = err.to_string();

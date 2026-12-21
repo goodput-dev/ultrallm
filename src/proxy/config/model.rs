@@ -170,6 +170,11 @@ pub struct RouterSettings {
     /// Enable tag-based filtering for model selection
     pub enable_tag_filtering: Option<bool>,
 
+    /// With several plain request tags, a deployment needs any one of them (`true`, the
+    /// default) or all of them (`false`).
+    #[serde(default)]
+    pub tag_filtering_match_any: Option<bool>,
+
     /// Group models for shared caching (model_name -> group_name). Also accepts
     /// LiteLLM's list form, `[["gpt-4o", "azure-gpt-4o"], ...]`.
     #[serde(default, deserialize_with = "de_caching_groups")]
@@ -183,6 +188,49 @@ pub struct RouterSettings {
     // =========================================================================
     /// Enable semantic/intent-based routing
     pub semantic_routing: Option<SemanticRoutingConfigYaml>,
+
+    /// Session affinity (`X-Model-Affinity` / `X-Session-Id`). On by default with Plano's
+    /// defaults; `enabled: false` turns it off.
+    #[serde(default)]
+    pub session_affinity: Option<SessionAffinitySettings>,
+}
+
+/// `router_settings.session_affinity`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionAffinitySettings {
+    /// Honour the session headers (default `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Seconds a pin stays valid after it was last used (Plano's default: 600).
+    #[serde(default = "default_ttl")]
+    pub session_ttl_seconds: u64,
+    /// Most sessions kept; the least recently used is dropped first.
+    #[serde(default = "default_max_entries")]
+    pub session_max_entries: usize,
+    /// Route afresh on each new user turn, never inside a tool loop.
+    #[serde(default)]
+    pub route_on_user_only: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_ttl() -> u64 {
+    600
+}
+fn default_max_entries() -> usize {
+    10_000
+}
+
+impl Default for SessionAffinitySettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            session_ttl_seconds: default_ttl(),
+            session_max_entries: default_max_entries(),
+            route_on_user_only: false,
+        }
+    }
 }
 
 /// YAML configuration for semantic routing

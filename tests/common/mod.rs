@@ -41,6 +41,14 @@ impl Proxy {
     /// Start the proxy with `model_list`, one attempt per request (no
     /// retries, so error tests see the first upstream answer).
     pub async fn start(model_list: Vec<ModelConfig>) -> Self {
+        Self::start_with(model_list, |_| {}).await
+    }
+
+    /// [`Self::start`], then `configure` adjusts the config before the server starts.
+    pub async fn start_with(
+        model_list: Vec<ModelConfig>,
+        configure: impl FnOnce(&mut ProxyConfig),
+    ) -> Self {
         let master_key = random_secret("sk-proxy-master");
         let mut config = ProxyConfig::default_dev();
         config.model_list = model_list;
@@ -67,6 +75,7 @@ impl Proxy {
                 ..Default::default()
             });
         }
+        configure(&mut config);
         let server = ProxyServer::new(config).await.expect("server init");
         let app = server.create_router();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -181,4 +190,77 @@ pub fn map(pairs: &[(&str, Value)]) -> HashMap<String, Value> {
         .iter()
         .map(|(k, v)| (k.to_string(), v.clone()))
         .collect()
+}
+
+/// A simllm server (the synthetic upstream) for end-to-end tests, killed on drop.
+pub struct Simllm {
+    child: std::process::Child,
+    pub base: String,
+    _storage: tempfile::TempDir,
+}
+
+impl Drop for Simllm {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Simllm {
+    /// Start simllm from `SIMLLM_BIN` with `tests/fixtures/simllm/simllm.yaml`, or
+    /// `None` (the caller skips) when `SIMLLM_BIN` is not set.
+    pub async fn start() -> Option<Self> {
+        let Ok(bin) = std::env::var("SIMLLM_BIN") else {
+            eprintln!("SIMLLM_BIN is not set; skipping this simllm test");
+            return None;
+        };
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let storage = tempfile::tempdir().unwrap();
+        let config = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/simllm/simllm.yaml"
+        );
+        let child = std::process::Command::new(bin)
+            .args(["serve", "--config", config, "--listen"])
+            .arg(format!("127.0.0.1:{port}"))
+            .arg("--storage")
+            .arg(storage.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .expect("start simllm");
+        let sim = Self {
+            child,
+            base: format!("http://127.0.0.1:{port}"),
+            _storage: storage,
+        };
+        let client = reqwest::Client::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if let Ok(r) = client.get(format!("{}/v1/models", sim.base)).send().await {
+                if r.status().is_success() {
+                    break;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "simllm did not start");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        Some(sim)
+    }
+
+    /// An OpenAI-compatible deployment of `model_name` that asks simllm for
+    /// `upstream_model` (simllm echoes it back as the response `model`).
+    pub fn deployment(&self, model_name: &str, upstream_model: &str) -> ModelConfig {
+        deployment(
+            model_name,
+            json!({
+                "model": format!("openai/{upstream_model}"),
+                "api_base": format!("{}/v1", self.base),
+                "api_key": random_secret("sk-sim"),
+            }),
+        )
+    }
 }
