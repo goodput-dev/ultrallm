@@ -44,8 +44,16 @@ async fn exists(db: &dyn DatabaseAdapter, id: Uuid) -> bool {
 }
 
 async fn sweep_keeps_new_rows_and_deletes_old(db: Arc<dyn DatabaseAdapter>) {
-    let old = db.request_logs().create(log(Duration::days(40))).await.unwrap();
-    let recent = db.request_logs().create(log(Duration::hours(1))).await.unwrap();
+    let old = db
+        .request_logs()
+        .create(log(Duration::days(40)))
+        .await
+        .unwrap();
+    let recent = db
+        .request_logs()
+        .create(log(Duration::hours(1)))
+        .await
+        .unwrap();
     let deleted = sweep_request_logs(db.as_ref(), Duration::days(30))
         .await
         .unwrap();
@@ -104,8 +112,16 @@ async fn server_sweeps_at_startup() {
     );
     let (old, recent) = {
         let db = open(&url).await;
-        let old = db.request_logs().create(log(Duration::days(40))).await.unwrap();
-        let recent = db.request_logs().create(log(Duration::hours(1))).await.unwrap();
+        let old = db
+            .request_logs()
+            .create(log(Duration::days(40)))
+            .await
+            .unwrap();
+        let recent = db
+            .request_logs()
+            .create(log(Duration::hours(1)))
+            .await
+            .unwrap();
         (old.id, recent.id)
     };
 
@@ -129,15 +145,18 @@ async fn server_sweeps_at_startup() {
 #[tokio::test]
 async fn server_without_retention_keeps_rows() {
     let dir = tempfile::tempdir().unwrap();
-    let url = format!(
-        "sqlite://{}?mode=rwc",
-        dir.path().join("keep.db").display()
-    );
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("keep.db").display());
     let old = {
         let db = open(&url).await;
-        db.request_logs().create(log(Duration::days(400))).await.unwrap().id
+        db.request_logs()
+            .create(log(Duration::days(400)))
+            .await
+            .unwrap()
+            .id
     };
-    let _server = ProxyServer::new(config(&url, None)).await.expect("server init");
+    let _server = ProxyServer::new(config(&url, None))
+        .await
+        .expect("server init");
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(exists(open(&url).await.as_ref(), old).await);
 }

@@ -113,12 +113,16 @@ mod tests {
     #[test]
     fn parses_period_and_default_interval() {
         let g = settings(Some("30d"), None);
-        let r = RequestLogRetention::from_settings(Some(&g)).unwrap().unwrap();
+        let r = RequestLogRetention::from_settings(Some(&g))
+            .unwrap()
+            .unwrap();
         assert_eq!(r.period, ChronoDuration::days(30));
         assert_eq!(r.interval, Duration::from_secs(86_400));
 
         let g = settings(Some("12h"), Some("15m"));
-        let r = RequestLogRetention::from_settings(Some(&g)).unwrap().unwrap();
+        let r = RequestLogRetention::from_settings(Some(&g))
+            .unwrap()
+            .unwrap();
         assert_eq!(r.period, ChronoDuration::hours(12));
         assert_eq!(r.interval, Duration::from_secs(900));
     }
