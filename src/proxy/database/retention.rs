@@ -97,10 +97,11 @@ mod tests {
     use super::*;
 
     fn settings(period: Option<&str>, interval: Option<&str>) -> GeneralSettings {
-        let mut g = GeneralSettings::default();
-        g.maximum_spend_logs_retention_period = period.map(str::to_string);
-        g.maximum_spend_logs_retention_interval = interval.map(str::to_string);
-        g
+        GeneralSettings {
+            maximum_spend_logs_retention_period: period.map(str::to_string),
+            maximum_spend_logs_retention_interval: interval.map(str::to_string),
+            ..Default::default()
+        }
     }
 
     #[test]
