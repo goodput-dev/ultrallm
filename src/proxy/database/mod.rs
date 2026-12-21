@@ -71,6 +71,22 @@ pub trait DatabaseAdapter: Send + Sync + Debug {
     async fn close(&self) -> Result<()>;
 }
 
+/// One-time startup cleanup for `turn_off_message_logging`.
+///
+/// When the setting is on, clears `request_body` and `response_body` on request logs
+/// written before every endpoint honoured it, then records a marker so later starts skip
+/// the step. When the setting is off nothing is changed and no marker is recorded.
+/// Returns the number of rows cleared, or `None` when the step did not run.
+pub async fn purge_message_content_on_startup(
+    database: &dyn DatabaseAdapter,
+    turn_off_message_logging: bool,
+) -> Result<Option<u64>> {
+    if !turn_off_message_logging {
+        return Ok(None);
+    }
+    database.request_logs().purge_message_content_once().await
+}
+
 /// Database adapter factory
 pub struct DatabaseAdapterFactory;
 

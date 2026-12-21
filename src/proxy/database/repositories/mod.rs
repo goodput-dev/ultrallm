@@ -32,7 +32,9 @@ pub use governance::{
 };
 pub use metrics::{PostgresMetricsRepository, SqliteMetricsRepository};
 pub use organization::{PostgresOrganizationRepository, SqliteOrganizationRepository};
-pub use request_log::{PostgresRequestLogRepository, SqliteRequestLogRepository};
+pub use request_log::{
+    PostgresRequestLogRepository, SqliteRequestLogRepository, PURGE_MESSAGE_CONTENT_MARKER,
+};
 pub use team::{PostgresTeamRepository, SqliteTeamRepository};
 pub use user::{PostgresUserRepository, SqliteUserRepository};
 
@@ -137,6 +139,17 @@ pub trait RequestLogRepository: Send + Sync {
 
     /// Delete old logs (cleanup)
     async fn delete_older_than(&self, date: DateTime<Utc>) -> Result<u64>;
+
+    /// Count logs that still hold request or response content.
+    async fn count_with_message_content(&self) -> Result<i64>;
+
+    /// Clear `request_body` and `response_body` on every log and record the
+    /// one-time cleanup marker. Returns the number of rows changed.
+    async fn purge_message_content(&self) -> Result<u64>;
+
+    /// Clear stored message content once per database. Returns `None` when the
+    /// cleanup marker is already recorded, so later calls change nothing.
+    async fn purge_message_content_once(&self) -> Result<Option<u64>>;
 }
 
 /// Tamper-evident audit lineage repository trait.
