@@ -20,6 +20,23 @@ impl ProxyServer {
         database.initialize().await?;
         let database: Arc<dyn DatabaseAdapter> = Arc::from(database);
 
+        // Request-log retention (general_settings.maximum_spend_logs_retention_period).
+        if let Some(retention) =
+            crate::proxy::database::retention::RequestLogRetention::from_settings(
+                config.general_settings.as_ref(),
+            )?
+        {
+            tracing::info!(
+                period_secs = retention.period.num_seconds(),
+                interval_secs = retention.interval.as_secs(),
+                "request log retention enabled"
+            );
+            crate::proxy::database::retention::spawn_request_log_retention(
+                database.clone(),
+                retention,
+            );
+        }
+
         // Initialize authentication service.
         // Master key comes from the resolved config (which already incorporates
         // general_settings.master_key for LiteLLM compatibility and the

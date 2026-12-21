@@ -591,6 +591,8 @@ impl ProxyConfig {
                 health_check_details: None,
                 disable_spend_logs: None,
                 disable_spend_updates: None,
+                maximum_spend_logs_retention_period: None,
+                maximum_spend_logs_retention_interval: None,
                 allowed_routes: None,
                 admin_only_routes: None,
                 ui_access_mode: None,

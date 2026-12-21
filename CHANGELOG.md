@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Request-log retention:** `general_settings.maximum_spend_logs_retention_period` (LiteLLM's
+  setting, for example `30d`) deletes `request_logs` rows older than the period, once at
+  startup and then every `maximum_spend_logs_retention_interval` (default `1d`). An invalid
+  duration fails startup. Unset keeps today's behaviour: rows stay until deleted (#112).
+
 ### Fixed
 - **`/model/info`:** custom keys under a deployment's `model_info` (for example `region` or
   `data_residency`) are kept at config load and returned, and the deployment's `tags` are
