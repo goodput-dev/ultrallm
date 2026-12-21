@@ -446,10 +446,16 @@ impl ProxyServer {
             .route_layer(middleware::from_fn(admin_guard_middleware))
             .with_state(state.clone());
 
+        // Probes stay public. The detailed health routes name deployments (whose ids
+        // can include internal `api_base` hosts), backend errors and cache state, so
+        // they need admin credentials, as LiteLLM's /health does.
         let litellm_compat_router = Router::new()
             // Health endpoints (LiteLLM: /health/*)
             .route("/health/readiness", get(routes::health::readiness_check))
             .route("/health/liveliness", get(routes::health::liveliness_check))
+            .with_state(state.clone());
+
+        let health_admin_router = Router::new()
             .route("/health/services", get(routes::health::services_check))
             .route(
                 "/health/deployments",
@@ -457,6 +463,7 @@ impl ProxyServer {
             )
             // Cache health (LiteLLM: /cache/ping)
             .route("/cache/ping", get(routes::cache::cache_ping))
+            .route_layer(middleware::from_fn(admin_guard_middleware))
             .with_state(state.clone());
 
         // LiteLLM guardrail listing (any valid credential; no secrets returned).
@@ -586,6 +593,7 @@ impl ProxyServer {
             .merge(feedback_admin_router)
             .merge(org_team_router)
             .merge(litellm_compat_admin_router)
+            .merge(health_admin_router)
             .merge(litellm_compat_router);
 
         // Provider pass-through routes (/openai/*, /anthropic/*, /gemini/*, ...). Custom
