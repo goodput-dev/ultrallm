@@ -1,0 +1,84 @@
+# Routing example: a semantic auto-router, request tags and session affinity.
+#
+# Runs offline against simllm (https://simllm.goodput.dev), a synthetic upstream:
+#
+#   simllm serve --config examples/demo/simllm.yaml        # from a simllm checkout; :8080
+#   ultrallm server --config examples/auto_router_config.yaml
+#
+# To use real providers, drop the `api_base` lines and set each `model` and `api_key`
+# (for example `model: openai/gpt-4o`, `api_key: os.environ/OPENAI_API_KEY`).
+# See docs/ROUTING_SYSTEM.md and docs/SEMANTIC_ROUTING.md.
+
+model_list:
+  # Embeddings for the auto-router (any embedding deployment works).
+  - model_name: embedder
+    litellm_params:
+      model: openai/text-embedding-3-small
+      api_base: http://localhost:8080/v1
+      api_key: sk-simllm
+
+  - model_name: coder
+    litellm_params:
+      model: openai/claude-sonnet-4-5
+      api_base: http://localhost:8080/v1
+      api_key: sk-simllm
+  - model_name: coder-backup
+    litellm_params:
+      model: openai/gpt-4o
+      api_base: http://localhost:8080/v1
+      api_key: sk-simllm
+  - model_name: writer
+    litellm_params:
+      model: openai/gpt-4o
+      api_base: http://localhost:8080/v1
+      api_key: sk-simllm
+
+  # Two deployments of one model, picked by request tags.
+  - model_name: small
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_base: http://localhost:8080/v1
+      api_key: sk-simllm
+    tags: [default]
+  - model_name: small
+    litellm_params:
+      model: openai/llama3.2
+      api_base: http://localhost:8080/v1
+      api_key: sk-simllm
+    tags: [batch]
+
+  # The router alias: clients send `"model": "auto"`.
+  - model_name: auto
+    litellm_params:
+      model: auto_router/support
+      auto_router_default_model: small          # when no route is similar enough
+      auto_router_embedding_model: embedder
+      auto_router_config:
+        score_threshold: 0.5
+        routes:
+          - name: coding
+            description: write, explain or fix code
+            utterances:
+              - write a python function to parse json
+              - fix this bug in my rust code
+              - explain what this function does
+            models: [coder, coder-backup]       # primary, then fallbacks
+          - name: creative
+            utterances:
+              - write a poem about the sea
+              - tell me a bedtime story about dragons
+            models: [writer]
+          - name: enterprise
+            when: {field: metadata.tier, eq: enterprise}   # no embedding call
+            models: [coder]
+
+router_settings:
+  routing_strategy: simple-shuffle
+  num_retries: 2
+  enable_tag_filtering: true
+  session_affinity:
+    session_ttl_seconds: 600
+    route_on_user_only: true
+
+general_settings:
+  master_key: os.environ/ULTRALLM_MASTER_KEY

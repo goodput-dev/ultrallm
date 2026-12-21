@@ -15,8 +15,8 @@ Reference docs for the ultrallm gateway. Each page describes what the code does 
 | Doc | What it covers |
 |---|---|
 | [VIRTUAL_KEYS.md](VIRTUAL_KEYS.md) | API keys, permissions, per-key RPM limits, budgets through `/admin/budgets` |
-| [ROUTING_SYSTEM.md](ROUTING_SYSTEM.md) | Routing strategies, retries, fallbacks and the circuit breaker |
-| [SEMANTIC_ROUTING.md](SEMANTIC_ROUTING.md) | The semantic routing components in the library (not wired into the server) |
+| [ROUTING_SYSTEM.md](ROUTING_SYSTEM.md) | Strategies, request tags, session affinity, retries, cooldowns and fallbacks |
+| [SEMANTIC_ROUTING.md](SEMANTIC_ROUTING.md) | Semantic auto-routing: `model: auto` matched to routes by embedding similarity, with model pools and conditions |
 | [CACHING.md](CACHING.md) | Exact-match response cache: memory, Redis and disk backends |
 | [GUARDRAILS.md](GUARDRAILS.md) | The built-in input guardrails on chat completions and moderations |
 | [TELEMETRY.md](TELEMETRY.md) | Prometheus `/metrics`, the Langfuse, Datadog and Sentry callbacks |

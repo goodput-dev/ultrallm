@@ -38,8 +38,9 @@ use crate::embedded::formats::{self, ChatRequest, FormatError, SseEvent};
 use crate::embedded::GatewayError;
 use crate::providers::ProviderTrait;
 use crate::proxy::pipeline::stages::{
-    AuthStage, AuthorizationStage, BudgetCheckStage, BudgetUpdateStage, CallbackEndStage,
-    CallbackStartStage, CostCalculateStage, InputGuardrailStage, LoggingStage, WebhookStage,
+    add_route_headers, AuthStage, AuthorizationStage, AutoRouteStage, BudgetCheckStage,
+    BudgetUpdateStage, CallbackEndStage, CallbackStartStage, CostCalculateStage,
+    InputGuardrailStage, LoggingStage, WebhookStage,
 };
 use crate::proxy::pipeline::{
     PipelineBuilder, PipelineStage, RequestContext, StageError, StageResult,
@@ -166,6 +167,10 @@ async fn handle(
     ctx.endpoint = inbound.endpoint();
     // Per-request guardrail selection (`guardrails` or `metadata.guardrails`), as on chat.
     ctx.requested_guardrails = crate::proxy::guardrails::manager::requested_guardrails(&parsed);
+    ctx.route_options.tags = crate::proxy::router::tags::request_tags(&ctx.headers, &parsed);
+    if let Some(Value::Object(meta)) = parsed.get("metadata") {
+        ctx.metadata = meta.clone().into_iter().collect();
+    }
 
     if stream {
         return stream_response(state, ctx, inbound, model).await;
@@ -176,11 +181,15 @@ async fn handle(
         .await
     {
         Ok(ctx) => match ctx.response {
-            Some(response) => (
-                StatusCode::OK,
-                Json(inbound.answer_from_chat(&response, &model)),
-            )
-                .into_response(),
+            Some(response) => {
+                let mut resp = (
+                    StatusCode::OK,
+                    Json(inbound.answer_from_chat(&response, &model)),
+                )
+                    .into_response();
+                add_route_headers(&mut resp, ctx.route_match.as_ref(), &ctx.route_options);
+                resp
+            }
             None => inbound.error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ctx.error.as_deref().unwrap_or("No response generated"),
@@ -283,9 +292,10 @@ async fn stream_response(
     model: String,
 ) -> Response {
     // Admission: the same checks the non-streaming pipeline runs before the provider call.
-    let admission: [&dyn PipelineStage; 5] = [
+    let admission: [&dyn PipelineStage; 6] = [
         &AuthStage,
         &AuthorizationStage,
+        &AutoRouteStage,
         &InputGuardrailStage,
         &BudgetCheckStage,
         &CallbackStartStage,
@@ -298,9 +308,10 @@ async fn stream_response(
     let params = ctx.params.clone();
     let attempt = state
         .router
-        .execute_with_retries(
+        .execute_with_options(
             &ctx.model_name,
             Some(ctx.estimated_input_tokens),
+            &ctx.route_options,
             |provider| open_stream(provider, messages.clone(), params.clone()),
         )
         .await;
@@ -439,6 +450,8 @@ fn translate_stream(
     inbound: Inbound,
     model: &str,
 ) -> Response {
+    let route_headers =
+        crate::proxy::pipeline::stages::route_headers(ctx.route_match.as_ref(), &ctx.route_options);
     let translator = match inbound {
         Inbound::Responses => {
             Translator::Responses(Box::new(formats::responses::ResponsesStream::new(model)))
@@ -494,6 +507,7 @@ fn translate_stream(
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    headers.extend(route_headers);
     response
 }
 

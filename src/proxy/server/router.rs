@@ -31,6 +31,7 @@ impl ProxyServer {
         };
         let routing = RoutingServices {
             router: self.router.clone(),
+            auto_routers: self.auto_routers.clone(),
             rate_limiter: self.rate_limiter.clone(),
         };
         let extensions = ExtensionServices {

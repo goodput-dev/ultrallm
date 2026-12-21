@@ -1,77 +1,149 @@
-# Semantic Routing
+# Semantic auto-routing
 
-**Status: not available in the server.** Semantic (intent-based) routing exists as a Rust
-component, `SemanticRoutingStrategy` in `src/proxy/router/semantic.rs`, but the proxy
-never constructs it. Wiring it into request routing is on the roadmap (see
-[../ROADMAP.md](../ROADMAP.md)).
+A **router alias** lets a client send `"model": "auto"` (or any name you choose). The
+gateway then picks the model per request:
 
-What that means for configuration today:
+- it compares the newest user message with each route's example utterances;
+- the most similar route wins if it clears that route's threshold;
+- otherwise the request goes to a default model.
 
-- `router_settings.routing_strategy: semantic` (or `intent`, `intent-based`) logs a
-  warning and uses the `adaptive` strategy instead (`src/proxy/router/strategy/mod.rs`).
-  See [ROUTING_SYSTEM.md](ROUTING_SYSTEM.md).
-- `router_settings.semantic_routing` is parsed (and must be well-formed, since
-  `enabled` and `embedding.provider` / `embedding.model` are required fields) but is not
-  used.
-- There is no top-level `intents:` config and no `"model": "auto"`. A request is always
-  routed among the deployments whose `model_name` equals the requested `model`.
+Each route has an ordered pool of models. The first one serves the request and the rest
+are its fallbacks.
 
-## What the library component does
+The config uses the shape of LiteLLM's [semantic auto-router](https://docs.litellm.ai/docs/proxy/auto_routing_semantic)
+(read 2026-12-19; LiteLLM now marks it deprecated in favour of its complexity router).
+A LiteLLM `router.json` works unchanged. ultrallm adds three things after
+[Plano's routing preferences](https://docs.planoai.dev/guides/llm_router.html):
 
-For Rust users who construct it themselves:
+- ordered model pools per route;
+- metadata conditions that pick a route without an embedding call;
+- response headers that name the decision.
 
-```rust
-use std::sync::Arc;
-use ultrallm::proxy::router::{semantic::default_intent_references,
-    SemanticRoutingConfig, SemanticRoutingStrategy};
-use ultrallm::proxy::router::strategy::{ExtendedRouteContext, SimpleStrategy};
+A full, runnable example is [`examples/auto_router_config.yaml`](../examples/auto_router_config.yaml).
 
-let strategy = SemanticRoutingStrategy::new(
-    embedding_provider,              // Arc<dyn EmbeddingProvider>
-    SemanticRoutingConfig::default(),
-    Arc::new(SimpleStrategy),        // fallback
-);
-strategy.initialize_intents(default_intent_references()).await?;
+## Config
 
-let intent = strategy.classify_intent("Write a binary search in Rust").await?;
-let decision = strategy
-    .select_deployment_with_context(&deployments, "my-model", None, &context)
-    .await?;
+```yaml
+model_list:
+  - model_name: embedder                  # any embedding deployment
+    litellm_params: {model: openai/text-embedding-3-small, api_key: os.environ/OPENAI_API_KEY}
+  - model_name: coder
+    litellm_params: {model: anthropic/claude-sonnet-4-5, api_key: os.environ/ANTHROPIC_API_KEY}
+  - model_name: coder-backup
+    litellm_params: {model: openai/gpt-4o, api_key: os.environ/OPENAI_API_KEY}
+  - model_name: small
+    litellm_params: {model: openai/gpt-4o-mini, api_key: os.environ/OPENAI_API_KEY}
+
+  - model_name: auto                      # the alias clients send
+    litellm_params:
+      model: auto_router/support          # marks an auto-router
+      auto_router_default_model: small
+      auto_router_embedding_model: embedder
+      # auto_router_max_input_chars: 2000
+      auto_router_config:                 # or auto_router_config_path: router.json
+        score_threshold: 0.5              # for routes without their own
+        routes:
+          - name: coding
+            description: write, explain or fix code
+            utterances:
+              - write a python function to parse json
+              - fix this bug in my rust code
+            score_threshold: 0.6
+            models: [coder, coder-backup]
+          - name: enterprise
+            when: {field: metadata.tier, eq: enterprise}
+            models: [coder]
 ```
 
-- **Classification.** Each intent's example phrases are embedded and averaged; the
-  request text is embedded and compared by cosine similarity. The best intent wins if its
-  score is at least `default_threshold` (default 0.75), otherwise the result is
-  `General`. Intents: `Code`, `Math`, `Creative`, `Factual`, `Conversation`,
-  `DocumentAnalysis`, `Translation`, `Vision`, `General`; `default_intent_references()`
-  provides examples for the first seven. Request embeddings are cached in memory for
-  `cache_ttl_secs` (default 3600).
-- **Selection.** `select_deployment_with_context` builds a candidate list from
-  `intent_models[intent]` plus, if `use_complexity`, `complexity_models[complexity]`, and
-  returns the first deployment whose `model_name` or `litellm_params.model` contains a
-  candidate as a substring. If nothing matches, classification fails, or no request text
-  is supplied, it uses the fallback strategy. It only chooses among the deployments it
-  is given.
-- The plain `RoutingStrategy::select_deployment` method has no request content and
-  always delegates to the fallback strategy.
+| Key (`litellm_params`) | Meaning |
+|---|---|
+| `model: auto_router/<name>` | Marks the entry as an auto-router. Its `model_name` is the alias |
+| `auto_router_config_path` | A routes file: LiteLLM's `router.json`, or the same in YAML |
+| `auto_router_config` | The routes inline, instead of a file |
+| `auto_router_default_model` | Required. Used when no route matches |
+| `auto_router_embedding_model` | A `model_list` embedding deployment. It is called through the router, so its retries and fallbacks apply. Required unless every route uses only `when` |
+| `auto_router_max_input_chars` | The user text is cut to this many characters before embedding (default 2000) |
 
-### Embedding providers
+| Route key | Meaning |
+|---|---|
+| `name` | The route's name, reported in headers and logs. Without `models` it is also the model, as in LiteLLM |
+| `utterances` | Example requests for this route |
+| `description` | Matched instead when a route has no `utterances` |
+| `score_threshold` | The lowest similarity that selects this route. Defaults to the router-wide `score_threshold`, then 0.5 |
+| `models` | ultrallm. An ordered pool: the first model serves; the rest are tried in order on `429`, timeouts and `5xx`, before the first model's own `fallbacks` |
+| `when` | ultrallm. A condition on request metadata that selects the route outright |
 
-Any `EmbeddingProvider` from `src/proxy/cache/semantic/` (OpenAI, Cohere, Voyage,
-Ollama, or the hash-based `SimpleEmbeddingProvider` for tests) can be used. With the
-`local-embeddings` Cargo feature (in the default `full` build), `LocalEmbeddingProvider`
-runs ONNX models downloaded from Hugging Face; the registry knows `all-MiniLM-L6-v2`,
-`paraphrase-MiniLM-L6-v2`, `bge-small-en-v1.5`, `gte-small` and `e5-small-v2` (all
-384-dimensional). `HybridEmbeddingProvider` combines a local and an API provider with
-`LocalFirst`, `ApiFirst`, `Adaptive` or `LoadBalance` strategies.
+LiteLLM's `encoder_type` and `encoder_name` are accepted but ignored: the embedding model
+is always `auto_router_embedding_model`. `function_schemas`, `llm` and `metadata` on a
+route are ignored too.
 
-### Known limitations of the component
+## How a request is matched
 
-- Complexity is always estimated from an empty string, so every request is classified
-  as `Simple` and `complexity_models` for other levels are never used.
-- `min_confidence` only filters the reported secondary intents; it does not affect the
-  chosen intent. Per-intent `IntentReference::threshold` values are ignored in favour of
-  `default_threshold`.
-- Builds without the default feature set currently fail to compile because local
-  embeddings are not fully feature-gated
-  ([#8](https://github.com/goodput-dev/ultrallm/issues/8)).
+1. **Conditions.** Routes with a `when` are checked in config order, and the first that
+   holds wins, with no embedding call.
+2. **Similarity.**
+   - The newest user message is embedded: its text, or the text parts of a content list.
+   - Every utterance of every route is embedded once, in one batch, when the first request
+     arrives.
+   - The route holding the single most similar utterance (cosine similarity) wins if the
+     score is at least that route's threshold.
+   - Request embeddings are cached in memory.
+3. **Default.** Otherwise the request goes to `auto_router_default_model`. This also
+   happens when there is no user text, or when the embedding call fails. If the routes
+   could not be embedded, the next request tries again.
+
+The chosen route's first model then goes through normal routing: tags, cooldowns, limits,
+the strategy, retries and fallbacks. Budgets, the cache and spend all use the chosen model.
+`/v1/models` lists the alias.
+
+### Conditions (`when`)
+
+```yaml
+when: {field: metadata.tier, eq: enterprise}
+when: {field: tags, in: [batch, offline]}                     # any request tag
+when: {field: params.max_tokens, gte: 4000}
+when: {any: [{field: user.id, in: [...]}, {all: [..., {not: {...}}]}]}
+```
+
+| Item | Values |
+|---|---|
+| Fields | `metadata.<key>` (the request's `metadata`), `params.<key>` (request parameters such as `max_tokens` or `user`), `user.id` and `api_key.id` (the authenticated caller), `tags` (matches when any request tag matches), `model` |
+| Tests | `eq`, `ne`, `in`, `not_in`, `regex`, `gt`, `gte`, `lt`, `lte`. Several tests on one field must all hold |
+| Combinators | `all`, `any`, `not` |
+
+Conditions compile to `ConditionalStrategy` (`src/proxy/router/strategy/conditional.rs`).
+
+## What the client sees
+
+| Response header | Value |
+|---|---|
+| `x-ultrallm-route` | The matched route's name, or `default` |
+| `x-ultrallm-route-method` | `semantic`, `condition` or `default` |
+| `x-ultrallm-route-score` | The best similarity seen, to four decimals; absent for conditions |
+
+The same decision is reported in two more places:
+
+- **OTel span attributes:** `ultrallm.router`, `ultrallm.route.name`,
+  `ultrallm.route.method` and `ultrallm.route.score`.
+- **Callback metadata:** `ultrallm_router`, `ultrallm_route`, `ultrallm_route_method` and
+  `ultrallm_route_score`.
+
+The response's `model` is the upstream model that answered.
+
+With [session affinity](ROUTING_SYSTEM.md#session-affinity), a session keeps its matched
+route and deployment. `route_on_user_only: true` re-matches only on new user turns, never
+inside a tool loop.
+
+## Choosing thresholds
+
+Similarity scores depend on the embedding model. Send a few representative prompts and
+read `x-ultrallm-route-score`, then set each route's `score_threshold` between the scores
+of prompts that should and should not match. Prompts that share words with an utterance
+score higher with every embedding model, but how much higher varies.
+
+## Limitations
+
+- One embedding call per new user text (cached), so the first request of a conversation
+  pays one embedding round trip.
+- Only the newest user message is used, as in LiteLLM.
+- LiteLLM's complexity router (`auto_router/complexity_router`) is not implemented.
