@@ -385,6 +385,15 @@ pub struct GeneralSettings {
     /// Disable all spend updates (logs + aggregates)
     pub disable_spend_updates: Option<bool>,
 
+    /// Delete request logs older than this (`30d`, `24h`, `1w`, `1mo`). Unset: keep
+    /// them until the operator deletes them. See `proxy::database::retention`.
+    #[serde(default)]
+    pub maximum_spend_logs_retention_period: Option<String>,
+
+    /// Time between retention sweeps (default `1d`).
+    #[serde(default)]
+    pub maximum_spend_logs_retention_interval: Option<String>,
+
     /// Routes allowed for non-admin users (if set, only these routes accessible)
     pub allowed_routes: Option<Vec<String>>,
 

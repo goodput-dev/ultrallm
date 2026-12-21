@@ -7,6 +7,7 @@ pub mod connection;
 pub mod migrations;
 pub mod models;
 pub mod repositories;
+pub mod retention;
 
 use anyhow::Result;
 use async_trait::async_trait;
