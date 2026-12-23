@@ -165,6 +165,19 @@ These are open bugs in features listed above. They are fixed before new features
 - **Server gaps** ([#8](https://github.com/goodput-dev/ultrallm/issues/8)): the admin UI's Models and Cache pages call endpoints that don't exist; `npm run build` in `ui/` fails type checking (`npx vite build` works); non-default Cargo feature sets don't compile; `doctor` doesn't flag `localhost` in `api_base`.
 - **Bindings:** the Python and Node bindings in [`ultrallm-python/`](ultrallm-python/) and [`ultrallm-node/`](ultrallm-node/) build in CI but are not published, and the Python `completion()` ignores `api_base` ([#7](https://github.com/goodput-dev/ultrallm/issues/7)).
 - **Feedback API** list filters are ignored ([#3](https://github.com/goodput-dev/ultrallm/issues/3)).
+- **Spend analytics:** the request pipeline does not populate the spend tracker used by the analytics and admin charts ([#6](https://github.com/goodput-dev/ultrallm/issues/6)).
+- **Routing and cache:** the `semantic` routing strategy falls back to `adaptive`; the other open routing and cache gaps are listed in [#16](https://github.com/goodput-dev/ultrallm/issues/16).
+- **Admin API, budgets, metrics and callbacks:** the open items in [#17](https://github.com/goodput-dev/ultrallm/issues/17), for example `callbacks.langsmith` is parsed but not started.
+- **Plugins:** example manifests, request-hook results and cache/metric functions have gaps ([#18](https://github.com/goodput-dev/ultrallm/issues/18)).
+- **Trust:** audit configuration, receipt signature verification and offline/FIPS coverage have gaps ([#19](https://github.com/goodput-dev/ultrallm/issues/19)).
+- **Admin APIs:** `/spend/logs`, `/key/regenerate` and spend attribution to tags and end-users are missing ([#47](https://github.com/goodput-dev/ultrallm/issues/47)).
+- **Request logs:** streamed and failed chat requests are missing; `/admin/logs` ignores model, provider and status filters ([#59](https://github.com/goodput-dev/ultrallm/issues/59)).
+- **Webhooks:** registrations are in memory only, most events do not fire, and event headers use Debug names ([#60](https://github.com/goodput-dev/ultrallm/issues/60)).
+- **Media accounting:** images and audio lack spend and request logs; rerank spend is not recorded ([#61](https://github.com/goodput-dev/ultrallm/issues/61)).
+- **Batches:** cancelling a running batch does not stop its worker ([#62](https://github.com/goodput-dev/ultrallm/issues/62)).
+- **Moderations:** `/v1/moderations` does not flag configured guardrail violations ([#63](https://github.com/goodput-dev/ultrallm/issues/63)).
+- **Health routes:** `/health/deployments` and `/cache/ping` do not require credentials yet ([#64](https://github.com/goodput-dev/ultrallm/issues/64)).
+- **Health and config:** probes can be rate-limited, and some config sections load without taking effect ([#69](https://github.com/goodput-dev/ultrallm/issues/69)).
 
 ## LiteLLM compatibility
 
